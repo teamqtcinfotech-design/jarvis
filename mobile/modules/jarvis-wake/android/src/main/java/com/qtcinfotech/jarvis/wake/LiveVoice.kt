@@ -19,7 +19,9 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
@@ -60,6 +62,21 @@ object LiveVoice {
     private var idleMs = 45_000L
     private var maxMs = 14 * 60_000L
     private var greeting = ""
+    // The phone asks for every response itself (28 Nov 2026): the session never answers by itself; a committed turn
+    // gets a tool-only response (forced into routeTool when one is named), the server's line a speech-only one.
+    private var manualTurns = false
+    private var routeTool = ""
+    @Volatile private var routing = false   // a tool-only response is out and has not produced its tool call yet
+
+    private const val ROUTE_INSTRUCTIONS = "Call the tool now with the speaker's words exactly as heard (said = the whole " +
+        "sentence). Do not answer and do not speak: this response is the tool call only."
+    // Every line the server gives the phone to say is spoken OUT OF BAND (28 Nov 2026): the response sees only the text,
+    // never the conversation, so the voice model cannot answer the speaker's question itself or add to the server's answer
+    // (asked for an on-it line with the question still open, it answered it: "I can't show you the list").
+    private const val SPEAK_INSTRUCTIONS = "You are the voice of a personal assistant app. The user message is a line to be " +
+        "read aloud: say it exactly as written, word for word, in the language and script it is written in (Devanagari as " +
+        "Hindi, Roman Hinglish as Hinglish, English as English), warmly, at a brisk conversational pace, with no pause before " +
+        "the first word. Never add, drop, translate, summarise, answer or comment on anything."
 
     // capture
     private var captureThread: Thread? = null
@@ -73,6 +90,33 @@ object LiveVoice {
     @Volatile private var currentResponse = ""
     @Volatile private var cancelledResponse = ""
     @Volatile private var responseOpen = false    // the model is still producing the response now playing
+    // Speech given to the line, by job and then by the response that says it, checked against the transcript when
+    // the response is done (what was spoken is logged as given, or as different); the speaker's last committed
+    // utterance, one id per sentence, sent with the tool call it becomes.
+    private val speechTexts = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val expectedSpeech = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile private var speechCount = 0
+    @Volatile private var lastCommittedItem = ""
+    // A committed turn is routed only once the speaker has stayed quiet a moment longer (28 Nov 2026: a pause in
+    // the middle of a sentence committed it in two pieces, and each piece became a turn of its own). Speech starting
+    // again within the window holds the route; the next commit routes both pieces as one; a start that never commits
+    // (noise) is routed after a longer wait, so nothing is lost.
+    private const val COMMIT_SETTLE_MS = 250L   // the semantic turn detector already waits for the thought to end (29 Nov 2026)
+    private const val COMMIT_SETTLE_MAX_MS = 4000L
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    // The transcript goes to the server itself the moment it is final (28 Nov 2026): no tool call asked of the model
+    // to relay the words (about a second saved every turn, and no second turn out of a pause). Pieces of one
+    // sentence committed across a pause are joined. A greeting or small talk is answered by the voice itself.
+    @Volatile private var transcriptDirect = false
+    private val pendingTranscript = StringBuilder()
+    private val turnNow = Runnable { if (open && manualTurns) { if (transcriptDirect) flushTranscript() else routeTurn() } }
+    private val SMALL_TALK = Regex(
+        "^(?:(?:hi+|hii+|hello+|hey+|helo|namaste|namaskar|namastey|good (?:morning|afternoon|evening|night)|kaise ho|kaise hain|kaisa hai|" +
+            "how are you|how r u|how do you do|what's up|thank you|thanks|thank u|shukriya|dhanyavad|dhanyawad|bye|ok bye|good ?bye|" +
+            "नमस्ते|नमस्कार|हेलो|हैलो|हाय|हाइ|कैसे हो|कैसे हैं|शुक्रिया|धन्यवाद|बाय|थैंक यू|गुड मॉर्निंग|गुड नाइट)" +
+            "[\\s,!.?।]*(?:sir|jarvis|ji|bhai|सर|जार्विस|जी)?[\\s,!.?।]*){1,3}$",
+        RegexOption.IGNORE_CASE,
+    )
     // the clock
     @Volatile private var startedAt = 0L
     @Volatile private var lastActivity = 0L
@@ -85,7 +129,62 @@ object LiveVoice {
         try { (native ?: listener)?.invoke(event, data) } catch (_: Throwable) {}
     }
 
-    private fun send(obj: JSONObject): Boolean = try { ws?.send(obj.toString()) ?: false } catch (_: Throwable) { false }
+    private fun send(obj: JSONObject): Boolean {
+        val type = obj.optString("type")
+        if (type != "input_audio_buffer.append") Log.d(TAG, "-> $type${if (responseOpen) " (response open)" else ""}")
+        return try { ws?.send(obj.toString()) ?: false } catch (_: Throwable) { false }
+    }
+
+    /** What waits while the model is still producing a response: a second response asked for meanwhile is refused
+     *  ("Conversation already has an active response"), so a line to say or a form's answer is held until the
+     *  current response is done, then sent in order (28 Nov 2026). The server's own word settles the bookkeeping:
+     *  a refused create goes back to the front of the line, a cancel that found nothing frees it, and a create the
+     *  server never acknowledged is written off after a few seconds, so nothing waits for ever. */
+    private val held = ConcurrentLinkedDeque<JSONObject>()
+    @Volatile private var responseAcked = false     // the server said response.created for what is open now
+    @Volatile private var lastCreate: JSONObject? = null
+    @Volatile private var lastCreateAt = 0L
+
+    private fun sendWhenFree(vararg objs: JSONObject) {
+        if (responseOpen) {
+            objs.forEach { held.addLast(it) }
+            return
+        }
+        objs.forEach { sendNow(it) }
+    }
+
+    private fun sendNow(obj: JSONObject) {
+        send(obj)
+        if (obj.optString("type") == "response.create") {
+            responseOpen = true  // taken until the server says done
+            responseAcked = false
+            lastCreate = obj
+            lastCreateAt = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun flushHeld() {
+        while (!responseOpen) {
+            val next = held.pollFirst() ?: return
+            sendNow(next)
+        }
+    }
+
+    /** The server refused our create because one of its own was running: ours goes first once that one is done. */
+    private fun retryLastCreate() {
+        val again = lastCreate ?: return
+        lastCreate = null
+        held.addFirst(again)
+        responseOpen = true
+        responseAcked = true
+    }
+
+    private fun responseFinished() {
+        responseOpen = false
+        responseAcked = false
+        lastCreate = null
+        flushHeld()
+    }
 
     // ---------------------------------------------------------------- the line
     /** Open the line. [config]: url, token, sessionJson (the session.update body as text), rate, bargeIn, bargeLevel,
@@ -105,6 +204,11 @@ object LiveVoice {
         idleMs = config.optLong("idleSeconds", 45) * 1000
         maxMs = config.optLong("maxSeconds", 14 * 60) * 1000
         greeting = config.optString("greeting", "")
+        manualTurns = config.optBoolean("manualTurns", false)
+        routeTool = config.optString("routeTool", "")
+        transcriptDirect = config.optBoolean("transcriptDirect", false)
+        pendingTranscript.setLength(0)
+        routing = false
         val gen = ++generation
         // The microphone first (its real rate goes into the session), before anything is sent.
         val rec = openRecorder() ?: return false
@@ -119,7 +223,14 @@ object LiveVoice {
         heardText = ""
         cancelledResponse = ""
         currentResponse = ""
+        responseOpen = false
+        responseAcked = false
+        lastCreate = null
+        held.clear()
         queue.clear()
+        speechTexts.clear()
+        expectedSpeech.clear()
+        lastCommittedItem = ""
         emit("state", JSONObject().put("state", "connecting"))
         val c = client ?: OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS).build().also { client = it }
@@ -169,9 +280,12 @@ object LiveVoice {
     @Synchronized
     fun stop(reason: String = "app", quiet: Boolean = false) {
         val wasOpen = open || ws != null
+        if (wasOpen) Log.i(TAG, "line stop: $reason")
         generation++
         open = false
         capturing = false
+        main.removeCallbacks(turnNow)
+        pendingTranscript.setLength(0)
         try { ws?.close(1000, reason) } catch (_: Throwable) {}
         ws = null
         queue.clear()
@@ -193,29 +307,130 @@ object LiveVoice {
         }
     }
 
-    /** The JARVIS server's answer to a form: the model reads its "say" line back (or says what went wrong). */
+    /** A response that says [text] and nothing else, out of band: the model is given only this text (no conversation,
+     *  no tools), so it can neither answer the speaker itself nor add to the server's answer. The response carries
+     *  the job's id, so the transcript of what was actually spoken is checked against the text when it is done. */
+    private fun speechCreate(text: String): JSONObject {
+        val job = "sp_${++speechCount}"
+        speechTexts[job] = text
+        val input = JSONArray().put(JSONObject().put("type", "message").put("role", "user")
+            .put("content", JSONArray().put(JSONObject().put("type", "input_text").put("text", text))))
+        val response = JSONObject().put("conversation", "none").put("output_modalities", JSONArray().put("audio"))
+            .put("tool_choice", "none").put("input", input).put("instructions", SPEAK_INSTRUCTIONS)
+            .put("metadata", JSONObject().put("speech_job", job))
+        return JSONObject().put("type", "response.create").put("response", response)
+    }
+
+    /** The JARVIS server's answer to a form. With manual turns the call is closed in the conversation with a bare ok
+     *  (nothing the model could read out later) and the server's "say" line is spoken out of band; otherwise the
+     *  model reads the "say" line of the result back itself (or says what went wrong). */
     fun toolResult(callId: String, output: String) {
         toolsPending = maxOf(0, toolsPending - 1)
         lastActivity = SystemClock.elapsedRealtime()
-        send(JSONObject().put("type", "conversation.item.create").put("item", JSONObject()
-            .put("type", "function_call_output").put("call_id", callId).put("output", output)))
-        send(JSONObject().put("type", "response.create"))
+        if (manualTurns) {
+            val say = try { JSONObject(output).optString("say", "") } catch (_: Throwable) { "" }
+            if (callId.isBlank()) {
+                // The transcript went straight to the server: there is no function call to close, only the line to say.
+                if (say.isNotBlank()) sendWhenFree(speechCreate(say))
+                return
+            }
+            val closing = JSONObject().put("type", "conversation.item.create").put("item", JSONObject()
+                .put("type", "function_call_output").put("call_id", callId).put("output", JSONObject().put("ok", true).toString()))
+            if (say.isNotBlank()) sendWhenFree(closing, speechCreate(say)) else sendWhenFree(closing)
+            return
+        }
+        val speak = JSONObject().put("type", "response.create")
+        sendWhenFree(
+            JSONObject().put("type", "conversation.item.create").put("item", JSONObject()
+                .put("type", "function_call_output").put("call_id", callId).put("output", output)),
+            speak,
+        )
     }
 
-    /** Make the line say [text] now, word for word (a greeting, a reminder that fired, a line the app built). */
+    /** Make the line say [text] now, word for word (a greeting, a reminder that fired, a line the app built, the
+     *  server's on-it line while it works). */
     fun say(text: String) {
         if (text.isBlank()) return
         lastActivity = SystemClock.elapsedRealtime()
-        send(JSONObject().put("type", "response.create").put("response", JSONObject()
-            .put("instructions", "Say this to the user now, exactly as written and nothing else, in the script it is written in: $text")))
+        if (manualTurns) {
+            sendWhenFree(speechCreate(text))
+            return
+        }
+        val response = JSONObject()
+            .put("instructions", "Say this to the user now, exactly as written and nothing else, in the script it is written in: $text")
+        sendWhenFree(JSONObject().put("type", "response.create").put("response", response))
+    }
+
+    /** The cancel for what is being said now: by the response's id, so a line spoken out of band is the one cut. */
+    private fun cancelCreate(): JSONObject {
+        val cancel = JSONObject().put("type", "response.cancel")
+        if (currentResponse.isNotEmpty()) cancel.put("response_id", currentResponse)
+        return cancel
+    }
+
+    /** While the server works on something slow: one short, natural line in the speaker's language that JARVIS is on
+     *  it (the model words it afresh each time, so it never sounds like a recording); nothing about the answer. */
+    fun ack(language: String) {
+        lastActivity = SystemClock.elapsedRealtime()
+        val lang = if (language == "hi") "Hindi (Devanagari words), or Hinglish if the speaker spoke Hinglish" else "the language the speaker used last"
+        val response = JSONObject()
+            .put("instructions", "The speaker has asked for something and the answer is being worked out; it may take a few seconds. " +
+                "Say ONE short natural sentence, as a calm personal assistant would, in $lang, that you are on it and it may take a " +
+                "moment. Vary the wording from any earlier such line in this conversation. Never answer the question itself, never " +
+                "guess at it, never say you cannot do it or have no access: the answer is on its way. Say nothing about what it might " +
+                "be, ask nothing, add nothing else.")
+        if (manualTurns) response.put("tool_choice", "none").put("output_modalities", JSONArray().put("audio"))
+        sendWhenFree(JSONObject().put("type", "response.create").put("response", response))
+    }
+
+    /** The transcript of what the speaker just said, joined from its pieces, goes to the app as the turn (28 Nov
+     *  2026): a greeting or small talk is answered by the voice itself in one warm line; everything else is the
+     *  server's. Nothing is asked of the model to carry the words. */
+    private fun flushTranscript() {
+        val text = pendingTranscript.toString().replace(Regex("\\s+"), " ").trim()
+        pendingTranscript.setLength(0)
+        if (text.isEmpty()) return
+        heardText = ""
+        emit("heard", JSONObject().put("text", text).put("final", true))
+        if (text.split(' ').size <= 6 && SMALL_TALK.matches(text)) {
+            respondSmallTalk(text)
+            return
+        }
+        toolsPending++
+        lastActivity = SystemClock.elapsedRealtime()
+        emit("tool", JSONObject().put("callId", "").put("name", "talk")
+            .put("arguments", JSONObject().put("said", text).toString()).put("utterance", lastCommittedItem))
+    }
+
+    /** "Hello", "kaise ho", "thank you": the voice answers by itself, warmly, in one line, in the speaker's language;
+     *  nothing reaches the server, so there is nothing to wait for. */
+    private fun respondSmallTalk(text: String) {
+        val response = JSONObject().put("tool_choice", "none").put("output_modalities", JSONArray().put("audio"))
+            .put("instructions", "The speaker just greeted you or made small talk (\"$text\"). Reply with ONE short, warm line as " +
+                "his personal assistant, in the same language and script he used (Devanagari for Hindi, Roman Hinglish for " +
+                "Hinglish, English only for English), at most eight words, at most one \"Sir\"; no question except an inviting " +
+                "\"boliye\" when it fits; nothing about tasks or lists; nothing else.")
+        sendWhenFree(JSONObject().put("type", "response.create").put("response", response))
+    }
+
+    /** The speaker's turn is committed: ask for the tool call that carries it (and nothing spoken), the one way a
+     *  turn reaches the server when the session does not answer by itself. */
+    private fun routeTurn() {
+        lastActivity = SystemClock.elapsedRealtime()
+        val response = JSONObject().put("instructions", ROUTE_INSTRUCTIONS).put("output_modalities", JSONArray().put("text"))
+        if (routeTool.isNotBlank()) response.put("tool_choice", JSONObject().put("type", "function").put("name", routeTool))
+        else response.put("tool_choice", "required")
+        routing = true
+        sendWhenFree(JSONObject().put("type", "response.create").put("response", response))
     }
 
     /** Stop the voice mid-sentence (the person tapped): the model drops the rest of that reply. */
     fun interrupt() {
         if (!speaking) return
-        val stillProducing = responseOpen
+        val stillProducing = responseOpen && responseAcked
+        val cancel = cancelCreate()
         cutPlayback()
-        if (stillProducing) send(JSONObject().put("type", "response.cancel"))
+        if (stillProducing) send(cancel)
     }
 
     fun status(): JSONObject = JSONObject().put("open", open).put("speaking", speaking)
@@ -223,21 +438,33 @@ object LiveVoice {
 
     // ---------------------------------------------------------------- what the server says
     private fun handle(msg: JSONObject) {
+        val t0 = msg.optString("type")
+        if (!t0.endsWith(".delta") && t0 != "rate_limits.updated") Log.d(TAG, "<- $t0")  // the event trace (audio and text deltas left out)
         when (val t = msg.optString("type")) {
             "error" -> {
                 val err = msg.optJSONObject("error")
                 val text = err?.optString("message")?.takeIf { it.isNotBlank() } ?: msg.toString().take(300)
                 Log.w(TAG, "server error: $text")
+                when {
+                    text.contains("active response", ignoreCase = true) -> retryLastCreate()   // ours waits for theirs
+                    text.contains("Cancellation failed", ignoreCase = true) -> responseFinished()  // nothing was running
+                }
                 emit("error", JSONObject().put("message", text))
             }
             "input_audio_buffer.speech_started" -> {
                 lastActivity = SystemClock.elapsedRealtime()
+                if (manualTurns && main.hasCallbacks(turnNow)) {
+                    // He went on talking after a commit: the turn waits for the next piece (or a long quiet).
+                    main.removeCallbacks(turnNow)
+                    main.postDelayed(turnNow, COMMIT_SETTLE_MAX_MS)
+                }
                 if (speaking && bargeIn) {
                     // He talked over JARVIS: the voice stops at once and the model drops the rest of that reply
                     // (asked only while the model is still producing it; sound already here is simply dropped).
-                    val stillProducing = responseOpen
+                    val stillProducing = responseOpen && responseAcked
+                    val cancel = cancelCreate()
                     cutPlayback()
-                    if (stillProducing) send(JSONObject().put("type", "response.cancel"))
+                    if (stillProducing) send(cancel)
                     emit("barge", JSONObject())
                 }
                 emit("listening", JSONObject().put("on", true))
@@ -246,9 +473,34 @@ object LiveVoice {
                 lastActivity = SystemClock.elapsedRealtime()
                 emit("listening", JSONObject().put("on", false))
             }
-            "conversation.item.input_audio_transcription.updated", "conversation.item.input_audio_transcription.completed" -> {
+            "input_audio_buffer.committed" -> {
+                lastCommittedItem = msg.optString("item_id", "")  // one id per sentence the speaker finished
+                if (manualTurns && !transcriptDirect) {
+                    main.removeCallbacks(turnNow)
+                    main.postDelayed(turnNow, COMMIT_SETTLE_MS)
+                }
+            }
+            "conversation.item.input_audio_transcription.completed" -> {
+                val text = msg.optString("transcript", "").trim()
+                if (manualTurns && transcriptDirect) {
+                    // The words are final: they go to the server after a short quiet (a pause in the middle of a
+                    // sentence joins the next piece to this one), without asking the model for anything.
+                    if (text.isNotEmpty()) {
+                        if (pendingTranscript.isNotEmpty()) pendingTranscript.append(' ')
+                        pendingTranscript.append(text)
+                        heardText = pendingTranscript.toString()
+                        emit("heard", JSONObject().put("text", heardText).put("final", false))
+                    }
+                    main.removeCallbacks(turnNow)
+                    main.postDelayed(turnNow, COMMIT_SETTLE_MS)
+                } else if (text.isNotBlank()) {
+                    heardText = text
+                    emit("heard", JSONObject().put("text", text).put("final", false))
+                }
+            }
+            "conversation.item.input_audio_transcription.updated" -> {
                 val text = msg.optString("transcript", "")
-                if (text.isNotBlank()) {
+                if (text.isNotBlank() && !(manualTurns && transcriptDirect)) {
                     heardText = text
                     emit("heard", JSONObject().put("text", text).put("final", false))
                 }
@@ -256,6 +508,16 @@ object LiveVoice {
             "response.created" -> {
                 lastActivity = SystemClock.elapsedRealtime()
                 responseOpen = true
+                responseAcked = true
+                lastCreate = null
+                val response = msg.optJSONObject("response")
+                val rid = response?.optString("id", "") ?: ""
+                if (rid.isNotEmpty()) {
+                    currentResponse = rid  // the one a cancel names, from the first moment
+                    val job = response?.optJSONObject("metadata")?.optString("speech_job", "") ?: ""
+                    val text = if (job.isNotEmpty()) speechTexts.remove(job) else null
+                    if (text != null) expectedSpeech[rid] = text
+                }
                 if (heardText.isNotBlank()) {
                     emit("heard", JSONObject().put("text", heardText).put("final", true))
                     heardText = ""
@@ -272,22 +534,31 @@ object LiveVoice {
             }
             "response.output_audio_transcript.done", "response.audio_transcript.done" -> {
                 val rid = msg.optString("response_id", "")
-                if (rid.isNotEmpty() && rid == cancelledResponse) return
                 val text = msg.optString("transcript", "")
+                val expected = if (rid.isNotEmpty()) expectedSpeech.remove(rid) else null
+                if (expected != null && rid != cancelledResponse) checkSpoken(expected, text)
+                if (rid.isNotEmpty() && rid == cancelledResponse) return
                 if (text.isNotBlank()) emit("said", JSONObject().put("text", text))
             }
             "response.function_call_arguments.done" -> {
                 toolsPending++
+                routing = false
                 lastActivity = SystemClock.elapsedRealtime()
                 emit("tool", JSONObject().put("callId", msg.optString("call_id", "")).put("name", msg.optString("name", ""))
-                    .put("arguments", msg.optString("arguments", "{}")))
+                    .put("arguments", msg.optString("arguments", "{}")).put("utterance", lastCommittedItem))
             }
             "response.done" -> {
-                responseOpen = false
                 lastActivity = SystemClock.elapsedRealtime()
+                if (routing) {
+                    // The tool-only response ended without its tool call (the model answered instead): nothing was
+                    // spoken (text only) and nothing reaches the server; said here so it shows in the log.
+                    routing = false
+                    Log.w(TAG, "a routed turn gave no tool call: ${msg.optJSONObject("response")?.optString("status")}")
+                }
                 val usage = msg.optJSONObject("response")?.optJSONObject("usage") ?: msg.optJSONObject("usage")
                 val billed = usage?.optDouble("billable_audio_seconds", 0.0) ?: 0.0
                 if (billed > 0) emit("usage", JSONObject().put("seconds", billed))
+                responseFinished()  // a line or a form's answer that waited for this response goes now
             }
             else -> if (t.isEmpty()) Log.d(TAG, "message without a type")
         }
@@ -456,6 +727,41 @@ object LiveVoice {
         try { track?.pause(); track?.flush() } catch (_: Throwable) {}
     }
 
+    // ---------------------------------------------------------------- what was actually spoken
+    /** The transcript of a line spoken out of band against the text it was given: the same words (punctuation and
+     *  case aside, a few characters of difference allowed) are logged as spoken as given; anything else as spoken
+     *  differently, with both texts, so a voice that strays is seen and counted. */
+    private fun checkSpoken(expected: String, spoken: String) {
+        val a = plain(expected)
+        val b = plain(spoken)
+        val distance = editDistance(a, b)
+        val allowed = maxOf(3, a.length / 10)
+        val match = distance <= allowed || (b.isNotEmpty() && (a.contains(b) || b.contains(a)))
+        if (match) Log.i(TAG, "spoke as given (${a.length} chars, distance $distance)")
+        else Log.w(TAG, "spoke differently (distance $distance): given=\"$expected\" spoken=\"$spoken\"")
+        emit("spoken", JSONObject().put("match", match).put("distance", distance).put("given", expected).put("spoken", spoken))
+    }
+
+    private fun plain(text: String): String =
+        text.lowercase().replace(Regex("[\\p{Punct}\\u0964\\u0965\\s]+"), "")
+
+    private fun editDistance(a: String, b: String): Int {
+        if (a == b) return 0
+        if (a.isEmpty()) return b.length
+        if (b.isEmpty()) return a.length
+        var prev = IntArray(b.length + 1) { it }
+        var cur = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            cur[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            }
+            val t = prev; prev = cur; cur = t
+        }
+        return prev[b.length]
+    }
+
     // ---------------------------------------------------------------- the clock
     private fun startWatch(gen: Int) {
         watchThread = Thread({
@@ -473,6 +779,12 @@ object LiveVoice {
                 if (!speaking && toolsPending == 0 && now - lastActivity > idleMs) {
                     stop("idle")
                     break
+                }
+                // A create the server never acknowledged (lost, or refused in a way it did not say): written off, so
+                // whatever waits behind it is not held for ever.
+                if (responseOpen && !responseAcked && lastCreate != null && now - lastCreateAt > 3000) {
+                    Log.w(TAG, "a response was never created: moving on")
+                    responseFinished()
                 }
                 Thread.sleep(500)
             }

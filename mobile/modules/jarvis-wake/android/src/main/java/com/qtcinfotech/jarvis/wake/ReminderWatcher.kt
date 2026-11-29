@@ -331,6 +331,13 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
             android.util.Log.i("JarvisWake", "announce: a meeting or quiet hours: ${items.size} shown, nothing said")
             return emptyList()
         }
+        if (WakeBus.appInForeground && LiveVoice.open && LiveVoice.nativeHandler == null) {
+            // He is talking to JARVIS on the app's own line: the app's alert engine brings the reminder into that
+            // conversation (it is said on the line, its question answered there, and the talk goes on). Starting the
+            // closed-app conversation here cut his line off mid-talk (his report, 28 Nov 2026).
+            android.util.Log.i("JarvisWake", "announce: the app's line is open: ${items.size} left to the app")
+            return emptyList()
+        }
         val hereOnly = prefs.getBoolean(WakeBus.KEY_HERE_ONLY, true)
         // Here = unlocked and (an unlock, a wake word or a word to JARVIS within the last minutes, or a screen that
         // has stayed on longer than its own timeout: it would have gone dark unless he were using it).

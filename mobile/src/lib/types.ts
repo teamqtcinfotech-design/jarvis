@@ -605,11 +605,12 @@ export interface AskAnswer {
 
 /** What JARVIS just asked and is waiting on, sent with the next words so the brain reads them as the answer. */
 export interface AskedNow {
-  kind: 'offer' | 'question' | 'card';
+  kind: 'offer' | 'question' | 'card' | 'choice';
   /** The question as it was said. */
   text: string;
-  /** A count: the items behind it (id = the engine's key), what each is, who it is from, its own question if any. */
-  items?: { id: string; what: string; title: string; from: string; question: { kind: string; en: string } | null }[];
+  /** A count: the items behind it (id = the engine's key), what each is, who it is from, its own question if any.
+   *  A "which one?": the choices, id and title only. */
+  items?: { id: string; what?: string; title: string; from?: string; question?: { kind: string; en: string } | null }[];
   /** A reminder's or an alert's question: what it is about. */
   title?: string;
   question?: { kind: string; en: string };
@@ -640,7 +641,23 @@ export interface ContactItem {
   id: number;
   name: string;
   note: string;
+  /** The WhatsApp number as digits with the country code, and as shown ("+91 98765 43210"); "" when unknown. */
+  phone?: string;
+  phone_shown?: string;
   created_at: string;
+}
+
+/** A WhatsApp text JARVIS sent or holds for this person (29 Nov 2026). */
+export interface WhatsAppItem {
+  id: string;
+  to: string;
+  number: string;
+  text: string;
+  status: 'queued' | 'sent' | 'failed' | 'cancelled';
+  send_at: string | null;
+  sent_at: string | null;
+  created_at: string;
+  error: string;
 }
 
 export interface AiUsageSummary {

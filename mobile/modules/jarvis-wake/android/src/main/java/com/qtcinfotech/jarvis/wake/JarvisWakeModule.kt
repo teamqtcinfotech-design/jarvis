@@ -82,6 +82,7 @@ class JarvisWakeModule : Module() {
         Function("liveStop") { LiveVoice.stop("app") }
         Function("liveToolResult") { callId: String, output: String -> LiveVoice.toolResult(callId, output) }
         Function("liveSay") { text: String -> LiveVoice.say(text) }
+        Function("liveAck") { language: String -> LiveVoice.ack(language) }
         Function("liveInterrupt") { LiveVoice.interrupt() }
         Function("liveStatus") { LiveVoice.status().toString() }
 

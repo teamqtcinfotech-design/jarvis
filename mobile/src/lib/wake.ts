@@ -128,6 +128,7 @@ type Native = {
   liveStop?: () => void;
   liveToolResult?: (callId: string, output: string) => void;
   liveSay?: (text: string) => void;
+  liveAck?: (language: string) => void;
   liveInterrupt?: () => void;
   liveStatus?: () => string;
   addListener: ((event: 'wake' | 'push' | 'barge', listener: () => void) => { remove: () => void }) &
@@ -149,11 +150,17 @@ export interface LiveConfig {
   maxSeconds: number;
   /** Said by the line as soon as it opens ("Ji Sir?"), or ''. */
   greeting: string;
+  /** The phone asks for every response itself: a tool-only one when a turn is committed (forced into routeTool when
+   *  named), a speech-only one for the server's line. Off = the session answers by itself (the Grok line). */
+  manualTurns?: boolean;
+  routeTool?: string;
+  /** The transcript goes to the server itself the moment it is final; small talk is answered by the voice. */
+  transcriptDirect?: boolean;
 }
 
 /** What the live line reports: the event name and its details (JSON text from the native side). */
 export interface LiveEvent {
-  event: 'state' | 'heard' | 'said' | 'tool' | 'speaking' | 'listening' | 'barge' | 'usage' | 'level' | 'error';
+  event: 'state' | 'heard' | 'said' | 'spoken' | 'tool' | 'speaking' | 'listening' | 'barge' | 'usage' | 'level' | 'error';
   data: string;
 }
 
@@ -516,6 +523,15 @@ export function liveToolResult(callId: string, output: string) {
 export function liveSay(text: string) {
   try {
     native?.liveSay?.(text);
+  } catch {
+    // ignore
+  }
+}
+
+/** The line says, in its own fresh words, that JARVIS is on it (the server is taking a moment). */
+export function liveAck(language: 'hi' | 'en') {
+  try {
+    native?.liveAck?.(language);
   } catch {
     // ignore
   }
