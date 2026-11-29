@@ -152,7 +152,9 @@ def reads() -> None:
         data = (d or {}).get("data") or {}
         rows = data.get("records") or []
         cols = [c.get("key") for c in (data.get("columns") or []) if isinstance(c, dict)] or sorted({k for r in rows if isinstance(r, dict) for k in r.keys()})
-        leak = [c for c in cols if any(w in str(c).lower() for w in ("pan", "aadhaar", "aadhar", "account", "ifsc", "bank", "phone", "mobile", "nominee"))]
+        # Identity and money columns must never come through. A phone column is served on purpose since 28 Nov 2026 (JARVIS
+        # texts a partner on it), and "account_status" is a status word, not a bank account (29 Nov 2026).
+        leak = [c for c in cols if any(w in str(c).lower() for w in ("pan", "aadhaar", "aadhar", "account_no", "account_number", "bank", "ifsc", "nominee"))]
         check(f"report {kind} returned", st == 200 and isinstance(rows, list),
               err(d) if st != 200 else f"{len(rows)} of {data.get('total')} records on page 1; hidden columns {data.get('hidden_columns')}; columns: {', '.join(map(str, cols))[:200]}")
         check(f"report {kind} has no sensitive columns", not leak, ", ".join(map(str, leak)))
@@ -169,7 +171,12 @@ def reads() -> None:
     st, d, _h = call("GET", "staff", token="0" * 64)
     check("a wrong token is refused", st == 401, err(d))
     st, d, _h = call("POST", "task.create", body={"command_id": "probe-" + secrets.token_hex(4), "cat": "other", "title": "x", "to": "nobody"})
-    check("task.create is refused while the token is read-only", st in (403, 503) and (d or {}).get("ok") is False, err(d))
+    # Read-only token: a plain refusal. Writes on (since the pilot): the person is validated before anything is made,
+    # so an unknown staff member is refused and nothing is created (29 Nov 2026).
+    refused = (d or {}).get("ok") is False
+    code = str(((d or {}).get("error") or {}).get("code") or "")
+    check("task.create makes nothing for a probe (refused read-only, or the unknown person refused)",
+          refused and (st in (403, 503) or code == "unknown_staff"), err(d))
 
 
 def staff_list() -> None:
