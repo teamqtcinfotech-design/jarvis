@@ -1,5 +1,6 @@
 import logging
 import re
+import time
 from datetime import date
 
 from django.conf import settings
@@ -31,6 +32,7 @@ from .serializers import (
     MemoryInputSerializer,
     DecisionSerializer,
     DelegationInputSerializer,
+    FocusSerializer,
     InterpretSerializer,
     LiveToolSerializer,
     LiveUsageSerializer,
@@ -47,6 +49,7 @@ from .serializers import (
     TaskPatchSerializer,
     TurnSerializer,
     VersionSerializer,
+    WhatsAppSendSerializer,
 )
 from .services import ServiceError
 
@@ -431,14 +434,57 @@ class ContactListView(APIView):
 
     def post(self, request):
         data = request.data if isinstance(request.data, dict) else {}
-        return Response(services.add_contact(request.user, str(data.get("name") or ""), str(data.get("note") or "")), status=201)
+        return Response(services.add_contact(request.user, str(data.get("name") or ""), str(data.get("note") or ""),
+                                             str(data.get("phone") or "")), status=201)
 
 
 class ContactDetailView(APIView):
     permission_classes = [IsMDOrPA]
 
+    def patch(self, request, contact_id):
+        data = request.data if isinstance(request.data, dict) else {}
+        return Response(services.update_contact(request.user, contact_id, {k: data[k] for k in ("name", "note", "phone") if k in data}))
+
     def delete(self, request, contact_id):
         services.delete_contact(request.user, contact_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class WhatsAppMessagesView(APIView):
+    """WhatsApp texts JARVIS sends for this person (core/whatsapp.py), from the Log screen's message sheet (29 Nov
+    2026): send one now or hold it for a moment, and read the last ones to a person."""
+    permission_classes = [IsMDOrPA]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "assistant"
+
+    def get(self, request):
+        from . import whatsapp  # noqa: PLC0415 — whatsapp builds on the modules this one imports
+
+        return Response({"results": whatsapp.history(request.user, str(request.query_params.get("to") or ""))})
+
+    def post(self, request):
+        from . import whatsapp  # noqa: PLC0415
+
+        s = WhatsAppSendSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        if not whatsapp.enabled():
+            return error("whatsapp_off", "WhatsApp is not set up on this server.", 503)
+        number, who = whatsapp.number_for(request.user, d["to"])
+        if not number:
+            return error("no_number", f"{who or d['to']} ka number JARVIS ke paas nahi hai.", 422, who=who)
+        row = whatsapp.schedule(number, d["text"], d.get("send_at"), user=request.user, about=who)
+        return Response(whatsapp.item(row), status=201)
+
+
+class WhatsAppMessageDetailView(APIView):
+    permission_classes = [IsMDOrPA]
+
+    def delete(self, request, message_id):
+        from . import whatsapp  # noqa: PLC0415
+
+        if not whatsapp.cancel(message_id, request.user):
+            return error("not_cancellable", "That message has already gone, or is not yours.", 409)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -756,6 +802,23 @@ class LiveSessionView(APIView):
         return Response(config)
 
 
+class FocusView(APIView):
+    """The phone tells the brain what it just spoke about or opened (a tap on an item, 29 Nov 2026), so the next
+    sentence's "isko" means that item."""
+    permission_classes = [IsMDOrPA]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "assistant"
+
+    def post(self, request):
+        s = FocusSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        d = s.validated_data
+        from . import act  # noqa: PLC0415 — act builds on the modules this one imports
+
+        act.set_focus(request.user, d["id"], d["scope"], d.get("title") or "")
+        return Response({"ok": True})
+
+
 class LiveToolView(APIView):
     """A form the live voice model filled: turned into the brain's command and run exactly like a sentence it read
     (the same draft as /assistant/interpret/), plus the line the voice reads back word for word."""
@@ -775,9 +838,13 @@ class LiveToolView(APIView):
                 awaiting = conversation._describe(d["pending"])
             except Exception:  # a card shape this cannot describe: the answer still carries the card itself
                 awaiting = ""
+        started = time.monotonic()
         draft = livevoice.run_tool(request.user, d["name"], d["arguments"], previous=d["previous"], history=d["history"],
                                    awaiting=awaiting, choices=d.get("choices"), pending=d.get("pending"),
-                                   screen=d.get("screen"), include_private=d["private_ok"], asked=d.get("asked"))
+                                   screen=d.get("screen"), include_private=d["private_ok"], asked=d.get("asked"),
+                                   utterance=d.get("utterance_id") or "")
+        log.info("live tool %s: %.1f s (%s, %s)%s%s", d["name"], time.monotonic() - started, draft.get("engine") or "engine", draft.get("model") or "",
+                 f" utterance {d['utterance_id']}" if d.get("utterance_id") else "", " DUPLICATE" if draft.get("duplicate") else "")
         return Response(draft)
 
 
@@ -893,7 +960,7 @@ class SpeakView(APIView):
             log.warning("Grok voice unreachable", exc_info=True)
             return error("voice_failed", "The voice service did not answer.", 502)
         ai_usage.record_voice(request.user, len(text))
-        response = HttpResponse(audio, content_type="audio/mpeg")
+        response = HttpResponse(audio, content_type="audio/wav" if audio[:4] == b"RIFF" else "audio/mpeg")  # GPT voices give WAV
         response["X-Voice"] = "grok"
         response["Cache-Control"] = "private, max-age=604800"
         return response

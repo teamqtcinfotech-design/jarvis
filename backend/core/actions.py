@@ -228,7 +228,8 @@ def _sent_line(lines: list[dict]) -> tuple[str, str]:
                 people.append(name)
     own = sum(1 for r in lines if not r.get("people"))
     if not people:
-        return " ".join(r["en"] for r in lines), " ".join(r["hi"] for r in lines)
+        # His rule, 28 Nov 2026: never read his own items back to him; the count, and the list is on the screen.
+        return f"{own} saved on your list.", f"{own} आपकी लिस्ट में सेव हो गए।"
     who = people[0] if len(people) == 1 else ", ".join(people[:-1]) + " and " + people[-1]
     who_hi = people[0] if len(people) == 1 else ", ".join(people[:-1]) + " और " + people[-1]
     en = f"Sent to {who}." + (f" And {own} saved on your list." if own else "")
@@ -460,4 +461,9 @@ def _undo_one(user: User, ref: dict) -> int:
     if kind == "organise":
         from . import organise  # noqa: PLC0415 — organise imports this module
         return organise.undo(user, ref.get("inverse") or {})
+    if kind == "whatsapp":
+        # A WhatsApp text held for its moment is taken back; one that has already gone cannot be unsent (the ref is
+        # only ever kept for a held one, core/act.py), so the line then says nothing was undone.
+        from . import whatsapp  # noqa: PLC0415 — kept local: whatsapp imports services, as this module does
+        return int(whatsapp.cancel(ref.get("id"), user))
     return 0

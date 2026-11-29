@@ -16,7 +16,7 @@ import re
 import anthropic
 from django.conf import settings
 
-from . import ai_usage, hinglish_parser
+from . import ai_usage, gpt, hinglish_parser
 from .models import AiUsage
 
 log = logging.getLogger("jarvis.ai")
@@ -298,18 +298,23 @@ SHOW: <the answer for the screen, in the user's language style, in Roman letters
 SPEAK_HI: <if reply_language is hi, the same answer in natural Devanagari Hindi for the Hindi voice; otherwise leave this empty>"""
 
 
+def ai_key() -> str:
+    """The key of the provider that thinks (JARVIS_AI_PROVIDER, 27 Nov 2026): OpenAI's GPT or Claude."""
+    return settings.OPENAI_API_KEY if settings.JARVIS_AI_PROVIDER == "openai" else settings.ANTHROPIC_API_KEY
+
+
 def ai_available() -> bool:
-    return bool(settings.JARVIS_AI_ENABLED and settings.ANTHROPIC_API_KEY)
+    return bool(settings.JARVIS_AI_ENABLED and ai_key())
 
 
 _client = None
 _answer_client = None
 
 
-def _get_client() -> anthropic.Anthropic:
+def _get_client():
     global _client
     if _client is None:
-        _client = anthropic.Anthropic(
+        _client = gpt.client(settings.JARVIS_AI_TIMEOUT_SECONDS) if gpt.brain() else anthropic.Anthropic(
             api_key=settings.ANTHROPIC_API_KEY,
             timeout=settings.JARVIS_AI_TIMEOUT_SECONDS,
             max_retries=1,
@@ -317,11 +322,11 @@ def _get_client() -> anthropic.Anthropic:
     return _client
 
 
-def _get_answer_client() -> anthropic.Anthropic:
+def _get_answer_client():
     """Separate client with a longer timeout: answers may run several web searches."""
     global _answer_client
     if _answer_client is None:
-        _answer_client = anthropic.Anthropic(
+        _answer_client = gpt.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS) if gpt.brain() else anthropic.Anthropic(
             api_key=settings.ANTHROPIC_API_KEY,
             timeout=settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS,
             max_retries=1,

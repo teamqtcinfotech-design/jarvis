@@ -65,7 +65,7 @@ TOOLS = [
          "count": {"type": "integer", "description": "1-5, default 1"},
          "kinds": {"type": "array", "items": {"type": "string", "enum": ["MEETING", "CALL", "TASK", "PAYMENT", "FOLLOW_UP", "APPROVAL"]}, "description": "only these kinds; empty = everything timed"},
          "after_id": {"type": "string", "description": "start after this item instead of now (for 'iske baad kya')"}}}},
-    {"name": "person", "description": "Everything known about one person on the team or in the staff directory: who they are, their open work (count, late count, the first few), what they sent the speaker lately, leave, and anything the speaker told JARVIS to remember about them.",
+    {"name": "person", "description": "Everything known about one person on the team or in the staff directory: who they are (department, phone, email), their open work (count, late count, the first few, each with the day it was given), what they sent the speaker lately, leave, and anything the speaker told JARVIS to remember about them.",
      "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "waiting", "description": "What is waiting for the speaker (alerts): messages, tasks given, meetings set, approvals, requests, updates; narrowed by kind, sender, words, state (unseen / seen / waiting / approved / declined) or a span (minutes, or a day). With nothing about when: everything still waiting from recent days.",
      "input_schema": {"type": "object", "properties": {
@@ -75,11 +75,11 @@ TOOLS = [
          "state": {"type": "string", "enum": ["", "unseen", "seen", "waiting", "approved", "declined"]},
          "minutes": {"type": "integer", "description": "the last N minutes"},
          "day": {"type": "string", "description": "today, yesterday or YYYY-MM-DD"}}}},
-    {"name": "item", "description": "One item in full by its id: title, kind, when, who gave it, who it is for, notes, steps, status, promise.",
+    {"name": "item", "description": "One item in full by its id: title, kind, when, who gave it and the day it was given, who it is for, notes, steps, status, promise.",
      "input_schema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
     {"name": "search", "description": "Find by words across everything: tasks and meetings (any list the speaker may see), alerts and messages of the last 30 days, contacts, memories, the team and the staff directory.",
      "input_schema": {"type": "object", "properties": {"words": {"type": "string"}}, "required": ["words"]}},
-    {"name": "panel", "description": "The company panel's records (MD only, view only). Reports: " + ", ".join(k for k, _l, _a in datacards._PANEL_KINDS) + " (sub-franchises = house_franchises, their partners = house_partners, partners under a franchise = partner_franchise); narrowed by words (a name, an ID, a city) and a period. With filters or count_only the PANEL COUNTS for you ('kitne partners inactive hain' = report partners, filters {account_status: inactive}) and returns the total: never count rows yourself (a page holds 20 of thousands). Accepted so far: partners account_status active|inactive, payment_status active|pending|closed|none; franchises account_status active|inactive, agreement_status pending, login_status never. KYC and documents are never served by the panel: say so plainly when asked.",  # noqa: SLF001 — the one list of report kinds
+    {"name": "panel", "description": "The company panel's records (MD only, view only). Reports: " + ", ".join(k for k, _l, _a in datacards._PANEL_KINDS) + " (sub-franchises = house_franchises, their partners = house_partners, partners under a franchise = partner_franchise); narrowed by words (a name, an ID, a city) and a period. With filters or count_only the PANEL COUNTS for you ('kitne partners inactive hain' = report partners, filters {account_status: inactive}) and returns the total: never count rows yourself (a page holds 20 of thousands). Accepted so far: partners account_status active|inactive, payment_status active|pending|closed|none; franchises account_status active|inactive, agreement_status pending, login_status never. KYC and documents are never served by the panel: say so plainly when asked. person_tasks = one staff member's panel tasks (words = their name), each with the day it was given; the person tool gives the same and more.",  # noqa: SLF001 — the one list of report kinds
      "input_schema": {"type": "object", "properties": {
          "report": {"type": "string"}, "words": {"type": "string"},
          "from": {"type": "string", "description": "YYYY-MM-DD"}, "to": {"type": "string", "description": "YYYY-MM-DD"},
@@ -88,12 +88,13 @@ TOOLS = [
          "required": ["report"]}},
     {"name": "counts", "description": "How much is open on the speaker's list (total, late, due today, later or undated; official and personal for the MD), what they are waiting on from others, and (MD) how much open work each team member holds.",
      "input_schema": {"type": "object", "properties": {}}},
-    {"name": "staff", "description": "The company's STAFF: everyone in the staff panel (the staff directory), with department, level, leave and open panel tasks, counted by department. Use for 'kitne staff hain', 'staff mein kaun kaun hai', 'Accounts mein kaun hai', 'kaun chhutti par hai'. The few people with JARVIS accounts (the team in the context) are not the staff.",
+    {"name": "staff", "description": "The company's STAFF, which is also the team ('meri team', 'mere log'): everyone in the staff panel (the staff directory) plus the few with JARVIS accounts (the PA, under department Team), with department, level, leave and open panel tasks, counted by department. Use for 'kitne staff hain', 'staff mein kaun kaun hai', 'team mein kaun hai', 'Accounts mein kaun hai', 'kaun chhutti par hai'.",
      "input_schema": {"type": "object", "properties": {"department": {"type": "string", "description": "only this department, else everyone"}}}},
 ]
 
 _DAY_WORDS = {"today": 0, "aaj": 0, "tomorrow": 1, "kal": 1, "day after": 2, "day after tomorrow": 2, "parso": 2,
-              "yesterday": -1}
+              "yesterday": -1, "beete hue kal": -1, "beeta hua kal": -1, "pichhla kal": -1, "pichla kal": -1, "bita kal": -1,
+              "kal jo gaya": -1, "day before yesterday": -2, "parso jo gaya": -2, "beete hue parso": -2}
 _WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
@@ -176,6 +177,9 @@ class _Facts:
             out["for"] = a["staff_name"]
         if i.get("created_by"):
             out["from"] = i["created_by"]
+        made = _local(i.get("created_at"))
+        if made:
+            out["given"] = made.strftime("%Y-%m-%d")  # the day it was created or sent: "kab diya tha" (his test, 28 Nov 2026)
         if i.get("amount_label"):
             out["amount"] = i["amount_label"]
         if i.get("scope") == "private":
@@ -280,21 +284,22 @@ def _person(f: _Facts, a: dict) -> dict:
     for s in StaffMember.objects.filter(active=True, name__icontains=name.split()[0])[:5]:
         given = [i for i in f.dash.get("delegated") or [] if (i.get("assignee") or {}).get("staff_id") == s.id and i["status"] not in (Status.COMPLETED, Status.CANCELLED)]
         entry = {"name": s.name, "where": "staff directory (company panel)", "department": s.department,
-                 "designation": s.designation or s.level, "on_leave": s.on_leave,
+                 "designation": s.designation or s.level, "phone": s.phone or "", "email": s.email or "", "on_leave": s.on_leave,
                  "leave_until": s.leave_until.isoformat() if s.leave_until else "",
                  "open_tasks_in_panel": s.open_tasks, "given_by_speaker_through_jarvis_open": len(given),
                  "given_through_jarvis": [f.brief(i) for i in given[:5]]}
         # Their tasks as the panel holds them now (titles, status, who gave them), whoever gave them and from
         # wherever: the panel is the one record (his live test, 25 Nov 2026: "what are those?" must name them).
         client = tp_client()
-        if hasattr(client, "person_tasks"):
+        if hasattr(client, "person_tasks") and _panel_down():
+            entry["panel_tasks_error"] = "the panel refused this server a moment ago; its tasks are not read again yet"
+        elif hasattr(client, "person_tasks"):
             try:
                 rows = [t for t in client.person_tasks(s.external_id, status="all") if t.get("status") != "done"]
-                entry["panel_tasks"] = [{"id": t.get("legacy_id") or t.get("uuid"), "title": t.get("title"), "status": t.get("status"),
-                                         "priority": t.get("priority"), "due": t.get("due_at") or "", "from": t.get("sender_name") or t.get("sender_key") or ""}
-                                        for t in rows[:10]]
+                entry["panel_tasks"] = [_panel_task(t) for t in rows[:10]]
                 entry["open_tasks_in_panel"] = len(rows)
             except Exception as exc:  # noqa: BLE001 — the panel is another server; its failure is a fact for the model
+                _note_panel_failure()
                 entry["panel_tasks_error"] = f"the panel could not be read: {type(exc).__name__}"
         out["found"].append(entry)
         f.person_named = f.person_named or s.name
@@ -350,7 +355,10 @@ def _item(f: _Facts, a: dict) -> dict:
 
 
 def _search(f: _Facts, a: dict) -> dict:
-    words = [w for w in re.findall(r"\w+", str(a.get("words") or "").lower()) if len(w) > 2]
+    from . import evidence  # noqa: PLC0415 — evidence builds on this module
+    # Titles are Latin ("Site visit – Farmhouse"): a word searched in Devanagari ("फार्महाउस") is written out first
+    # (29 Nov 2026: the bank's "Farmhouse ke tasks dikhao" came back "koi task nahi mila" after a search found nothing).
+    words = [evidence.latin(w) for w in re.findall(r"[\wऀ-ॿ]+", str(a.get("words") or "").lower()) if len(w) > 2]
     if not words:
         return {"error": "no words"}
 
@@ -358,23 +366,74 @@ def _search(f: _Facts, a: dict) -> dict:
         low = (text or "").lower()
         return any(w in low for w in words)
 
-    items = [f.brief(i) for i in f.everything() if hit(i.get("title", "")) or hit(i.get("description") or i.get("notes") or "")][:15]
+    def near(text: str) -> bool:
+        """A title or a name: the word as written, or one that sounds the same (Mehta heard as "maita", 29 Nov 2026)."""
+        if hit(text):
+            return True
+        heard = {evidence.sounds(w) for w in words if len(w) >= 4}
+        return bool(heard) and any(evidence.sounds(tok) in heard for tok in re.findall(r"[a-z]+", (text or "").lower()) if len(tok) >= 4)
+
+    items = [f.brief(i) for i in f.everything() if near(i.get("title", "")) or hit(i.get("description") or i.get("notes") or "")][:15]
     since = timezone.now() - timedelta(days=30)
     alerts = [{"id": str(al.id), "what": al.kind, "title": al.title, "body": (al.body or "")[:160],
                "from": al.sender.spoken_name if al.sender_id else "JARVIS", "when": tu.to_local(al.created_at).strftime("%Y-%m-%d %H:%M"),
                "seen": bool(al.seen_at or al.acknowledged_at)}
               for al in Alert.objects.filter(recipient=f.user, created_at__gte=since).select_related("sender").order_by("-created_at")[:400]
               if hit(al.title) or hit(al.body)][:10]
-    people = [{"name": u.spoken_name, "title": u.title_label, "department": u.department or ""} for u in services.team() if hit(u.spoken_name) or hit(u.title_label or "")]
-    staff = [{"name": s.name, "department": s.department, "designation": s.designation} for s in StaffMember.objects.filter(active=True) if hit(s.name) or hit(s.department) or hit(s.designation)][:10]
-    contacts = [{"name": c.name, "who": c.note} for c in Contact.objects.filter(owner=f.user) if hit(c.name) or hit(c.note)][:5]
+    people = [{"name": u.spoken_name, "title": u.title_label, "department": u.department or ""} for u in services.team() if near(u.spoken_name) or hit(u.title_label or "")]
+    staff = [{"name": s.name, "department": s.department, "designation": s.designation} for s in StaffMember.objects.filter(active=True) if near(s.name) or hit(s.department) or hit(s.designation)][:10]
+    contacts = [{"name": c.name, "who": c.note} for c in Contact.objects.filter(owner=f.user) if near(c.name) or hit(c.note)][:5]
     memories = [m.text for m in Memory.objects.filter(owner=f.user) if hit(m.text)][:5]
     return {"items": items, "alerts_and_messages": alerts, "team": people, "staff": staff, "contacts": contacts, "memories": memories}
+
+
+def _panel_down() -> bool:
+    from .taskpanel import sync as tp_sync  # noqa: PLC0415 — sync builds on this module's neighbours
+    return tp_sync.panel_down()
+
+
+def _note_panel_failure() -> None:
+    from django.utils import timezone as tz  # noqa: PLC0415
+    from .taskpanel import sync as tp_sync  # noqa: PLC0415
+    tp_sync._last_directory_sync["failed_at"] = tz.now()  # noqa: SLF001 — one record of the panel's health
+
+
+def _panel_task(t: dict) -> dict:
+    """One panel task as the model reads it: what, state, when due, when given, by whom."""
+    return {"id": t.get("legacy_id") or t.get("uuid"), "title": t.get("title"), "status": t.get("status"), "priority": t.get("priority"),
+            "due": t.get("due_at") or "", "given": str(t.get("created_at") or "")[:10], "from": t.get("sender_name") or t.get("sender_key") or ""}
+
+
+def _person_panel_tasks(f: _Facts, name: str) -> dict:
+    """One staff member's tasks as the panel holds them: the panel's person_tasks report wants the person, not words
+    (his test, 28 Nov 2026: "Ankur Sir" in words only brought back the panel asking for a name)."""
+    first = (name.split() or [""])[0]
+    if not first:
+        return {"error": "person_tasks needs the person's name in words"}
+    people = list(StaffMember.objects.filter(active=True, name__icontains=first)[:5])
+    if not people:
+        return {"error": f"no staff member called {name}"}
+    exact = [p for p in people if p.name.casefold() == name.casefold()]
+    if len(people) > 1 and not exact:
+        return {"ask": "which one", "people": [p.name for p in people]}
+    s = exact[0] if exact else people[0]
+    client = tp_client()
+    if not hasattr(client, "person_tasks"):
+        return {"error": "the company panel is not connected on this server"}
+    try:
+        rows = [_panel_task(t) for t in client.person_tasks(s.external_id, status="all")]
+    except Exception as exc:  # noqa: BLE001 — the panel is another server; its failure is a fact for the model
+        return {"error": f"the panel could not be read: {type(exc).__name__}"}
+    open_rows = [r for r in rows if r["status"] != "done"]
+    f.person_named = s.name
+    return {"person": s.name, "department": s.department, "open": len(open_rows), "done": len(rows) - len(open_rows), "tasks": open_rows[:25]}
 
 
 def _panel(f: _Facts, a: dict) -> dict:
     if not f.user.is_md:
         return {"error": "the company panel is only for the MD"}
+    if str(a.get("report") or "") == "person_tasks":
+        return _person_panel_tasks(f, " ".join(str(a.get("words") or "").split()))
     filters = {k: str(v) for k, v in (a.get("filters") or {}).items() if v} if isinstance(a.get("filters"), dict) else {}
     if a.get("count_only") or filters:
         # The panel counts under its own filters (result_mode=count): the exact total, no rows, no guessing.
@@ -411,17 +470,20 @@ def _counts(f: _Facts, a: dict) -> dict:
 
 
 def _staff(f: _Facts, a: dict) -> dict:
-    """The staff panel's people as JARVIS holds them (synced from the panel): the whole company, by department."""
-    dept = " ".join(str(a.get("department") or "").lower().split())
-    rows = [s for s in StaffMember.objects.filter(active=True).order_by("department", "name")
-            if not dept or dept in (s.department or "").lower()]
+    """The staff exactly as the staff card shows them (listviews.people_view: the panel's directory plus the team members
+    with JARVIS accounts, the MD's own entry left out, the same department names), so what is said and what is on
+    the screen never disagree (his test, 28 Nov 2026: the card said 8 teams, the voice said 7)."""
+    from . import listviews  # noqa: PLC0415 — listviews builds on datacards, which builds on this module
+
+    dept = " ".join(str(a.get("department") or "").split())
+    rows = listviews.people_view(f.user, {"group": dept, "filter": "", "who": ""}).get("rows") or []
     by_dept: dict[str, int] = {}
-    for s in rows:
-        by_dept[s.department or "No department"] = by_dept.get(s.department or "No department", 0) + 1
-    people = [{"name": s.name, "department": s.department, "level": s.designation or s.level, "on_leave": s.on_leave,
-               "leave_until": s.leave_until.isoformat() if s.leave_until else "", "open_panel_tasks": s.open_tasks} for s in rows[:60]]
+    for r in rows:
+        by_dept[r["who"]] = by_dept.get(r["who"], 0) + 1
+    people = [{"name": r["title"], "department": r["who"], "level": r["kind"], "on_leave": bool(r.get("on_leave")),
+               "leave": r.get("status") or "", "open_tasks": r.get("assigned", 0), "late": r.get("late", 0)} for r in rows[:60]]
     return {"count": len(rows), "by_department": by_dept, "people": people,
-            "note": "the staff panel's directory; the team with JARVIS accounts is separate" if not dept else ""}
+            "note": "the staff card's own list: the panel's directory plus the team members with JARVIS accounts" if not dept else ""}
 
 
 _LOOKUPS = {"diary": _diary, "next_up": _next_up, "person": _person, "waiting": _waiting, "item": _item,

@@ -42,7 +42,8 @@ class FakeApi:
             {"user_key": "bijender", "name": "Mr. Bijender ( Admin)", "dept": "admin", "assignment_dept": "admin", "level": 3, "level_name": "Senior",
              "role": "admin", "active": True, "main": True, "on_leave": False, "leave_until": None, "open_tasks": 0},
             {"user_key": "nikki", "name": "NIKKI", "dept": "acc", "assignment_dept": "acc", "level": 3, "level_name": "Senior", "role": "exec",
-             "active": True, "main": False, "on_leave": False, "leave_until": None, "open_tasks": 2},
+             "active": True, "main": False, "on_leave": False, "leave_until": None, "open_tasks": 2,
+             "phone": "+91 98765 00011", "email": "nikki@example.com"},
             {"user_key": "kajal", "name": "Kajal", "dept": "cc", "assignment_dept": "cc", "level": 1, "level_name": "Junior", "role": "exec",
              "active": True, "main": False, "on_leave": True, "leave_until": (tu.today_local() + timedelta(days=2)).isoformat(), "open_tasks": 0},
             {"user_key": "staff_24", "name": "QTC Developer2", "dept": "admin", "assignment_dept": "admin", "level": 2, "level_name": "Executive",
@@ -187,6 +188,12 @@ class GatewayTests(BaseCase):
         StaffMember.objects.all().delete()
         TaskPanelLink.objects.all().delete()
         services.sync_staff(self.md)
+
+    def test_the_directory_keeps_each_persons_phone_and_email(self):
+        # Their directory carries phone and email (their note, 28 Nov 2026): kept on the row, blank when not given.
+        nikki = StaffMember.objects.get(external_id="nikki")
+        self.assertEqual((nikki.phone, nikki.email), ("+91 98765 00011", "nikki@example.com"))
+        self.assertEqual((StaffMember.objects.get(external_id="kajal").phone, StaffMember.objects.get(external_id="kajal").email), ("", ""))
 
     def test_signature_matches_the_contracts_test_vector(self):
         text = gateway.canonical("GET", "/taskPanel/api.php", {"route": "tasks", "status": "open", "page": "1"}, "1795400000", "abcdefghijklmnop1234", b"")

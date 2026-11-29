@@ -4,16 +4,16 @@ the phone. The model here is a scripted double; the tools run for real."""
 import json
 import os
 import unittest
-from datetime import time
+from datetime import time, timedelta
 from unittest import mock
 
 import anthropic
 import httpx
 from django.test import override_settings
 
-from core import act, services
+from core import act, ask, services
 from core import timeutils as tu
-from core.models import BrainThread, Kind, Priority, SharedTask
+from core.models import BrainThread, Kind, Priority, PrivateTask, SharedTask, StaffMember, Status
 from core.tests import BaseCase, _cmd, _workday
 
 
@@ -108,6 +108,544 @@ class ActPathTests(BaseCase):
         self.assertIn("Test GST review", json.dumps(sent[:-1], ensure_ascii=False))
         self.assertEqual(BrainThread.objects.get(user=self.md).turns, 2)
 
+    def test_the_people_and_days_a_sentence_names_are_looked_up_before_the_model_reads_it(self):
+        # 28 Nov 2026: "Gauri ka number" cost two model rounds (ask for the tool, then answer). The lookups the model
+        # would call run first and ride with the sentence, so the answer comes in one round; the tools stay for more.
+        StaffMember.objects.create(external_id="u-24", name="GAURI", department="Customer Care", designation="Executive",
+                                   phone="+91 99587 25485", active=True)
+        model = _FakeModel({"say_en": "Gauri ka number +91 99587 25485 hai.", "say_hi": "गौरी का नंबर +91 99587 25485 है।", "about": []})
+        with mock.patch("core.ask.tp_client", return_value=object()):  # no panel: the person lookup still answers from the directory
+            d = self.say("Gauri ka number kya hai", model)
+        self.assertEqual((d["spoken_reply"], len(model.requests)), ("Gauri ka number +91 99587 25485 hai.", 1))
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('<evidence fetched_for="GAURI" status="complete" marks="person:GAURI=', turn)
+        self.assertIn("+91 99587 25485", turn)
+        self.assertLess(turn.index("<evidence"), turn.index("<said>"))
+        # A day word brings that day's diary; a name that is nobody on the staff brings a search for the item.
+        model2 = _FakeModel({"say_en": "Kal 10:30 baje Sharma ji ke saath.", "say_hi": "", "about": [str(self.sharma.id)]})
+        self.say("kal meri pehli meeting kaunsi hai, Sharma ji wali hi na", model2)
+        turn = model2.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('fetched_for="kal, sharma"', turn)
+        self.assertIn("Meeting with Sharma ji", turn)
+        self.assertEqual(len(model2.requests), 1)
+        # Nothing named: nothing fetched, nothing added.
+        model3 = _FakeModel({"say_en": "Ji.", "say_hi": "जी।", "about": []})
+        self.say("theek hai", model3)
+        self.assertNotIn("<evidence", model3.requests[0]["messages"][-1]["content"][0]["text"])
+
+    def test_a_lookup_that_misses_its_deadline_is_marked_incomplete_not_empty(self):
+        import time as clock  # noqa: PLC0415
+        from core import evidence  # noqa: PLC0415
+
+        def slow():
+            clock.sleep(0.4)
+            return {"never": "seen"}
+
+        work = [("person:Ankur Sir", "Ankur Sir", slow, True), ("diary:kal", "kal", (lambda: {"items": []}), False)]
+        with mock.patch("core.evidence.PANEL_SECONDS", 0.1), mock.patch("core.evidence.LOCAL_SECONDS", 0.05):
+            results, fetched, late = evidence.run_jobs(work, threads=True)
+        self.assertEqual((fetched, late, results), (["kal"], ["Ankur Sir"], {"diary:kal": {"items": []}}))
+        # In line (the test runner's way) everything is fetched, and a failing lookup is a fact, not the turn's end.
+        results, fetched, late = evidence.run_jobs([("staff", "staff", (lambda: 1 / 0), False)], threads=False)
+        self.assertEqual((fetched, late), (["staff"], []))
+        self.assertIn("ZeroDivisionError", results["staff"]["error"])
+
+    def test_the_same_utterance_id_again_is_the_same_turn_whatever_the_words(self):
+        # The line gives each committed sentence one id (28 Nov 2026); the server reads it again as the same turn,
+        # even when the voice model wrote the words differently the second time.
+        sid = str(self.sharma.id)
+        model = _FakeModel([("edit_item", {"id": sid, "title": "GST review"})], lambda r: {"say_en": "Done: GST review.", "say_hi": "", "about": [sid]})
+        with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=model):
+            d1 = act.run(self.md, "Sharma ji wali meeting ka naam GST review rakh do", utterance="item_abc")
+            with mock.patch("core.act.SAME_TURN_SECONDS", -1):  # the words alone would not make it a repeat
+                d2 = act.run(self.md, "Sharma ji wali meeting ka naam GST review rakh do please", utterance="item_abc")
+                d3 = act.run(self.md, "Sharma ji wali meeting ka naam GST review rakh do please", utterance="item_xyz")
+        self.assertEqual((d1["spoken_reply"], d1.get("duplicate")), ("Done: GST review.", None))
+        self.assertEqual((d2["spoken_reply"], d2["duplicate"]), ("Done: GST review.", True))
+        self.assertIsNotNone(d3)
+        self.assertIsNone(d3.get("duplicate"))
+
+    def test_a_filler_gets_silence_and_stays_in_the_thread(self):
+        # His test, 28 Nov 2026: "okay" got "Boliye.", "hello" got "Sun raha hoon." between his real sentences.
+        model = _FakeModel({"silent": True})
+        d = self.say("okay", model)
+        self.assertEqual((d["silent"], d["spoken_reply"], d["speak_text"], d["view"], d["action"]), (True, "", "", None, "answer"))
+        self.assertEqual(BrainThread.objects.get(user=self.md).turns, 1)  # the words stay: the next sentence is read with them
+        self.assertIn('{"silent": true}', model.requests[0]["system"][0]["text"])
+        model2 = _FakeModel({"say_en": "30 minute ki hai.", "say_hi": "30 मिनट की है।", "about": [str(self.sharma.id)]})
+        self.say("kitni der ki hai meeting", model2)
+        self.assertIn("okay", json.dumps(model2.requests[0]["messages"][:-1], ensure_ascii=False))
+
+    def test_a_sure_change_given_with_its_line_ends_in_one_round(self):
+        # 28 Nov 2026: a change cost two rounds (the tool, then the line). Given with said_if_done and reported done,
+        # the line is said and the turn ends; a clash or a failure still comes back to the model.
+        sid = str(self.sharma.id)
+        model = _FakeModel([("edit_item", {"id": sid, "minutes": 40, "said_if_done": "Sharma ji wali meeting 40 minute ki kar di.",
+                                            "said_if_done_hi": "शर्मा जी वाली मीटिंग 40 मिनट की कर दी।"})])
+        d = self.say("kal Sharma ji wali meeting 40 minute ki kar do", model)
+        self.sharma.refresh_from_db()
+        self.assertEqual(self.sharma.estimated_minutes, 40)
+        self.assertEqual((d["spoken_reply"], d["reply_hi"], d["booked"], len(model.requests)),
+                         ("Sharma ji wali meeting 40 minute ki kar di.", "शर्मा जी वाली मीटिंग 40 मिनट की कर दी।", True, 1))
+        self.assertEqual(services.last_view(self.md)["items"][0]["id"], sid)
+        self.assertEqual(BrainThread.objects.get(user=self.md).turns, 1)
+        # The tool never sees the line; the args it gets are its own.
+        self.assertNotIn("said_if_done", json.dumps(model.requests[0]["messages"], ensure_ascii=False))
+        # A clash: the line is held back and the model reads the fact as before.
+        mid = str(self.mehta.id)
+        model2 = _FakeModel([("move_item", {"id": mid, "time": "10:30", "said_if_done": "Mehta ji 10:30 pe."})],
+                            lambda r: {"say_en": "Sharma ji 10:30 pe hain; Mehta ji ko 11 rakh dun?", "say_hi": "", "about": [mid]})
+        d = self.say("Mehta ji wali 10:30 kar do", model2)
+        self.assertEqual((d["spoken_reply"], len(model2.requests)), ("Sharma ji 10:30 pe hain; Mehta ji ko 11 rakh dun?", 2))
+
+    def test_a_named_screen_action_or_the_briefing_goes_to_the_fixed_engine_without_a_second_reading(self):
+        # 28 Nov 2026: "Open settings" cost 7 s because the hand-off made the old reader re-read the sentence.
+        model = _FakeModel([("old_engine", {"screen": "open_settings"})])
+        d = self.say("settings kholo", model)  # the fixed engine must not ask the model: say() asserts that
+        self.assertEqual((d["action"], d["screen_action"], d["engine"]), ("screen", "open_settings", "act"))
+        self.assertTrue(d["spoken_reply"])
+        model2 = _FakeModel([("old_engine", {"briefing": True})])
+        d = self.say("aaj ka briefing do", model2)
+        self.assertEqual(d["action"], "briefing")
+        model3 = _FakeModel([("old_engine", {"end": True})])
+        d = self.say("bas, thank you", model3)
+        self.assertEqual(d["action"], "end")
+
+    def test_a_sentence_committed_in_two_pieces_is_one_turn_and_a_repeated_line_is_counted(self):
+        # The second piece arrives as the whole sentence with a word more (the voice model wrote it again): one turn.
+        model = _FakeModel({"say_en": "Here's your staff list.", "say_hi": "यह रही आपकी स्टाफ़ लिस्ट।", "about": [], "show": "people"})
+        with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=model):
+            d1 = act.run(self.md, "show me my staff list", utterance="item_1")
+            d2 = act.run(self.md, "show me my staff list please", utterance="item_2")
+            d3 = act.run(self.md, "staff list", utterance="item_3")  # too short to stand for the whole sentence
+        self.assertEqual((d1.get("duplicate"), d2["duplicate"]), (None, True))
+        self.assertEqual((d3.get("duplicate"), len(model.requests), d3["spoken_reply"]), (None, 2, "Ji."))  # the fake's default line
+        # The same line as the last turn again is a warning in the log (measured, then fixed at its cause).
+        model2 = _FakeModel({"say_en": "Ji.", "say_hi": "जी।", "about": []})
+        with self.assertLogs("jarvis.act", level="WARNING") as logs, mock.patch("core.act.SAME_TURN_SECONDS", -1):
+            self.say("staff list dikhao", model2)
+        self.assertTrue(any("same line as the last turn" in line for line in logs.output), logs.output)
+
+    def test_a_clash_question_is_kept_on_the_server_and_haan_runs_the_plan_it_offered(self):
+        # 28 Nov 2026: the clash's plan lives in a PendingAsk row, so "haan" applies exactly what was offered, after a
+        # reconnect or a thread restart too, and never the same question twice.
+        from core.models import BrainRefs, PendingAsk  # noqa: PLC0415
+        sid, mid = str(self.sharma.id), str(self.mehta.id)
+        model = _FakeModel([("move_item", {"id": sid, "time": "16:00"})],
+                           lambda r: {"say_en": f"4 baje Mehta ji hain. Sharma ji ko {r['t1_0']['suggested']['time']} rakh dun?", "say_hi": "", "about": [sid]})
+        d = self.say("Sharma ji wali meeting 4 baje kar do", model)
+        self.assertIn("rakh dun?", d["spoken_reply"])
+        row = PendingAsk.objects.get(user=self.md, status="open")
+        self.assertEqual((row.kind, row.plan["tool"], row.plan["target"], row.plan["blockers"]), ("clash", "move_item", sid, [mid]))
+        self.assertEqual(row.plan["args"]["time"], "16:00")
+        self.assertTrue(row.plan["suggested"]["time"] > "16:00")
+        state = BrainRefs.objects.get(user=self.md)
+        self.assertEqual((state.focus["id"], state.secondary["id"]), (sid, mid))
+        # The next turn (after the day's thread was wiped, as a restart or a reconnect would) still sees the question.
+        BrainThread.objects.filter(user=self.md).update(messages_json="[]")
+        model2 = _FakeModel([("answer_asked", {"decision": "yes", "option": "suggested"})],
+                            lambda r: {"say_en": f"Done: Sharma ji {r['t1_0']['when']}.", "say_hi": "", "about": [sid]})
+        d = self.say("haan", model2)
+        turn = model2.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('<asked kind="clash">', turn)
+        self.assertIn(f"[{mid}]", turn)
+        self.assertIn('<refs focus="[' + sid, turn)
+        self.sharma.refresh_from_db()
+        self.assertEqual(tu.to_local(self.sharma.due_at).strftime("%H:%M"), row.plan["suggested"]["time"])
+        row.refresh_from_db()
+        self.assertEqual(row.status, "answered")
+        self.assertTrue(d["booked"])
+
+    def test_a_plan_whose_items_moved_meanwhile_is_not_applied(self):
+        from core.models import PendingAsk  # noqa: PLC0415
+        sid, mid = str(self.sharma.id), str(self.mehta.id)
+        model = _FakeModel([("move_item", {"id": sid, "time": "16:00"})], lambda r: {"say_en": "Mehta ji 4 baje hain; 4:30 rakh dun?", "say_hi": "", "about": [sid]})
+        self.say("Sharma ji wali meeting 4 baje kar do", model)
+        # Meanwhile Mehta ji's meeting was moved by hand: the stored plan no longer matches the diary.
+        services.update_private_task(self.md, mid, {"due_time": time(17, 0)}, self.mehta.version)
+        model2 = _FakeModel([("answer_asked", {"decision": "yes", "option": "suggested"})],
+                            lambda r: {"say_en": "Mehta ji ab 5 baje hain; Sharma ji 4 baje rakh dun?", "say_hi": "", "about": [sid]})
+        d = self.say("haan", model2)
+        last = model2.requests[1]["messages"][-1]["content"][0]["content"]
+        self.assertIn('"changed": true', last)
+        self.assertEqual(PendingAsk.objects.get(user=self.md).status, "superseded")
+        self.assertFalse(d["booked"])
+        self.sharma.refresh_from_db()
+        self.assertEqual(tu.to_local(self.sharma.due_at).strftime("%H:%M"), "10:30")  # untouched
+
+    def test_an_expired_question_is_read_as_expired_and_a_late_haan_does_nothing(self):
+        from core.models import PendingAsk  # noqa: PLC0415
+        sid = str(self.sharma.id)
+        model = _FakeModel([("move_item", {"id": sid, "time": "16:00"})], lambda r: {"say_en": "4:30 rakh dun?", "say_hi": "", "about": [sid]})
+        self.say("Sharma ji wali meeting 4 baje kar do", model)
+        PendingAsk.objects.filter(user=self.md).update(expires_at=tu.now_local() - timedelta(minutes=1))
+        model2 = _FakeModel([("answer_asked", {"decision": "yes", "option": "suggested"})],
+                            lambda r: {"say_en": "Sharma ji ko 4:30 kar dun?", "say_hi": "", "about": [sid]})
+        self.say("haan", model2)
+        turn = model2.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('<asked status="expired" kind="clash">', turn)
+        self.assertIn("ran out", model2.requests[1]["messages"][-1]["content"][0]["content"])
+        self.assertEqual(PendingAsk.objects.get(user=self.md).status, "expired")
+        self.sharma.refresh_from_db()
+        self.assertEqual(tu.to_local(self.sharma.due_at).strftime("%H:%M"), "10:30")
+
+    def test_a_which_one_the_model_asked_is_kept_and_pehli_runs_the_stored_instruction(self):
+        from core.models import PendingAsk  # noqa: PLC0415
+        sid, mid = str(self.sharma.id), str(self.mehta.id)
+        model = _FakeModel({"say_en": "Do meetings hain: Sharma ji 10:30 ya Mehta ji 4 baje?", "say_hi": "", "about": [sid, mid],
+                            "ask": {"kind": "which_one", "ids": [sid, mid], "then": {"tool": "cancel_items", "args": {}}}})
+        d = self.say("kal wali meeting cancel kar do", model)
+        row = PendingAsk.objects.get(user=self.md, status="open")
+        self.assertEqual((row.kind, [o["id"] for o in row.options], row.plan["then"]["tool"]), ("which_one", [sid, mid], "cancel_items"))
+        BrainThread.objects.filter(user=self.md).update(messages_json="[]")  # a restart loses nothing
+        model2 = _FakeModel([("answer_asked", {"decision": "yes", "which": [sid]})],
+                            lambda r: {"say_en": "Sharma ji wali cancel kar di.", "say_hi": "", "about": [sid]})
+        d = self.say("pehli wali", model2)
+        self.assertIn('<asked kind="which_one">', model2.requests[0]["messages"][-1]["content"][0]["text"])
+        self.sharma.refresh_from_db()
+        self.mehta.refresh_from_db()
+        self.assertEqual((self.sharma.status, self.mehta.status), (Status.CANCELLED, Status.OPEN))
+        self.assertEqual(PendingAsk.objects.get(user=self.md).status, "answered")
+        self.assertTrue(d["booked"])
+
+    def test_a_change_on_an_item_that_moved_since_the_model_saw_it_is_refused_with_the_fresh_item(self):
+        # 28 Nov 2026: the model acts on the picture it was given. An item it never saw in this thread (beyond the
+        # listed ones, an id out of old text) or one that moved since is refused with the item as it is now, and the
+        # change goes through once the model has looked at it.
+        mid = str(self.mehta.id)
+        with mock.patch("core.act.OPEN_ITEMS_PER_LIST", 1):  # only Sharma ji's 10:30 is listed; Mehta ji's 4 PM is "+1 more"
+            model = _FakeModel({"say_en": "Ji.", "say_hi": "", "about": []})
+            self.say("theek hai", model)
+            self.assertNotIn(mid, model.requests[0]["messages"][0]["content"][0]["text"])
+            # The sentence names nobody, so no evidence shows the item either: the model acts on an id it never saw.
+            model2 = _FakeModel([("move_item", {"id": mid, "time": "15:00"})], [("item", {"id": mid})], [("move_item", {"id": mid, "time": "15:00"})],
+                                lambda r: {"say_en": "Done: Mehta ji 3 baje.", "say_hi": "", "about": [mid]})
+            d = self.say("us wali ko 3 baje kar do", model2)
+        first = model2.requests[1]["messages"][-1]["content"][0]["content"]
+        self.assertIn('"changed": true', first)
+        self.assertIn("not seen it", first)
+        self.mehta.refresh_from_db()
+        self.assertEqual((tu.to_local(self.mehta.due_at).strftime("%H:%M"), d["spoken_reply"], len(model2.requests)), ("15:00", "Done: Mehta ji 3 baje.", 4))
+        # Seen now: a change by hand after this turn is caught by its version next time (no listing refreshes it).
+        services.update_private_task(self.md, mid, {"notes": "moved by hand"}, PrivateTask.objects.get(id=mid).version)
+        with mock.patch("core.act.OPEN_ITEMS_PER_LIST", 1):
+            model3 = _FakeModel([("edit_item", {"id": mid, "title": "Site visit"})], lambda r: {"say_en": r["t1_0"].get("note", "")[:40], "say_hi": "", "about": [mid]})
+            self.say("isko site visit naam do", model3)
+        self.assertIn('"changed": true', model3.requests[1]["messages"][-1]["content"][0]["content"])
+        self.mehta.refresh_from_db()
+        self.assertEqual(self.mehta.title, "Meeting with Mehta ji")
+
+    def test_kal_is_resolved_by_the_tense_and_the_reply_must_name_the_day(self):
+        # 28 Nov 2026: "kal ki meeting kaisi rahi" is yesterday, "kal ki meeting kab hai" tomorrow; the date rides with the
+        # sentence, the diary for that date is fetched, and a line that does not name the day is counted.
+        from core.models import BrainRefs  # noqa: PLC0415
+        today = tu.today_local()
+        yesterday, tomorrow = (today - timedelta(days=1)).isoformat(), (today + timedelta(days=1)).isoformat()
+        model = _FakeModel({"say_en": "Kal 3 meetings hui thi.", "say_hi": "", "about": []})
+        with self.assertLogs("jarvis.act", level="WARNING") as logs:
+            self.say("kal ki meetings kaisi rahi", model)
+        turn = model.requests[0]["messages"][0]["content"][0]["text"]
+        self.assertIn(f'<day word="kal" date="{yesterday}"', turn)
+        self.assertIn('direction="past" basis="tense:past" say_date="true"/>', turn)
+        self.assertIn(f'"day": "{yesterday}"', turn)  # the diary fetched for that day, not for tomorrow
+        self.assertTrue(any("did not name the day" in line for line in logs.output), logs.output)
+        self.assertEqual(BrainRefs.objects.get(user=self.md).last_day["direction"], "past")
+        model2 = _FakeModel({"say_en": f"Kal, {today + timedelta(days=1):%A} ko koi meeting nahi hai.", "say_hi": "", "about": []})
+        self.say("kal ki pehli meeting kab hai", model2)
+        turn = model2.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn(f'<day word="kal" date="{tomorrow}" weekday="{today + timedelta(days=1):%A}" direction="future" basis="tense:future"', turn)
+        # A short follow-up keeps the last direction; "aur parso?" after a question about tomorrow is the day after.
+        model3 = _FakeModel({"say_en": "Parso bhi kuch nahi.", "say_hi": "", "about": []})
+        self.say("aur parso?", model3)
+        self.assertIn(f'<day word="parso" date="{(today + timedelta(days=2)).isoformat()}" weekday=', model3.requests[0]["messages"][-1]["content"][0]["text"])
+
+    def test_the_model_reads_a_window_of_the_day_and_the_rest_as_a_recap(self):
+        # 28 Nov 2026: by evening the whole day (40k tokens) rode along on every call and cost two seconds a round.
+        # The model now reads the last turns; the earlier ones are folded into a recap, and the day is kept whole.
+        for n in range(act.WINDOW_TURNS + 1):
+            with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=_FakeModel({"say": f"जी, {n}।"})):
+                act.run(self.md, f"theek hai number {n}")
+        row = BrainThread.objects.get(user=self.md)
+        self.assertEqual((row.turns, row.anchor), (act.WINDOW_TURNS + 1, 0))  # the window moves when the NEXT turn loads
+        model = _FakeModel({"say": "जी।"})
+        with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=model):
+            act.run(self.md, "aur ek baat")
+        row.refresh_from_db()
+        sent = model.requests[0]["messages"]
+        self.assertGreater(row.anchor, 0)
+        self.assertLessEqual(sum(1 for m in sent if m["role"] == "user" and "<said>" in json.dumps(m)), act.KEEP_TURNS + 1)
+        self.assertIn("<earlier_today>", sent[0]["content"][0]["text"])        # the recap rides once, ahead of the window
+        self.assertIn("Speaker: theek hai number 0", sent[0]["content"][0]["text"])
+        self.assertNotIn("<earlier_today>", sent[-1]["content"][0]["text"])    # not again in the turn itself
+        self.assertIn("JARVIS: जी, 0।", row.recap)
+        self.assertEqual(len([m for m in json.loads(row.messages_json) if m["role"] == "user" and "<said>" in json.dumps(m)]), act.WINDOW_TURNS + 2)  # the day is whole
+        # The window stays put for the next turns (the cached prefix holds), until it has grown past the limit again.
+        anchor = row.anchor
+        with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=_FakeModel({"say": "जी।"})):
+            act.run(self.md, "theek hai phir")
+        row.refresh_from_db()
+        self.assertEqual(row.anchor, anchor)
+
+    def test_one_say_in_the_speakers_script_is_spoken_and_shown_as_it_is(self):
+        d = self.say("Gauri ka number kya hai", _FakeModel({"say": "गौरी का नंबर 9958725485 है।", "about": []}))
+        self.assertEqual((d["speak_lang"], d["speak_text"], d["spoken_reply"], d["reply_hi"]),
+                         ("hi", "गौरी का नंबर 9958725485 है।", "गौरी का नंबर 9958725485 है।", "गौरी का नंबर 9958725485 है।"))
+        d = self.say("what is Gauri's number", _FakeModel({"say": "Gauri's number is 9958725485.", "about": []}))
+        self.assertEqual((d["speak_lang"], d["speak_text"], d["reply_hi"]), ("en", "Gauri's number is 9958725485.", ""))
+        # A sure change with one Devanagari line is spoken as Hindi too.
+        sid = str(self.sharma.id)
+        d = self.say("Sharma ji wali 40 minute ki kar do", _FakeModel([("edit_item", {"id": sid, "minutes": 40, "said_if_done": "शर्मा जी वाली मीटिंग 40 मिनट की कर दी।"})]))
+        self.assertEqual((d["speak_lang"], d["speak_text"]), ("hi", "शर्मा जी वाली मीटिंग 40 मिनट की कर दी।"))
+
+    def test_a_refusing_panel_is_left_alone_for_a_while(self):
+        # 28 Nov 2026: every staff question waited 1.3 s for the panel to refuse the laptop's address, every time.
+        from core.taskpanel import sync as tp_sync  # noqa: PLC0415
+        from core.taskpanel.client import TaskPanelError  # noqa: PLC0415
+        tp_sync._last_directory_sync["at"] = None  # noqa: SLF001
+        tp_sync._last_directory_sync.pop("failed_at", None)  # noqa: SLF001
+        refused = mock.Mock()
+        refused.directory.side_effect = TaskPanelError(403, "ip_not_allowed", "This address is not allowed")
+        with mock.patch("core.taskpanel.sync.get_client", return_value=refused):
+            with self.assertRaises(TaskPanelError):
+                tp_sync.sync_directory(self.md, force=True)
+            self.assertTrue(tp_sync.panel_down())
+            self.assertEqual(tp_sync.sync_directory(self.md), 0)   # not asked again while it is down
+        self.assertEqual(refused.directory.call_count, 1)
+        tp_sync._last_directory_sync.pop("failed_at", None)  # noqa: SLF001
+        self.assertFalse(tp_sync.panel_down())
+
+    def test_devanagari_names_and_staff_words_are_matched_for_the_prefetch(self):
+        from core import evidence  # noqa: PLC0415
+        self.assertEqual([evidence.latin(w) for w in ("गौरी", "निक्की", "अंकुर", "हिमांशु", "शर्मा", "Gauri")],
+                         ["gauri", "nikki", "ankur", "himanshu", "sharma", "gauri"])
+        # The rough Latin ("manasi", "mehata") still finds the name: the match allows for the dropped vowel.
+        self.assertTrue(all(evidence._same_name(w, p) for w, p in (("मानसी", "Mansi"), ("मेहता", "Mehta"), ("गौरी", "GAURI"), ("niki", "NIKKI"))))  # noqa: SLF001
+        self.assertFalse(evidence._same_name("मानसी", "Mehta"))  # noqa: SLF001
+        StaffMember.objects.create(external_id="u-24", name="GAURI", department="Customer Care", designation="Executive", active=True)
+        model = _FakeModel({"say": "गौरी का नंबर नहीं लिखा है।", "about": []})
+        with mock.patch("core.ask.tp_client", return_value=object()):
+            self.say("गौरी का नंबर क्या है", model)
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('fetched_for="GAURI"', turn)
+        model2 = _FakeModel({"say": "ये रही।", "show": "people", "about": []})
+        self.say("मेरे स्टाफ की लिस्ट दिखाओ", model2)
+        self.assertIn('fetched_for="staff"', model2.requests[0]["messages"][-1]["content"][0]["text"])
+        model3 = _FakeModel({"say": "कल 10:30 बजे।", "about": [str(self.sharma.id)]})
+        self.say("शर्मा जी वाली मीटिंग कब है", model3)
+        turn = model3.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('fetched_for="sharma"', turn)
+        self.assertIn("Meeting with Sharma ji", turn)
+
+    def test_a_name_heard_differently_still_meets_its_items_and_people(self):
+        from core import evidence  # noqa: PLC0415
+        # Speech recognition wrote Mehta as "मैता" (his test, 29 Nov 2026): the sound of a name is compared, not its letters.
+        self.assertEqual(evidence.sounds("मैता"), evidence.sounds("Mehta"))
+        self.assertTrue(all(evidence._same_name(w, p) for w, p in (("मैता", "Mehta"), ("Laxmi", "Lakshmi"), ("Gourav", "Gaurav"), ("Pria", "Priya"))))  # noqa: SLF001
+        self.assertFalse(evidence._same_name("Sunil", "Sunita"))  # noqa: SLF001
+        model = _FakeModel({"say": "कल 4 बजे।", "about": [str(self.mehta.id)]})
+        self.say("मैता जी वाली मीटिंग कब है", model)
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('fetched_for="maita"', turn)
+        self.assertIn("Meeting with Mehta ji", turn.split("<evidence")[1])
+
+    def test_a_lookup_already_in_the_thread_is_named_unchanged_instead_of_sent_again(self):
+        today = tu.today_local()
+        services.create_private_task(self.md, {"title": "Pay the Pune vendor", "kind": Kind.TASK, "priority": Priority.NORMAL, "due_date": today})
+        model = _FakeModel({"say": "एक काम है: Pune vendor की payment।", "about": []})
+        self.say("आज क्या क्या है", model)
+        first = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn("Pay the Pune vendor", first.split("<evidence")[1])
+        # The same day asked about again (29 Nov 2026: "aaj" in nearly every sentence put the whole day's list into
+        # the thread each time, 7,500 characters a turn): named as unchanged, not sent again.
+        model2 = _FakeModel({"say": "वही एक काम।", "about": []})
+        self.say("आज और क्या है", model2)
+        block = model2.requests[0]["messages"][-1]["content"][0]["text"].split("<evidence")[1]
+        self.assertIn('unchanged="diary:आज', block)
+        self.assertNotIn("Pay the Pune vendor", block)
+        # Something changed on the day: the list goes in full again.
+        services.create_private_task(self.md, {"title": "Call the bank", "kind": Kind.TASK, "priority": Priority.NORMAL, "due_date": today})
+        model3 = _FakeModel({"say": "दो काम हैं।", "about": []})
+        self.say("आज kitne kaam hain", model3)
+        block3 = model3.requests[0]["messages"][-1]["content"][0]["text"].split("<evidence")[1]
+        self.assertNotIn("unchanged=", block3)
+        self.assertIn("Call the bank", block3)
+
+    def test_a_plain_answer_in_the_closed_app_conversation_is_an_answer_not_a_cancel(self):
+        # 29 Nov 2026 (seen in the bank's transcripts): every brain answer through /assistant/turn/ came back as
+        # "cancel_pending" (the brain's card_done flag was read as a dropped card when no card was waiting), and the
+        # closed-app loop then kept the microphone waiting as if a question were open.
+        model = _FakeModel({"say": "कल 10:30 बजे।", "about": [str(self.sharma.id)]})
+        with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=model), \
+                mock.patch("core.ai_brain.interpret", mock.Mock(side_effect=AssertionError("the fixed engine must not read this"))):
+            r = self.md_client.post("/api/v1/assistant/turn/", {"text": "Sharma ji wali meeting kab hai"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual((r.json()["action"], r.json()["show"]), ("answer", "कल 10:30 बजे।"))
+
+    def test_a_surname_alone_marks_the_staff_match_and_waiting_words_fetch_the_alerts(self):
+        from core import evidence  # noqa: PLC0415
+        # "Gupta ji ke saath meeting" meets staff member Neha Gupta only through her surname (the bank, 29 Nov 2026: the
+        # brain set a staff meeting with her instead of his own meeting with an outside Gupta ji): the match is marked.
+        self.assertTrue(evidence._by_surname_only("kal 2 baje Gupta ji ke saath meeting rakho", "Neha Gupta"))  # noqa: SLF001
+        self.assertFalse(evidence._by_surname_only("Neha Gupta ko bolo", "Neha Gupta"))  # noqa: SLF001
+        self.assertFalse(evidence._by_surname_only("Nikki ko bolo", "Nikki"))  # noqa: SLF001
+        model = _FakeModel({"say": "कल 2 बजे गुप्ता जी के साथ मीटिंग रख दी।", "about": []})
+        with mock.patch("core.ask.tp_client", return_value=object()):
+            self.say("kal 2 baje Gupta ji ke saath meeting rakho", model)  # Neha Gupta is on the mock panel's staff
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('"matched_on": "surname only', turn)
+        self.assertIn("surname with ji", model.requests[0]["system"][0]["text"])
+        # Alerts and updates are fetched before the model reads the sentence (his four alert questions of 29 Nov 2026
+        # each took a tool round for the waiting list).
+        model2 = _FakeModel({"say": "कोई अपडेट नहीं।", "about": []})
+        self.say("mere liye koi update aaya?", model2)
+        self.assertIn('fetched_for="waiting"', model2.requests[0]["messages"][-1]["content"][0]["text"])
+        # A post instead of a name ("डायरेक्टर का नाम क्या है", his turn of 29 Nov 2026: a search round) brings the staff list;
+        # an English word written in Devanagari ("डेवलपर" for QTC Developer2) meets the name by its consonants.
+        self.assertTrue(evidence._same_name("डेवलपर", "Developer2"))  # noqa: SLF001
+        self.assertFalse(evidence._same_name("डेवलपर", "Deepak"))  # noqa: SLF001
+        model3 = _FakeModel({"say": "डायरेक्टर आशा हैं।", "about": []})
+        with mock.patch("core.ask.tp_client", return_value=object()):
+            self.say("डायरेक्टर का नाम क्या है", model3)
+        self.assertIn('fetched_for="staff"', model3.requests[0]["messages"][-1]["content"][0]["text"])
+
+    def test_undo_ends_in_one_round_with_the_engines_own_line(self):
+        # The bank, 29 Nov 2026: "nahi nahi, undo karo" took two rounds (10.7 s) only to repeat what the engine had said.
+        model = _FakeModel([("complete_item", {"id": str(self.sharma.id), "said_if_done": "हो गया।"})])
+        self.say("Sharma ji wali ho gayi", model)
+        self.assertEqual(PrivateTask.objects.get(id=self.sharma.id).status, Status.COMPLETED)
+        model2 = _FakeModel([("undo", {})])
+        d = self.say("nahi nahi, undo karo", model2)
+        self.assertEqual(len(model2.requests), 1)
+        self.assertEqual(PrivateTask.objects.get(id=self.sharma.id).status, Status.OPEN)
+        self.assertTrue(d["spoken_reply"])
+
+    def test_the_item_the_phone_spoke_about_is_the_focus_of_the_next_sentence(self):
+        # His test, 29 Nov 2026: the phone said "Meeting with Sharma ji, 6 PM" on a tap, "isko 5 baje kar do" then moved
+        # a WhatsApp task the thread had last touched. The tap now tells the brain what was spoken about.
+        r = self.md_client.post("/api/v1/assistant/focus/", {"id": str(self.sharma.id), "scope": "private", "title": "Meeting with Sharma ji"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        model = _FakeModel([("move_item", {"id": str(self.sharma.id), "time": "17:00", "said_if_done": "शर्मा जी वाली 5 बजे कर दी।"})])
+        self.say("isko 5 baje kar do", model)
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn(f'<refs focus="[{self.sharma.id}] ', turn)
+        self.assertEqual(tu.to_local(PrivateTask.objects.get(id=self.sharma.id).due_at).hour, 17)
+        # The next tap moves the focus on; the one before becomes "usko".
+        self.md_client.post("/api/v1/assistant/focus/", {"id": str(self.mehta.id), "scope": "private", "title": "Meeting with Mehta ji"}, format="json")
+        model2 = _FakeModel({"say": "कल 4 बजे।", "about": [str(self.mehta.id)]})
+        self.say("ye kab hai", model2)
+        turn2 = model2.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn(f'<refs focus="[{self.mehta.id}] ', turn2)
+        self.assertIn(f'secondary="[{self.sharma.id}] ', turn2)
+
+    def test_a_whatsapp_for_a_stranger_asks_for_the_number_and_the_number_saves_the_contact(self):
+        # His ask, 29 Nov 2026: "Sir, number ya naam bata dijiye, main contact list mein bhi daal deta hoon" (in the
+        # model's own words), then the number saves the person and a WhatsApp to that name goes to it.
+        from core import whatsapp  # noqa: PLC0415
+        from core.models import Contact  # noqa: PLC0415
+        from core.tests_whatsapp import ON  # noqa: PLC0415
+
+        with override_settings(**ON):
+            def ask(results):
+                fact = results["t1_0"]
+                self.assertIn("ask for the number", fact.get("note", ""), fact)
+                return {"say": "शर्मा जी का नंबर बता दीजिए, मैं कॉन्टैक्ट में भी डाल दूँगा।", "about": []}
+
+            model = _FakeModel([("send_whatsapp", {"to": "Sharma ji", "text": "Kal 11 baje aa jaiye"})], ask)
+            d = self.say("Sharma ji ko WhatsApp karo ki kal 11 baje aa jaiye", model)
+            self.assertIn("नंबर", d["spoken_reply"])
+            model2 = _FakeModel([("save_contact", {"name": "Sharma ji", "phone": "98765 43210", "note": "Sharma Traders", "said_if_done": "सेव कर दिया।"})])
+            d2 = self.say("98765 43210, Sharma Traders wale", model2)
+            self.assertEqual((len(model2.requests), d2["spoken_reply"]), (1, "सेव कर दिया।"))
+            c = Contact.objects.get(owner=self.md)
+            self.assertEqual((c.phone, c.note), ("919876543210", "Sharma Traders"))
+            self.assertEqual(whatsapp.number_for(self.md, "Sharma ji"), ("919876543210", f"{c.name} (contact)"))
+
+    def test_work_given_ends_in_one_round_with_the_engines_own_line(self):
+        # 28 Nov 2026: "give work" always came back for a second round that only repeated the engine's "Sent to…" line.
+        model = _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "GST return file karna", "date": _workday(1).isoformat()}]})])
+        d = self.say("Nikki ko kal tak GST return file karne ka kaam do", model)
+        self.assertEqual((len(model.requests), d["booked"]), (1, True))
+        self.assertIn("Nikki", d["spoken_reply"])
+        self.assertTrue(SharedTask.objects.filter(assignee_user=self.nikki).exists())
+
+    def test_work_for_one_staff_member_ends_in_one_round_too(self):
+        # 29 Nov 2026 (his live line): work for one panel staff member took two rounds, 10 s, when the model gave no
+        # said_if_done; the engine's own "Sent to…" line now ends the round.
+        model = _FakeModel([("give_work", {"items": [{"to": "Anil Verma", "title": "GST file", "date": _workday(1).isoformat()}]})])
+        d = self.say("Anil Verma ko kal tak GST file ka kaam do", model)
+        self.assertEqual((len(model.requests), d["booked"]), (1, True))
+        self.assertEqual((d["spoken_reply"], d["speak_text"]), ("Sent to Anil Verma.", "Anil Verma को भेज दिया।"))
+        self.assertTrue(SharedTask.objects.filter(staff__name="Anil Verma").exists())
+
+    def test_with_one_model_for_every_turn_the_prompt_never_offers_an_escalate(self):
+        # 28 Nov 2026: on GPT the strong model reads every turn; an escalate then went to the fixed engine's old reader
+        # (11 s, an English "I'm fine" for "how are you"). With no stronger reading the prompt says so.
+        model = _FakeModel({"say_en": "Ji Sir, boliye.", "say_hi": "जी सर, बोलिए।", "about": []})
+        self.say("how are you", model)
+        self.assertIn('{"escalate": true}', model.requests[0]["system"][0]["text"])
+        model2 = _FakeModel({"say_en": "Ji Sir, boliye.", "say_hi": "जी सर, बोलिए।", "about": []})
+        with override_settings(JARVIS_AI_ACT_STRONG_MODEL="claude-sonnet-5-5"):
+            d = self.say("kaise ho", model2)  # other words: the same sentence a moment later would be taken as the line's repeat
+        text = model2.requests[0]["system"][0]["text"]
+        self.assertNotIn("escalate", text)
+        self.assertIn("never hand over", text)
+        self.assertEqual(d["spoken_reply"], "Ji Sir, boliye.")
+
+    def test_past_the_time_budget_the_model_answers_from_what_it_has(self):
+        # His test, 28 Nov 2026: "Ankur Sir ke tasks kab diye gaye the" ran six rounds and 45-68 s through panel report
+        # after report while the phone gave up at 30 s. Past the budget the next round carries no tools and a note to answer.
+        model = _FakeModel([("diary", {"day": "today"})],
+                           {"say_en": "Ankur Sir ke tasks kab diye gaye, yeh panel mein nahi likha.", "say_hi": "अंकुर सर के टास्क कब दिए गए, यह पैनल में नहीं लिखा।", "about": []})
+        with mock.patch("core.act.TIME_BUDGET_SECONDS", -1):
+            d = self.say("Ankur Sir ko diye gaye tasks ki date batao", model)
+        self.assertEqual(d["spoken_reply"], "Ankur Sir ke tasks kab diye gaye, yeh panel mein nahi likha.")
+        self.assertNotIn("tool_choice", model.requests[0])
+        self.assertEqual(model.requests[1]["tool_choice"], {"type": "none"})
+        last = model.requests[1]["messages"][-1]["content"]
+        self.assertEqual([b["type"] for b in last], ["tool_result", "text"])
+        self.assertIn("No more lookups", last[-1]["text"])
+
+    def test_the_same_sentence_again_within_a_moment_is_that_turn_not_a_second_one(self):
+        # The live line commits one sentence twice at a pause (28 Nov 2026): two brains ran on it, the thread kept one and
+        # the line was said twice. The second arrival gets the first answer, marked duplicate, with nothing done again.
+        sid = str(self.sharma.id)
+        model = _FakeModel([("edit_item", {"id": sid, "title": "GST review"})], lambda r: {"say_en": "Done: GST review.", "say_hi": "", "about": [sid]})
+        d1 = self.say("Sharma ji wali meeting ka naam GST review rakh do", model)
+        never = mock.Mock(side_effect=AssertionError("the second arrival must not reach the model"))
+        d2 = self.say("Sharma ji wali meeting ka naam GST review rakh do", never)
+        self.assertEqual((d1["spoken_reply"], d1.get("duplicate")), ("Done: GST review.", None))
+        self.assertEqual((d2["spoken_reply"], d2["duplicate"]), ("Done: GST review.", True))
+        self.assertEqual((len(model.requests), BrainThread.objects.get(user=self.md).turns), (2, 1))
+        # The same words once the moment has passed are a new turn (a second "haan" to a second question).
+        with mock.patch("core.act.SAME_TURN_SECONDS", -1):
+            model3 = _FakeModel({"say_en": "Naam GST review hi hai.", "say_hi": "", "about": [sid]})
+            d3 = self.say("Sharma ji wali meeting ka naam GST review rakh do", model3)
+        self.assertEqual((d3["spoken_reply"], d3.get("duplicate")), ("Naam GST review hi hai.", None))
+
+    def test_the_tools_carry_the_day_an_item_was_given_and_a_staff_members_phone_and_panel_tasks(self):
+        # His test, 28 Nov 2026: "kab diye gaye the" found no date anywhere, and "Ankur Sir" in the panel's person_tasks
+        # report only brought back the panel asking for a name; staff and team are one list, with numbers and emails.
+        f = ask._Facts(self.md, True)  # noqa: SLF001
+        sharma = next(i for i in f.own() if str(i["id"]) == str(self.sharma.id))
+        self.assertEqual(f.brief(sharma)["given"], tu.today_local().isoformat())
+        StaffMember.objects.create(external_id="u-77", name="Ankur Sir", department="Technical Team", designation="Executive",
+                                   phone="+91 98765 43210", email="ankur@qtc.in", active=True)
+        panel = mock.Mock()
+        panel.person_tasks.return_value = [
+            {"legacy_id": "T-84", "title": "Meeting with MD", "status": "todo", "priority": "normal", "due_at": "2026-11-30",
+             "created_at": "2026-11-26T10:00:00+05:30", "sender_name": "Sir"},
+            {"legacy_id": "T-10", "title": "Old one", "status": "done", "priority": "normal", "due_at": "", "created_at": "2026-11-01T09:00:00+05:30", "sender_name": "Sir"},
+        ]
+        with mock.patch("core.ask.tp_client", return_value=panel):
+            by_report = ask.run_lookup(f, "panel", {"report": "person_tasks", "words": "Ankur Sir"})
+            person = ask.run_lookup(f, "person", {"name": "Ankur Sir"})
+        self.assertEqual((by_report["person"], by_report["open"], by_report["done"]), ("Ankur Sir", 1, 1))
+        self.assertEqual(by_report["tasks"][0], {"id": "T-84", "title": "Meeting with MD", "status": "todo", "priority": "normal",
+                                                 "due": "2026-11-30", "given": "2026-11-26", "from": "Sir"})
+        panel.person_tasks.assert_called_with("u-77", status="all")
+        staff = next(p for p in person["found"] if p.get("where"))
+        self.assertEqual((staff["phone"], staff["email"], staff["panel_tasks"][0]["given"]), ("+91 98765 43210", "ankur@qtc.in", "2026-11-26"))
+
     def test_a_move_onto_another_meeting_asks_once_and_the_yes_moves_it(self):
         sid = str(self.sharma.id)
 
@@ -139,70 +677,72 @@ class ActPathTests(BaseCase):
         self.assertTrue(d["spoken_reply"].endswith("kal 10:30 baje."))
         self.assertEqual(services.last_view(self.md)["cursor"], 0)
 
-    def test_work_for_one_person_goes_at_once_and_a_list_for_two_becomes_the_card(self):
+    def test_work_for_one_person_goes_at_once_and_so_does_a_list_for_two(self):
         def relay(results):
             fact = results["t1_0"]
             self.assertTrue(fact.get("done"), fact)
-            return {"say_en": fact["said"], "say_hi": fact.get("said_hi") or "", "about": []}
+            return {"say_en": fact.get("said") or "Bhej diya.", "say_hi": fact.get("said_hi") or "", "about": []}
 
         d = self.say("Nikki ko bolo GST file bhej de", _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "Send the GST file"}]})], relay))
         self.assertEqual(SharedTask.objects.get(title="Send the GST file").assignee_user, self.nikki)
         self.assertIn("Nikki has it", d["spoken_reply"])
         self.assertTrue(d["booked"])
-        # Two things for two people: the list card the speaker checks; nothing is sent until "sab bhej do".
+        # Two things for two people go at once too (his rule, 28 Nov 2026: no list waiting for a yes).
         d = self.say("Nikki ko bolo ledger check kare aur Priya ko bolo courier bhej de",
-                     _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "Check the ledger"}, {"to": "Priya", "title": "Send the courier"}]})]))
-        self.assertEqual(len(d.get("batch") or []), 1, d.get("spoken_reply"))
-        self.assertFalse(d.get("booked"))
-        self.assertFalse(SharedTask.objects.filter(title="Check the ledger").exists())
+                     _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "Check the ledger"}, {"to": "Priya", "title": "Send the courier"}]})], relay))
+        self.assertTrue(SharedTask.objects.filter(title="Check the ledger", assignee_user=self.nikki).exists())
+        self.assertTrue(SharedTask.objects.filter(title="Send the courier", assignee_user=self.pa).exists())
         self.assertEqual(d["engine"], "act")
 
     def test_the_same_work_for_several_people_is_sent_at_once_and_the_brain_says_the_line(self):
         # His rule (27 Nov 2026): the same work to several named people goes at once, one line naming them.
-        def line(results):
-            fact = results["t1_0"]
-            self.assertTrue(fact["done"], fact)
-            self.assertEqual(fact["people"], ["Nikki", "Priya"])
-            self.assertEqual([s["what"] for s in fact["sent"]], ["Complete all your pending tasks by tomorrow"] * 2)
-            return {"say_en": "Nikki aur Priya ko bhej diya.", "say_hi": "Nikki और Priya को भेज दिया।", "about": []}
-
+        # The line given with the call ends the turn at once (29 Nov 2026: no second round to repeat the engine's line).
         same = [{"to": "Nikki", "title": "Complete all your pending tasks by tomorrow"}, {"to": "Priya", "title": "Complete all your pending tasks by tomorrow"}]
-        d = self.say("in dono ko bolo kal tak apne saare pending task complete karein", _FakeModel([("give_work", {"items": same, "send_now": True})], line))
+        model = _FakeModel([("give_work", {"items": same, "send_now": True, "said_if_done": "Nikki aur Priya ko bhej diya.",
+                                           "said_if_done_hi": "Nikki और Priya को भेज दिया।"})])
+        d = self.say("in dono ko bolo kal tak apne saare pending task complete karein", model)
         self.assertEqual(SharedTask.objects.filter(title="Complete all your pending tasks by tomorrow").count(), 2)
         self.assertEqual({t.assignee_user_id for t in SharedTask.objects.filter(title="Complete all your pending tasks by tomorrow")}, {self.nikki.id, self.pa.id})
-        self.assertEqual(d["spoken_reply"], "Nikki aur Priya ko bhej diya.")
+        self.assertEqual((d["spoken_reply"], len(model.requests)), ("Nikki aur Priya ko bhej diya.", 1))
         self.assertIn(d["speak_text"], ("Nikki aur Priya ko bhej diya.", "Nikki और Priya को भेज दिया।"))  # the twin of his language
         self.assertTrue(d["booked"] and d["undo"])
         self.assertFalse(d.get("batch"))
 
-    def test_a_list_card_is_spoken_in_the_brains_words_not_read_item_by_item(self):
-        # Different work for different people: the list stays on the phone for his yes; the line said with it is the
-        # brain's one question, never the card's read-back; the card itself is untouched.
-        def line(results):
-            fact = results["t1_0"]
-            self.assertTrue(fact["card"], fact)
-            self.assertEqual([(i["to"], i["what"]) for i in fact["items"]], [("Nikki", "Check the ledger"), ("Priya", "Send the courier")])
-            self.assertNotIn("needs", fact)
-            return {"say_en": "Nikki aur Priya — bhej dun?", "say_hi": "Nikki और Priya — भेज दूँ?", "about": []}
-
-        model = _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "Check the ledger"}, {"to": "Priya", "title": "Send the courier"}], "send_now": False})], line)
+    def test_different_work_for_different_people_is_sent_at_once_and_said_in_the_brains_words(self):
+        # His rule, 28 Nov 2026: clear work is never asked about ("bhej dun?"); different work for different people
+        # goes at once, whatever the model said about send_now, and the line is the brain's own count-and-people line.
+        model = _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "Check the ledger"}, {"to": "Priya", "title": "Send the courier"}], "send_now": False,
+                                           "said_if_done": "2 kaam bhej diye: Nikki aur Priya ko."})])
         d = self.say("Nikki ko bolo ledger check kare aur Priya ko bolo courier bhej de", model)
-        self.assertEqual(len(d.get("batch") or []), 1)
-        self.assertFalse(d.get("booked"))
-        self.assertFalse(SharedTask.objects.filter(title="Check the ledger").exists())
-        self.assertEqual(d["spoken_reply"], "Nikki aur Priya — bhej dun?")
-        self.assertEqual([b["title"] for b in d["batch"]], ["Send the courier"])  # the card itself is untouched
-        self.assertEqual(d["engine"], "act")
-        # The brain's line is in the thread (what it said), and the yes runs the list in one line naming the people.
-        sent = json.dumps(model.requests[-1]["messages"], ensure_ascii=False)
-        self.assertIn("the list is on the phone and nothing is sent yet", sent)  # the facts went to the brain, not a read-back
-        card = {k: v for k, v in d.items() if k not in ("say", "view")}
-        r = self.md_client.post("/api/v1/assistant/execute/", {"card": card}, format="json", HTTP_IDEMPOTENCY_KEY="list-1")
-        self.assertEqual(r.status_code, 201, r.content)
-        self.assertEqual(r.json()["en"], "Sent to Nikki and Priya.")
-        self.assertEqual(r.json()["hi"], "Nikki और Priya को भेज दिया।")
+        self.assertEqual((d["engine"], d["spoken_reply"], len(model.requests)), ("act", "2 kaam bhej diye: Nikki aur Priya ko.", 1))
+        # Without a line of its own the engine's count line ends the turn, still in one round.
+        model2 = _FakeModel([("give_work", {"items": [{"to": "Nikki", "title": "Call the vendor"}]})])
+        d2 = self.say("Nikki ko bolo vendor ko call kare", model2)
+        self.assertEqual((d2["spoken_reply"], len(model2.requests)), ("Nikki has it: Call the vendor.", 1))
         self.assertTrue(SharedTask.objects.filter(title="Check the ledger", assignee_user=self.nikki).exists())
         self.assertTrue(SharedTask.objects.filter(title="Send the courier", assignee_user=self.pa).exists())
+        self.assertNotIn("bhej dun", d["spoken_reply"])
+
+    def test_a_long_list_for_the_panel_is_queued_for_the_worker_and_said_as_on_its_way(self):
+        # Three or more panel items in one breath (his rule, 28 Nov 2026): not carried to the panel one by one while
+        # he waits; the commands are queued (the worker sends them within seconds) and the line says they are going.
+        from core.models import IntegrationCommand
+
+        def line(results):
+            fact = results["t1_0"]
+            self.assertTrue(fact.get("done") and fact.get("on_the_way"), fact)
+            self.assertEqual(len(fact["sent"]), 3)
+            self.assertIn("bhej raha hoon", fact["note"])
+            return {"say_en": "3 kaam bhej raha hoon: Ramesh Kumar, Anil Verma aur Ramesh Yadav ko.", "say_hi": "", "about": []}
+
+        items = [{"to": "Ramesh Kumar", "title": "Bank statement"}, {"to": "Anil Verma", "title": "GST file"}, {"to": "Ramesh Yadav", "title": "Vendor payment"}]
+        model = _FakeModel([("give_work", {"items": items})], line)
+        d = self.say("Ramesh Kumar ko bank statement, Anil Verma ko GST file aur Ramesh Yadav ko vendor payment ka kaam do", model)
+        self.assertEqual(d["engine"], "act")
+        tasks = SharedTask.objects.filter(assignee_type=SharedTask.Assignee.STAFF, title__in=["Bank statement", "GST file", "Vendor payment"])
+        self.assertEqual(tasks.count(), 3)
+        self.assertTrue(all(t.sync_state == SharedTask.Sync.PENDING for t in tasks))                      # not delivered here
+        self.assertEqual(IntegrationCommand.objects.filter(task__in=tasks, state=IntegrationCommand.State.QUEUED).count(), 3)  # the worker's
 
     def test_send_now_waits_when_the_card_still_needs_an_answer(self):
         # A name nobody knows: nothing is sent; the brain gets what the card needs and asks in its own words.
@@ -216,6 +756,15 @@ class ActPathTests(BaseCase):
         self.assertFalse(d.get("booked"))
         self.assertFalse(SharedTask.objects.filter(title="File the return").exists())
         self.assertEqual(d["spoken_reply"], "Aman kaun hai? Team mein nahi mila.")
+
+    def test_a_yes_to_the_phones_question_ends_in_one_round_with_the_given_line(self):
+        # 29 Nov 2026 (his first turn after a relaunch): a yes to "32 updates, shall I tell you?" took two rounds, 6.7 s;
+        # the line given with the call now ends the turn, as for the sure writes.
+        asked = {"kind": "offer", "text": "Sir, 2 reminders. Shall I tell you?",
+                 "items": [{"id": "rem:1", "what": "reminder", "title": "Call the bank", "from": "", "question": None}]}
+        model = _FakeModel([("answer_asked", {"decision": "yes", "said_if_done": "जी।"})])
+        d = self.say_asked("haan batao", model, asked)
+        self.assertEqual((len(model.requests), d["action"], d["speak_text"]), (1, "confirm_pending", "जी।"))
 
     def say_asked(self, text, model, asked, pending=None):
         with mock.patch("core.ai_brain.ai_available", return_value=True), mock.patch("core.act._client", return_value=model), \

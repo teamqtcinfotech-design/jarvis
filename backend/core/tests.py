@@ -10,7 +10,7 @@ import hashlib
 import hmac
 from unittest import mock
 
-from core import hinglish_parser, services
+from core import act, hinglish_parser, services
 from core import timeutils as tu
 from core.models import (
     Alert, EventInbox, IntegrationCommand, Kind, Priority, PrivateTask, SharedTask, StaffMember, TaskPanelLink,
@@ -28,6 +28,7 @@ class BaseCase(TestCase):
     """Every test runs against the built-in TaskPanel double, whatever the developer's own .env says (a laptop pointed
     at the live panel must never make the suite read, or write, real records)."""
     def setUp(self):
+        act._recent.clear()  # noqa: SLF001 — the brain's "same sentence again" memory must not cross tests (user ids repeat)
         self.md = User.objects.create_user("md", password="md-pass-12345", role=User.Role.MD, display_name="Sir")
         self.pa = User.objects.create_user("pa", password="pa-pass-12345", role=User.Role.PA, display_name="Priya")
         TaskPanelLink.objects.create(user=self.md, actor_key="staff_001", grant="mock-grant-md-0123456789abcdef")
@@ -951,7 +952,7 @@ class SmartAssistantTests(BaseCase):
         self.assertEqual(self.md_client.get("/api/v1/assistant/usage/").json()["questions_today"], 1)
 
 
-@override_settings(XAI_API_KEY="xai-test", JARVIS_GROK_VOICE=True, JARVIS_TTS_DAILY_CHAR_LIMIT=40, JARVIS_TTS_MAX_CHARS=80)
+@override_settings(XAI_API_KEY="xai-test", JARVIS_VOICE_PROVIDER="xai", JARVIS_GROK_VOICE=True, JARVIS_TTS_DAILY_CHAR_LIMIT=40, JARVIS_TTS_MAX_CHARS=80)
 class GrokVoiceTests(BaseCase):
     """JARVIS's spoken replies are voiced by Grok; the phone falls back to its own voice on any refusal."""
 
@@ -1985,6 +1986,9 @@ class ToldOnceTests(BaseCase):
             at -= timedelta(hours=1)
         if now - (at + timedelta(minutes=45)) > LOOKBACK:
             self.skipTest("no working-hour check-in inside the look-back at this time of day")
+        from core import scheduling  # noqa: PLC0415
+        if scheduling.is_off_day(services.get_prefs(self.md), at.date()):
+            self.skipTest("an off day: no check-in is made on one (the suite ran on a Sunday, 29 Nov 2026)")
         services.create_private_task(self.md, {"title": "Call Mehta ji", "kind": Kind.CALL, "priority": Priority.NORMAL,
                                                "due_date": at.date(), "due_time": at.time()})
         rems = self.md_client.get("/api/v1/reminders/?hours=48").json()["reminders"]
@@ -2585,11 +2589,10 @@ class TwoThingsInOneBreathTests(BaseCase):
         r = self.turn(self.md_client, "4 baje Aman ke saath meeting aur 8 baje Sharma ji ke saath", self.two_meetings())
         self.assertEqual(r["action"], "private_task")
         r = self.turn(self.md_client, "haan", _cmd(intent="confirm_pending"))
-        # Each one said as it was done, never a bare "all saved" (his rule, 24 Nov 2026).
+        # The count, never his own items read back to him (his rule, 28 Nov 2026); the list is on the screen.
         self.assertEqual(r["action"], "saved", r)
-        self.assertTrue(r["show"].startswith("Saved: Meeting with Aman."), r["show"])
-        self.assertIn("Saved: Meeting with Sharma ji.", r["show"])
-        self.assertIn("सेव हो गया: Meeting with Aman।", r["say"])
+        self.assertEqual(r["show"], "2 saved on your list.")
+        self.assertEqual(r["say"], "2 आपकी लिस्ट में सेव हो गए।")
         self.assertEqual(PrivateTask.objects.filter(owner=self.md).count(), before + 2)
         titles = set(t.title for t in PrivateTask.objects.filter(owner=self.md))
         self.assertTrue({"Meeting with Aman", "Meeting with Sharma ji"} <= titles)
@@ -2644,16 +2647,10 @@ class TwoThingsInOneBreathTests(BaseCase):
                    ])
         text = "Sunil ko bolo bank statement, Mansi ko GST file, Priya ko message, aur dono report"
         d = self.interpret(self.md_client, text, cmd)
-        # Several things in one breath are shown as a list first, never sent unseen (his rule, 24 Nov 2026): the yes sends them all.
-        self.assertFalse(d.get("booked"), d["spoken_reply"])
-        self.assertIn("4 things", d["spoken_reply"])
-        self.assertTrue(d["spoken_reply"].endswith("Shall I save all 4?"), d["spoken_reply"])
-        self.assertFalse(SharedTask.objects.filter(title="Bank Statement for October").exists())
-        self.turn(self.md_client, text, cmd)
-        r = self.turn(self.md_client, "haan, sab bhej do", _cmd(intent="confirm_pending"))
-        self.assertEqual(r["action"], "saved", r)
-        # "In sabko bhej diya": the people, each named once, never the four items read out (his rule, 27 Nov 2026).
-        self.assertEqual(r["show"], "Sent to Sunil, Mansi and Priya.")
+        # Several clear things in one breath go at once (his rule, 28 Nov 2026: never "bhej dun?"), and the line names
+        # the people once each, never the four items read out.
+        self.assertTrue(d.get("booked"), d["spoken_reply"])
+        self.assertEqual(d["spoken_reply"], "Sent to Sunil, Mansi and Priya.")
         self.assertTrue(SharedTask.objects.filter(title="Bank Statement for October", assignee_user=sunil, created_by=self.md).exists())
         self.assertTrue(SharedTask.objects.filter(title="Send the GST File", assignee_user=mg).exists())
         self.assertEqual(SharedTask.objects.filter(title="Monthly Report").count(), 2)          # one each for Sunil and Mansi
@@ -2809,11 +2806,9 @@ class LanguageTests(BaseCase):
         self.assertEqual((d["action"], d["speak_lang"]), ("answer", "hi"))
         self.assertIn("कोई रिक्वेस्ट पेंडिंग नहीं", d["speak_text"])
         d, _ = self.interpret(self.md_client, "bas, thank you", _cmd(intent="end_conversation", engine="rules"))
-        self.assertEqual(d["speak_lang"], "hi")
-        self.assertIn("हेलो जार्विस", d["speak_text"])
+        self.assertEqual((d["speak_lang"], d["speak_text"]), ("hi", "ठीक है।"))  # 29 Nov 2026: no "just say Hey JARVIS" offer
         d, _ = self.interpret(self.md_client, "okay thanks, that's all", _cmd(intent="end_conversation", engine="rules"))
-        self.assertEqual(d["speak_lang"], "en")
-        self.assertIn("Hey JARVIS", d["speak_text"])
+        self.assertEqual((d["speak_lang"], d["speak_text"]), ("en", "Okay."))
 
     def test_the_yes_is_answered_in_the_language_of_the_yes(self):
         tomorrow = (tu.today_local() + timedelta(days=1)).isoformat()
@@ -3345,14 +3340,9 @@ class WhoseMeetingTests(BaseCase):
         text = "kal 4 baje Neha ke saath meeting aur 6 baje Kavita ke saath"
         d = self.interpret(self.pa_client, text, cmd)
         self.assertFalse(d["needs_clarification"], d["spoken_reply"])
-        # Two things in one breath are shown as a list first (his rule, 24 Nov 2026); the yes saves both together.
-        self.assertFalse(d.get("booked"), d["spoken_reply"])
-        self.assertIn("2 things", d["spoken_reply"])
-        with mock.patch("core.ai_brain.interpret", return_value=cmd):
-            self.pa_client.post("/api/v1/assistant/turn/", {"text": text}, format="json")
-        with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="confirm_pending")):
-            r = self.pa_client.post("/api/v1/assistant/turn/", {"text": "haan"}, format="json").json()
-        self.assertEqual(r["action"], "saved", r)
+        # Two clear things in one breath are saved at once (his rule, 28 Nov 2026); the count, never the items read back.
+        self.assertTrue(d.get("booked"), d["spoken_reply"])
+        self.assertEqual(d["spoken_reply"], "2 saved on your list.")
         self.assertEqual(set(SharedTask.objects.filter(origin=SharedTask.Origin.SELF, assignee_user=self.pa)
                              .values_list("title", flat=True)), {"Meeting with Neha", "Meeting with Kavita"})
 

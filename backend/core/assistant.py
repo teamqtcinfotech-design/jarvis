@@ -210,10 +210,10 @@ def _chosen(cmd: dict, by_id: dict) -> list[dict]:
     return out
 
 
-def _full_items(user: User) -> dict:
+def _full_items(user: User, dash: dict | None = None) -> dict:
     """Every open item this person can act on, by id (the model's context carries only the first few of each list;
-    an item pointed at on screen, or further ahead, is found here)."""
-    dash = services.dashboard(user)
+    an item pointed at on screen, or further ahead, is found here). `dash`: the lists already built for this turn."""
+    dash = dash if dash is not None else services.dashboard(user)
     out = {}
     for key in ("overdue", "today", "upcoming", "anytime", "delegated", "given_tasks", "team_tasks", "pa_tasks", "mg_tasks", "md_tasks"):
         for item in dash.get(key) or []:
@@ -2348,7 +2348,7 @@ def _clean_screen(screen) -> dict | None:
 def build_draft(user: User, text: str, previous: str = "", history: list | None = None,
                 awaiting: str = "", choices: dict | None = None, include_private: bool = True,
                 pending: dict | None = None, screen: dict | None = None, cmd: dict | None = None,
-                engine_only: bool = False, asked: dict | None = None) -> dict:
+                engine_only: bool = False, asked: dict | None = None, utterance: str = "") -> dict:
     """awaiting: short description of a draft JARVIS has just read back and is waiting to have confirmed.
     choices: {"intent": ..., "items": [{"id", "title"}]} when JARVIS just asked "which one?" — the text is the answer.
     include_private=False: phone locked; the MD's private items are kept out of the model's view.
@@ -2364,7 +2364,7 @@ def build_draft(user: User, text: str, previous: str = "", history: list | None 
     from . import act  # noqa: PLC0415 — act builds on this module
     if cmd is None and not engine_only and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items"))):
         done = act.run(user, text, previous=previous, history=history, include_private=include_private, screen=screen,
-                       asked=asked, pending=pending if asked else None)
+                       asked=asked, pending=pending if asked else None, utterance=utterance)
         if done is not None:
             return done
     full_text = f"{previous}. {text}".strip(". ") if previous else text
@@ -2544,11 +2544,8 @@ def _auto_save_ok(draft: dict) -> bool:
     items = [draft] + [b for b in (draft.get("batch") or []) if isinstance(b, dict)]
     if draft.get("needs_clarification") or draft.get("card_done") or draft.get("booked"):
         return False
-    if len(items) > 1:
-        # Several things in one breath are shown as a list first and sent on his yes ("sab bhej do"), never done
-        # unseen: he checks the names and times, fixes one by voice or with its Edit button, then sends all (his
-        # rule, 24 Nov 2026). One thing alone is still done at once.
-        return False
+    # Several things in one breath go at once too, when every one of them is clear (his rule, 28 Nov 2026: never
+    # "bhej dun?"; the list shows on the phone while it goes). Until 28 Nov a list waited for his yes.
     for it in items:
         if it.get("action") not in AUTO_ACTIONS or it.get("needs_clarification"):
             return False
@@ -3441,8 +3438,8 @@ def _draft_for(user: User, cmd: dict, intent: str, full_text: str, reply_languag
         draft["needs_clarification"] = False
         draft["question"] = ""
         if not draft["spoken_reply"]:
-            _say(draft, f"Okay {address}. Just say Hey JARVIS whenever you need me.",
-                 f"ठीक है {address_hi}। जब भी ज़रूरत हो, बस हेलो जार्विस बोलिए।")
+            # His rule (28 Nov 2026): never offer more help; the old "Just say Hey JARVIS whenever you need me" went.
+            _say(draft, "Okay.", "ठीक है।")
     else:
         draft["action"] = "answer"
         # The answer path (core/ask.py, 24 Nov 2026): a question is answered in one exact sentence from the facts by

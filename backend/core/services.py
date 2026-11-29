@@ -115,7 +115,9 @@ def bucket_of(user: User) -> str:
 
 
 def _with_people(qs):
-    return qs.select_related("created_by", "staff", "assignee_user", "section")
+    # The files come along in one query: an item's file count is then free (it was one query per item: 228 of the
+    # dashboard's 254 queries, 28 Nov 2026).
+    return qs.select_related("created_by", "staff", "assignee_user", "section").prefetch_related("files")
 
 
 def private_qs_with_section(qs):
@@ -983,7 +985,7 @@ def _bucket(items: list[dict]) -> dict:
 # --------------------------------------------------------------------------- queries
 def private_qs(user: User):
     """This person's own personal items. Only ever theirs: there is no way to read anyone else's."""
-    return PrivateTask.objects.filter(owner=user).select_related("owner")
+    return PrivateTask.objects.filter(owner=user).select_related("owner").prefetch_related("files")
 
 
 def md_private_qs(md: User):
@@ -1288,6 +1290,25 @@ def _priority_words(priority: str) -> tuple[str, str]:
             {"URGENT": "अर्जेंट ", "HIGH": "ज़रूरी "}.get(priority, ""))
 
 
+def _tell_later(tell, task_id) -> None:
+    """The recipient's alert written by a thread of its own once the giver's transaction has committed: nothing when
+    the task was taken back meanwhile (an undo within the second); the thread's connection is closed at the end."""
+    import threading  # local import: the one thread here, as core/push.py starts its own
+
+    from django.db import connection
+
+    def run():
+        try:
+            if SharedTask.objects.filter(id=task_id).exclude(status__in=CLOSED_STATUSES).exists():
+                tell()
+        except Exception:  # noqa: BLE001 — the task stands; the alert is the part that failed
+            log.exception("the recipient's alert for task %s could not be written", task_id)
+        finally:
+            connection.close()
+
+    threading.Thread(target=run, name="jarvis-tell", daemon=True).start()
+
+
 @transaction.atomic
 def create_person_task(giver: User, person: User, data: dict, *, meeting: bool = False,
                        compose_note: bool = True) -> SharedTask:
@@ -1339,20 +1360,30 @@ def create_person_task(giver: User, person: User, data: dict, *, meeting: bool =
         spoken_hi = f"{name}, {who_hi} ने आपको एक नया {pr_hi}टास्क दिया है: {task.title}" + (f", {when_hi}" if when_hi else "") + "।"
     if repeat_en:
         spoken, spoken_hi = spoken[:-1] + f", {repeat_en}.", spoken_hi[:-1] + f", {repeat_hi}।"
-    message, message_hi = spoken, spoken_hi
-    if compose_note:
-        # A brief professional note in the giver's name (the template above if the AI is unavailable).
-        from .compose import compose  # local import: compose depends on the AI client, services must not
-        message, message_hi = compose(
-            "meeting_with_pa" if meeting else "task_for_pa", f"{who} ({role_label(giver)})", name,
-            {"title": task.title, "when": when, "priority": task.priority.lower(), "instruction": task.description,
-             "notes": task.notes}, fallback=spoken, fallback_hi=spoken_hi, user=giver,
+    def tell():
+        """The recipient's alert, with a brief professional note in the giver's name (the template above if the AI
+        is unavailable)."""
+        message, message_hi = spoken, spoken_hi
+        if compose_note:
+            from .compose import compose  # local import: compose depends on the AI client, services must not
+            message, message_hi = compose(
+                "meeting_with_pa" if meeting else "task_for_pa", f"{who} ({role_label(giver)})", name,
+                {"title": task.title, "when": when, "priority": task.priority.lower(), "instruction": task.description,
+                 "notes": task.notes}, fallback=spoken, fallback_hi=spoken_hi, user=giver,
+            )
+        Alert.objects.create(
+            recipient=person, sender=giver, kind=Alert.Kind.TASK_ASSIGNED, priority=task.priority, title=title,
+            body=message[:400], spoken_text=message[:400], spoken_text_hi=message_hi[:400],
+            ref_type="shared_task", ref_id=str(task.id), **ring_fields(person, task.priority),
         )
-    Alert.objects.create(
-        recipient=person, sender=giver, kind=Alert.Kind.TASK_ASSIGNED, priority=task.priority, title=title,
-        body=message[:400], spoken_text=message[:400], spoken_text_hi=message_hi[:400],
-        ref_type="shared_task", ref_id=str(task.id), **ring_fields(person, task.priority),
-    )
+
+    if compose_note and settings.JARVIS_NOTE_THREADS:
+        # The note takes the quick model two or three seconds, and the giver's answer must not wait on it (29 Nov
+        # 2026: "Nikki ko bolo kal tak GST file kar de" took 6.6 s, 2.7 of them this note). The alert follows the
+        # moment the task is safely saved, from a thread of its own; under the test runner it is written in line.
+        transaction.on_commit(lambda: _tell_later(tell, task.id))
+    else:
+        tell()
     log_event(task, TaskEvent.Kind.GIVEN, giver, to=person.id, **_sections.section_data(task))
     audit(giver, "person_meeting.create" if meeting else "person_task.create", "shared_task", task.id, f"to user {person.id}")
     return task
@@ -2119,10 +2150,13 @@ def _staff_key(name: str) -> str:
 
 
 def delegate_to_staff(user: User, data: dict, staff: StaffMember, *, category_key: str = "",
-                      description: str = "") -> tuple[SharedTask, IntegrationCommand]:
+                      description: str = "", deliver: bool = True) -> tuple[SharedTask, IntegrationCommand]:
     """Create the TaskPanel command (frozen payload) and try to deliver it right away.
 
-    The task only counts as assigned when TaskPanel returns a committed receipt.
+    The task only counts as assigned when TaskPanel returns a committed receipt. With deliver=False the command is
+    only queued (state QUEUED, due now) and the worker sends it within seconds: a long list given by voice comes
+    back to the speaker at once as "on its way" instead of holding the conversation for every panel round trip
+    (28 Nov 2026).
     """
     if not user.is_active:
         raise ServiceError("forbidden", "Not allowed.", 403)
@@ -2151,6 +2185,8 @@ def delegate_to_staff(user: User, data: dict, staff: StaffMember, *, category_ke
             payload_hash=canonical_hash(payload["data"]), next_attempt_at=timezone.now(),
         )
         audit(user, "delegation.create", "shared_task", task.id, f"to staff {staff.external_id}, command {command_id}")
+    if not deliver:
+        return task, command
     command = tp_dispatcher.dispatch(command.id)
     task.refresh_from_db()
     if command.state != IntegrationCommand.State.REJECTED and not user.is_md:
@@ -3696,17 +3732,31 @@ def norm_person(name: str) -> str:
 
 
 def contact_item(c: Contact) -> dict:
-    return {"id": c.id, "name": c.name, "note": c.note, "created_at": c.created_at.isoformat()}
+    from .sessions import phone_label  # noqa: PLC0415 — sessions builds on this module
+
+    return {"id": c.id, "name": c.name, "note": c.note, "phone": c.phone or "",
+            "phone_shown": phone_label("+" + c.phone) if c.phone else "", "created_at": c.created_at.isoformat()}
 
 
 def list_contacts(user: User) -> list[dict]:
     return [contact_item(c) for c in Contact.objects.filter(owner=user)[:CONTACT_LIMIT]]
 
 
-def add_contact(user: User, name: str, note: str = "") -> dict:
-    """Remember an outside person for this user. The same name again only updates the note."""
+def _contact_phone(phone: str) -> str:
+    """A number as said or typed, as digits with the country code ("" when it is not a number)."""
+    from . import whatsapp  # noqa: PLC0415 — whatsapp builds on this module
+
+    return whatsapp.normalise_number(phone) or "" if (phone or "").strip() else ""
+
+
+def add_contact(user: User, name: str, note: str = "", phone: str = "") -> dict:
+    """Remember an outside person for this user, with their WhatsApp number when given (29 Nov 2026). The same name
+    again only updates the note and the number."""
     name = " ".join((name or "").split())[:60]
     note = " ".join((note or "").split())[:120]
+    number = _contact_phone(phone)
+    if (phone or "").strip() and not number:
+        raise ServiceError("invalid", "That does not look like a phone number.", 422)
     key = norm_person(name)
     if not key:
         raise ServiceError("invalid", "Tell me the person's name.", 422)
@@ -3714,14 +3764,41 @@ def add_contact(user: User, name: str, note: str = "") -> dict:
         name = name.title()
     for c in Contact.objects.filter(owner=user)[:CONTACT_LIMIT]:
         if norm_person(c.name) == key:
+            fields = []
             if note and note != c.note:
-                c.note = note
-                c.save(update_fields=["note"])
+                c.note, fields = note, fields + ["note"]
+            if number and number != c.phone:
+                c.phone, fields = number, fields + ["phone"]
+            if fields:
+                c.save(update_fields=fields)
             return contact_item(c)
     if Contact.objects.filter(owner=user).count() >= CONTACT_LIMIT:
         raise ServiceError("contacts_full", "My contact list is full. Please remove someone in Settings first.", 409)
-    c = Contact.objects.create(owner=user, name=name, note=note)
+    c = Contact.objects.create(owner=user, name=name, note=note, phone=number)
     audit(user, "contact.add", "contact", c.id)
+    return contact_item(c)
+
+
+def update_contact(user: User, contact_id, data: dict) -> dict:
+    """A contact's name, note or number changed from the Log screen (29 Nov 2026)."""
+    c = Contact.objects.get(id=contact_id, owner=user)  # someone else's contact -> not found
+    fields = []
+    if "name" in data:
+        name = " ".join(str(data.get("name") or "").split())[:60]
+        if not norm_person(name):
+            raise ServiceError("invalid", "Tell me the person's name.", 422)
+        c.name, fields = name, fields + ["name"]
+    if "note" in data:
+        c.note, fields = " ".join(str(data.get("note") or "").split())[:120], fields + ["note"]
+    if "phone" in data:
+        phone = str(data.get("phone") or "")
+        number = _contact_phone(phone)
+        if phone.strip() and not number:
+            raise ServiceError("invalid", "That does not look like a phone number.", 422)
+        c.phone, fields = number, fields + ["phone"]
+    if fields:
+        c.save(update_fields=fields)
+        audit(user, "contact.update", "contact", c.id, "fields: " + ",".join(fields))
     return contact_item(c)
 
 

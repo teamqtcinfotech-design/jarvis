@@ -50,6 +50,8 @@ urlpatterns = [
     # People JARVIS knows (owner-only)
     path("contacts/", views.ContactListView.as_view()),
     path("contacts/<int:contact_id>/", views.ContactDetailView.as_view()),
+    path("whatsapp/messages/", views.WhatsAppMessagesView.as_view()),
+    path("whatsapp/messages/<uuid:message_id>/", views.WhatsAppMessageDetailView.as_view()),
     # Staff + delegation to TaskPanel
     path("staff/", views.StaffListView.as_view()),
     path("staff/sync/", views.StaffSyncView.as_view()),
@@ -80,6 +82,7 @@ urlpatterns = [
     path("assistant/turn/", views.ConversationTurnView.as_view()),
     path("assistant/live/session/", views.LiveSessionView.as_view()),
     path("assistant/live/tool/", views.LiveToolView.as_view()),
+    path("assistant/focus/", views.FocusView.as_view()),
     path("assistant/live/usage/", views.LiveUsageView.as_view()),
     path("assistant/briefing/", views.BriefingView.as_view()),
     path("assistant/usage/", views.AiUsageView.as_view()),

@@ -160,9 +160,43 @@ if not _fek:
     _fek = base64.urlsafe_b64encode(hashlib.sha256(("fek:" + SECRET_KEY).encode()).digest()).decode()
 FIELD_ENCRYPTION_KEY = _fek
 
-# AI brain (Claude). Key stays on the server only.
+# AI brain. Keys stay on the server only. Two providers (27 Nov 2026): OpenAI's GPT through core/gpt.py, or Claude
+# through the Anthropic SDK; JARVIS_AI_PROVIDER picks ("openai" whenever an OpenAI key is set, else "anthropic"),
+# and every model below follows the provider unless its own env line pins it.
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-JARVIS_AI_ENABLED = env_bool("JARVIS_AI_ENABLED", bool(ANTHROPIC_API_KEY))
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+JARVIS_AI_PROVIDER = os.environ.get("JARVIS_AI_PROVIDER", "openai" if OPENAI_API_KEY else "anthropic").lower()
+JARVIS_AI_KEY = OPENAI_API_KEY if JARVIS_AI_PROVIDER == "openai" else ANTHROPIC_API_KEY
+JARVIS_AI_ENABLED = env_bool("JARVIS_AI_ENABLED", bool(JARVIS_AI_KEY))
+# A test run on a machine whose .env holds real keys must not ask the real models (money, and answers that change
+# from run to run): the suites that want the real brain say so with JARVIS_REAL_BRAIN_TESTS=1 (core/tests_realbrain.py).
+if len(sys.argv) > 1 and sys.argv[1] == "test" and os.environ.get("JARVIS_REAL_BRAIN_TESTS") != "1":
+    JARVIS_AI_ENABLED = False
+# The evidence fetched before the brain reads a sentence (core/evidence.py) runs its lookups in threads with a deadline;
+# under the test runner they run in line (a test's rows live in one transaction other threads cannot see).
+JARVIS_EVIDENCE_THREADS = env_bool("JARVIS_EVIDENCE_THREADS", not (len(sys.argv) > 1 and sys.argv[1] == "test"))
+# The recipient's alert for work given on the team (its composed note takes the quick model two or three seconds) is
+# written by a thread after the giver's transaction commits (core/services.py create_person_task), so the giver's
+# answer never waits on it; in line under the test runner.
+JARVIS_NOTE_THREADS = env_bool("JARVIS_NOTE_THREADS", not (len(sys.argv) > 1 and sys.argv[1] == "test"))
+
+
+def _model(name: str, claude: str, gpt: str) -> str:
+    return os.environ.get(name) or (gpt if JARVIS_AI_PROVIDER == "openai" else claude)
+
+
+# The voice: OpenAI's realtime models (the live line and the spoken lines) or xAI's Grok. "openai" whenever an OpenAI
+# key is set, else "xai"; JARVIS_VOICE_PROVIDER pins it.
+JARVIS_VOICE_PROVIDER = os.environ.get("JARVIS_VOICE_PROVIDER", "openai" if OPENAI_API_KEY else "xai").lower()
+OPENAI_VOICE_MODEL = os.environ.get("OPENAI_VOICE_MODEL", "gpt-realtime-2.1")        # the live line: ears and mouth
+OPENAI_TTS_MODEL = os.environ.get("OPENAI_TTS_MODEL", "gpt-realtime-2.1-mini")       # the spoken lines (text in, voice out)
+OPENAI_TTS_VOICE = os.environ.get("OPENAI_TTS_VOICE", "cedar")                       # a male voice (the MD's choice in Settings maps onto one)
+OPENAI_TRANSCRIBE_MODEL = os.environ.get("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")  # what the line heard, for the screen
+OPENAI_LIVE_VAD = os.environ.get("OPENAI_LIVE_VAD", "semantic_vad")        # when the speaker's turn ends: semantic_vad | server_vad
+OPENAI_TRANSCRIBE_LANGUAGE = os.environ.get("OPENAI_TRANSCRIBE_LANGUAGE", "hi")  # the speaker's language for the transcript ("" = guessed)
+OPENAI_SERVICE_TIER = os.environ.get("OPENAI_SERVICE_TIER", "")            # "priority" = faster, steadier brain calls at a higher price; "" = default
+OPENAI_LIVE_EAGERNESS = os.environ.get("OPENAI_LIVE_EAGERNESS", "medium")  # semantic_vad: low | medium | high | auto
 # TaskPanel connector. "mock" = built-in contract double; "live" = the 3 Nov integration door; "gateway" = the real
 # TaskPanel's api.php (contract v1, 23 Nov 2026, core/taskpanel/gateway.py), one token acting as the MD's account.
 TASKPANEL_MODE = os.environ.get("TASKPANEL_MODE", os.environ.get("LARAVEL_MODE", "mock")).lower()
@@ -173,22 +207,24 @@ JARVIS_TASKPANEL_STAFF = env_bool("JARVIS_TASKPANEL_STAFF", TASKPANEL_MODE == "g
 # The language JARVIS speaks and writes to a person it knows nothing about yet ("hi" / "en"). Anyone can change their
 # own in Settings; after that their own choice (or the language they speak) decides.
 JARVIS_DEFAULT_LANGUAGE = os.environ.get("JARVIS_DEFAULT_LANGUAGE", "hi")
-JARVIS_AI_COMMAND_MODEL = os.environ.get("JARVIS_AI_COMMAND_MODEL", "claude-haiku-5-5")
-JARVIS_AI_BRIEFING_MODEL = os.environ.get("JARVIS_AI_BRIEFING_MODEL", "claude-sonnet-5-5")
+JARVIS_AI_COMMAND_MODEL = _model("JARVIS_AI_COMMAND_MODEL", "claude-haiku-5-5", "gpt-6.2-sol")
+JARVIS_AI_BRIEFING_MODEL = _model("JARVIS_AI_BRIEFING_MODEL", "claude-sonnet-5-5", "gpt-6.2-sol")
 JARVIS_AI_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_TIMEOUT_SECONDS", "20"))
-# General questions ("aaj ka temperature?", "flight price?") use Sonnet with web search.
-JARVIS_AI_ANSWER_MODEL = os.environ.get("JARVIS_AI_ANSWER_MODEL", "claude-sonnet-5-5")
+# General questions ("aaj ka temperature?", "flight price?") use the everyday model with web search.
+JARVIS_AI_ANSWER_MODEL = _model("JARVIS_AI_ANSWER_MODEL", "claude-sonnet-5-5", "gpt-6.2-sol")
 # The answer path (core/ask.py, 24 Nov 2026): questions about the app's own data answered in one exact sentence by the
 # strongest model with read-only lookups. Off = the fixed templates answer as before.
 JARVIS_AI_ASK_ENABLED = env_bool("JARVIS_AI_ASK_ENABLED", True)
-JARVIS_AI_ASK_MODEL = os.environ.get("JARVIS_AI_ASK_MODEL", "claude-opus-5-5")
+JARVIS_AI_ASK_MODEL = _model("JARVIS_AI_ASK_MODEL", "claude-opus-5-5", "gpt-6.2-astra")
 JARVIS_AI_ASK_EFFORT = os.environ.get("JARVIS_AI_ASK_EFFORT", "medium")
 # The act path (core/act.py, 25 Nov 2026): everything the speaker says, understood and done by the model with the day's
-# thread in front of it and tools around the services; Sonnet reads first, Opus when it is unsure. Off = the fixed engine.
-JARVIS_AI_ACT_ENABLED = env_bool("JARVIS_AI_ACT_ENABLED", bool(ANTHROPIC_API_KEY))
-JARVIS_AI_ACT_MODEL = os.environ.get("JARVIS_AI_ACT_MODEL", "claude-sonnet-5-5")
-JARVIS_AI_ACT_STRONG_MODEL = os.environ.get("JARVIS_AI_ACT_STRONG_MODEL", "claude-opus-5-5")
-JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "medium")
+# thread in front of it and tools around the services; the everyday model reads first, the strong one when it is unsure
+# (Sonnet → Opus). On GPT the strong model reads every turn itself (28 Nov 2026: measured ~0.5 s more per round than
+# Sol, and his test found Sol's reading "too bad"); the handoff is skipped when both names are the same. Off = the fixed engine.
+JARVIS_AI_ACT_ENABLED = env_bool("JARVIS_AI_ACT_ENABLED", bool(JARVIS_AI_KEY))
+JARVIS_AI_ACT_MODEL = _model("JARVIS_AI_ACT_MODEL", "claude-sonnet-5-5", "gpt-6.2-astra")
+JARVIS_AI_ACT_STRONG_MODEL = _model("JARVIS_AI_ACT_STRONG_MODEL", "claude-opus-5-5", "gpt-6.2-astra")
+JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "low")  # 29 Nov 2026: low 4.05/4.12 s vs medium 4.51/4.76 s a round, same 6/6 twice over
 JARVIS_AI_ANSWER_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_ANSWER_TIMEOUT_SECONDS", "50"))
 JARVIS_AI_MAX_SEARCHES = int(os.environ.get("JARVIS_AI_MAX_SEARCHES", "3"))  # web searches per question
 JARVIS_AI_DAILY_ANSWER_LIMIT = int(os.environ.get("JARVIS_AI_DAILY_ANSWER_LIMIT", "150"))  # per user per day
@@ -261,6 +297,15 @@ TASKPANEL_POLL_ACTIVE_SECONDS = int(os.environ.get("TASKPANEL_POLL_ACTIVE_SECOND
 TASKPANEL_POLL_IDLE_SECONDS = int(os.environ.get("TASKPANEL_POLL_IDLE_SECONDS", "30"))
 TASKPANEL_DIRECTORY_TTL_SECONDS = int(os.environ.get("TASKPANEL_DIRECTORY_TTL_SECONDS", "60"))
 TASKPANEL_MOCK_PROGRESS = env_bool("TASKPANEL_MOCK_PROGRESS", True)
+
+# WhatsApp texts (core/whatsapp.py, 28 Nov 2026) through the watipro.in API: "Nikki ko WhatsApp karo ki kal 10 baje
+# aa jaye". Off unless the instance id and the token are both set (the brain is not even offered the tool);
+# JARVIS_WHATSAPP_ENABLED=false switches it off while keeping them. The token never leaves this server.
+WATIPRO_BASE_URL = (os.environ.get("WATIPRO_BASE_URL") or "https://biz.watipro.in/api").rstrip("/")
+WATIPRO_INSTANCE_ID = os.environ.get("WATIPRO_INSTANCE_ID", "")
+WATIPRO_ACCESS_TOKEN = os.environ.get("WATIPRO_ACCESS_TOKEN", "")
+WATIPRO_TIMEOUT_SECONDS = float(os.environ.get("WATIPRO_TIMEOUT_SECONDS") or "20")
+JARVIS_WHATSAPP_ENABLED = env_bool("JARVIS_WHATSAPP_ENABLED", bool(WATIPRO_INSTANCE_ID and WATIPRO_ACCESS_TOKEN))
 
 LOGGING = {
     "version": 1,

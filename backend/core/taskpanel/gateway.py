@@ -214,6 +214,9 @@ class GatewayTaskPanel:
                 # the panel will take work for them is a separate fact (panel_active, role), checked in validate().
                 "key": key, "name": str(s["name"]).strip(), "department": DEPT_NAMES.get(dept_code, dept_code.title()),
                 "designation": level, "level": level, "role": role,
+                # Their directory carries each person's phone and email (their note, 28 Nov 2026).
+                "phone": str(_first(s, "phone", "mobile", default="") or "")[:20],
+                "email": str(_first(s, "email", default="") or "")[:254],
                 "active": True, "panel_active": bool(s.get("active", True)),
                 "on_leave": bool(s.get("on_leave", False)), "leave_until": s.get("leave_until") or None,
                 "open_tasks": int(s.get("open_tasks") or 0), "main": bool(s.get("main", False)),

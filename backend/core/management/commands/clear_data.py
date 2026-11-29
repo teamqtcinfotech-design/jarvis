@@ -1,5 +1,5 @@
 """Wipe the MD's and PA's working data: every task, request, alert, reminder mark, memory, contact, saved
-conversation, AI-usage row and audit line. Accounts, passwords, TaskPanel links, the staff directory, settings
+conversation, WhatsApp text, AI-usage row and audit line. Accounts, passwords, TaskPanel links, the staff directory, settings
 and registered phones stay, so both can sign in and carry on with a clean slate.
 
     python manage.py clear_data --yes
@@ -10,14 +10,15 @@ from django.db import transaction
 
 from core.models import (
     AiUsage, Alert, AuditLog, BankCase, BrainThread, CommandReceipt, Contact, ConversationState, EventInbox, IntegrationCommand,
-    Memory, Message, MessageReceipt, PrivateTask, ReminderAck, ReminderTold, SharedTask, TaskRequest, UserPrefs,
+    Memory, Message, MessageReceipt, PrivateTask, ReminderAck, ReminderTold, SharedTask, TaskRequest, UserPrefs, WhatsAppMessage,
 )
 
 # Children before parents, so nothing is left pointing at a deleted row. Messages (kept for good otherwise) are
-# working data too: a clean slate has none; so is the day's conversation with the brain (BrainThread), what it
-# learned from those conversations (Memory, learned) and the corrections kept for the bank (BankCase).
-DATA_MODELS = (IntegrationCommand, CommandReceipt, EventInbox, TaskRequest, Alert, MessageReceipt, Message, SharedTask, PrivateTask,
-               ReminderAck, ReminderTold, Memory, Contact, ConversationState, BrainThread, BankCase, AiUsage, AuditLog)
+# working data too: a clean slate has none, and no WhatsApp texts sent or held (WhatsAppMessage); so is the day's
+# conversation with the brain (BrainThread), what it learned from those conversations (Memory, learned) and the
+# corrections kept for the bank (BankCase).
+DATA_MODELS = (IntegrationCommand, CommandReceipt, EventInbox, TaskRequest, Alert, MessageReceipt, Message, WhatsAppMessage, SharedTask,
+               PrivateTask, ReminderAck, ReminderTold, Memory, Contact, ConversationState, BrainThread, BankCase, AiUsage, AuditLog)
 
 
 class Command(BaseCommand):

@@ -9,6 +9,7 @@ from unittest import mock
 
 import anthropic
 import httpx
+from django.conf import settings
 from django.test import override_settings
 
 from core import ask, services
@@ -82,7 +83,7 @@ class AnswerPathTests(BaseCase):
         self.assertNotIn("22 items", d["spoken_reply"])
         # The strongest model, the lookups on the table, the question at the end.
         first = client.requests[0]
-        self.assertEqual(first["model"], "claude-opus-5-5")
+        self.assertEqual(first["model"], settings.JARVIS_AI_ASK_MODEL)  # Opus, or GPT-6.2 Astra when GPT thinks
         self.assertEqual({t["name"] for t in first["tools"]}, {"diary", "next_up", "person", "waiting", "item", "search", "panel", "counts", "staff"})
         self.assertIn("meri agli meeting kaunsi hai", first["messages"][0]["content"])
         # The item spoken about is the cursor: "isko hata do" / "iske baad kya" next will mean it.
@@ -159,9 +160,14 @@ class AnswerPathTests(BaseCase):
         self.assertEqual(counts["team_open_work"].get("Nikki"), 1)
         nobody = ask.run_lookup(f, "person", {"name": "Zubin"})
         self.assertIn("nobody by that name", nobody["note"])
-        # "Kitne staff hain": the staff panel's directory, never the few JARVIS accounts (his live test, 25 Nov 2026).
+        # "Kitne staff hain": exactly the staff card's numbers (people and teams), so the voice and the screen never
+        # disagree (his test, 28 Nov 2026: the card said 8 teams, the voice said 7).
+        from core import listviews
         staff = ask.run_lookup(f, "staff", {})
+        card = listviews.people_view(self.md, {"group": "", "filter": "", "who": ""})
+        stats = {s["label"]: s["value"] for s in card["stats"]}
         self.assertGreaterEqual(staff["count"], 5)
+        self.assertEqual((staff["count"], len(staff["by_department"])), (stats["People"], stats["Teams"]))
         self.assertIn("Ramesh Kumar", [p["name"] for p in staff["people"]])
         self.assertEqual(ask.run_lookup(f, "staff", {"department": "accounts"})["by_department"].get("Accounts"), 2)
         after = ask.run_lookup(f, "next_up", {"count": 1, "after_id": str(self.sharma.id)})

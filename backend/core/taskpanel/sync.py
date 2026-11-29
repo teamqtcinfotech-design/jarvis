@@ -40,12 +40,29 @@ def link_for(user: User | None) -> TaskPanelLink | None:
 
 
 # --------------------------------------------------------------------------- directory
+PANEL_RETRY_SECONDS = 600   # after the panel refused or failed, it is left alone this long (28 Nov 2026: every staff
+                            # question waited 1.3 s for the same refusal); the cached directory serves meanwhile
+
+
+def panel_down() -> bool:
+    """The panel refused or failed a moment ago: callers use what is cached and do not wait on it again yet."""
+    failed = _last_directory_sync.get("failed_at")
+    return bool(failed and timezone.now() - failed < timedelta(seconds=PANEL_RETRY_SECONDS))
+
+
 def sync_directory(user: User | None = None, *, force: bool = False) -> int:
     last = _last_directory_sync["at"]
     if not force and last and timezone.now() - last < timedelta(seconds=settings.TASKPANEL_DIRECTORY_TTL_SECONDS) \
             and StaffMember.objects.exists():
         return 0
-    data = get_client().directory(link_for(user))
+    if not force and panel_down() and StaffMember.objects.exists():
+        return 0
+    try:
+        data = get_client().directory(link_for(user))
+    except TaskPanelError:
+        _last_directory_sync["failed_at"] = timezone.now()
+        raise
+    _last_directory_sync.pop("failed_at", None)
     seen_staff, seen_cats = set(), set()
     with transaction.atomic():
         for row in data.get("staff", []):
@@ -65,6 +82,8 @@ def sync_directory(user: User | None = None, *, force: bool = False) -> int:
                     "level": str(row.get("level") or "")[:40],
                     "role": str(row.get("role") or "")[:20],
                     "open_tasks": max(0, int(row.get("open_tasks") or 0)),
+                    "phone": str(row.get("phone") or "")[:20],
+                    "email": str(row.get("email") or "")[:254],
                     "source": get_client().mode,
                 },
             )

@@ -265,6 +265,10 @@ class StaffMember(models.Model):
     level = models.CharField(max_length=40, blank=True, default="")
     role = models.CharField(max_length=20, blank=True, default="")
     open_tasks = models.PositiveSmallIntegerField(default=0)
+    # The panel's directory gives each person's phone and email too (their note, 28 Nov 2026): the phone is what
+    # a WhatsApp text to a staff member goes to.
+    phone = models.CharField(max_length=20, blank=True, default="")
+    email = models.CharField(max_length=254, blank=True, default="")
     source = models.CharField(max_length=10, default="taskpanel")
     synced_at = models.DateTimeField(auto_now=True)
 
@@ -578,6 +582,37 @@ class MessageReceipt(models.Model):
         indexes = [models.Index(fields=["recipient", "seen_at"])]
 
 
+class WhatsAppMessage(models.Model):
+    """A WhatsApp text JARVIS sends for someone through the watipro.in API (core/whatsapp.py, 28 Nov 2026): to which
+    number, in whose words, when it was meant to go and what the API said. The words are encrypted at rest like a
+    message's; the number stays plain so the row can be found by it."""
+
+    class Status(models.TextChoices):
+        QUEUED = "QUEUED", "Queued"        # waiting for its moment, or for the worker's next try after a slip
+        SENT = "SENT", "Sent"
+        FAILED = "FAILED", "Failed"        # the API refused it, or three tries slipped
+        CANCELLED = "CANCELLED", "Cancelled"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="whatsapp_messages")
+    to_number = models.CharField(max_length=20)                           # digits with the country code: 919876543210
+    to_name = models.CharField(max_length=120, blank=True, default="")    # who that is, as said back ("Nikki"); "" for a bare number
+    text = EncryptedTextField()
+    # When it is to go (null = at once, by the caller). After a slip the API calls temporary it becomes the worker's
+    # next try, a minute on; a row meant for now that is still queued a minute later was left mid-send by a crash.
+    send_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=10, choices=Status.choices, default=Status.QUEUED)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    api_message_id = models.CharField(max_length=120, blank=True, default="")
+    error = models.CharField(max_length=300, blank=True, default="")      # the API's own words for the last failure
+    sent_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["status", "send_at"], name="core_whatsapp_due_idx")]
+
+
 class Alert(models.Model):
     """Server-side alert feed (new requests, decisions, staff progress)."""
 
@@ -786,6 +821,9 @@ class Contact(models.Model):
     owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="contacts")
     name = EncryptedTextField()
     note = EncryptedTextField(blank=True, default="")
+    # The person's WhatsApp number (29 Nov 2026): digits with the country code, plain like a message's to_number so a
+    # row can be found by it; "" when JARVIS only knows who they are.
+    phone = models.CharField(max_length=20, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -846,9 +884,63 @@ class BrainThread(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
     # The night after: the thread has been read for lasting facts (core/memory.py); never read for them twice.
     learned = models.BooleanField(default=False)
+    # Each item's version as the brain last saw it in this thread (listed, looked up, or returned by a tool), by id:
+    # a change on an item that moved meanwhile is refused with the item as it is now (28 Nov 2026).
+    shown = models.JSONField(default=dict, blank=True)
+    # The window the model reads (28 Nov 2026): messages from `anchor` on, the turns before it folded into `recap`
+    # (in plain words), so a day's thread never slows every round; the whole day stays in messages_json.
+    anchor = models.PositiveIntegerField(default=0)
+    recap = EncryptedTextField(blank=True, default="")
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["user", "day"], name="unique_brain_thread_day")]
+
+
+class PendingAsk(models.Model):
+    """What the brain asked and is waiting on (28 Nov 2026): a clash with the plan that carries each answer out, a
+    "which one?" with the items it was between, a confirmation before a change. One open per person: the next turn
+    is read against it, "haan" applies exactly the plan that was offered (after the items' versions are checked),
+    and nothing is lost to a reconnect, a long pause or the day's thread starting again. Only ids are kept; titles
+    are looked up live. The question as spoken is encrypted."""
+
+    class Kind(models.TextChoices):
+        CLASH = "clash", "A clash"
+        WHICH = "which_one", "Which one"
+        CONFIRM = "confirm", "A confirmation"
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        ANSWERED = "answered", "Answered"
+        EXPIRED = "expired", "Expired"
+        SUPERSEDED = "superseded", "Superseded"
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="pending_asks")
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    spoken = EncryptedTextField(blank=True, default="")
+    options = models.JSONField(default=list, blank=True)   # [{"key": "suggested", "id": "...", "label": "..."}]
+    plan = models.JSONField(default=dict, blank=True)      # {"tool", "args", "suggested", "blockers", "versions", "then"}
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.OPEN)
+    utterance_id = models.CharField(max_length=80, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    answered_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["user"], condition=Q(status="open"), name="one_open_ask_per_user")]
+
+
+class BrainRefs(models.Model):
+    """The brain's running references for one person (28 Nov 2026): the item in focus ("isko", "ye"), the other
+    item of a clash ("usko", "jo already hai"), the last list it named (for "pehli", "uske baad wali") and the last
+    day word it resolved. Ids and kinds only; titles are looked up live, so nothing here needs encrypting. (The
+    fixed engine's own ConversationState row is a different thing: the last card and cursor it showed.)"""
+
+    user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="brain_refs")
+    focus = models.JSONField(null=True, blank=True)       # {"id": "...", "scope": "private|shared"}
+    secondary = models.JSONField(null=True, blank=True)
+    last_list = models.JSONField(null=True, blank=True)   # {"kind": "diary", "day": "YYYY-MM-DD", "ids": [...]}
+    last_day = models.JSONField(null=True, blank=True)    # the last day word resolved: {"word", "date", "direction"}
+    updated_at = models.DateTimeField(auto_now=True)
 
 
 class BankCase(models.Model):

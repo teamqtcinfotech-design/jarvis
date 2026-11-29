@@ -5,6 +5,7 @@
 - rings work and messages again until they are seen (core/ringing.py), and pushes reminders at their moment
 - every 10 minutes: the next occurrence of each repeating item (core/recurrence.py) and the follow-up nudges
 - delivers queued / unconfirmed task commands (same command id on every retry)
+- sends the WhatsApp texts whose moment has come (core/whatsapp.py), and retries the ones that slipped
 - pulls TaskPanel's change feed: every 5 s in working hours, every 30 s otherwise
 - refreshes the staff directory every 60 s
 """
@@ -17,7 +18,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, connection
 
-from core import followups, memory, recurrence, reminderpush, ringing, services
+from core import followups, memory, recurrence, reminderpush, ringing, services, whatsapp
 from core import timeutils as tu
 from core.taskpanel import dispatcher, sync
 
@@ -106,6 +107,14 @@ class Command(BaseCommand):
                 sent = dispatcher.dispatch_due()
                 if sent:
                     self.stdout.write(f"{tu.now_local():%H:%M:%S}  delivered {sent} command(s)")
+                # WhatsApp texts held for a moment, and the ones that slipped (core/whatsapp.py): a failure there
+                # must never cost a reminder or a ring, so it is caught on its own.
+                try:
+                    went = whatsapp.send_due()
+                    if went:
+                        self.stdout.write(f"{tu.now_local():%H:%M:%S}  sent {went} WhatsApp message(s)")
+                except Exception:  # noqa: BLE001 — the worker's other duties go on
+                    log.exception("WhatsApp send_due failed")
                 hour = tu.now_local().hour
                 interval = settings.TASKPANEL_POLL_ACTIVE_SECONDS if 8 <= hour < 21 else settings.TASKPANEL_POLL_IDLE_SECONDS
                 if now - last_pull >= interval:

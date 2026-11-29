@@ -3,6 +3,10 @@ and short-lived tokens for the phone's live voice connection.
 
 Only this module talks to api.x.ai. The key never leaves the server. Every reply's Zero-Data-Retention header is
 remembered so the health check can show it.
+
+Since 27 Nov 2026 this module is also the voice's front door: when the voice provider is OpenAI (core/gpt.py), the
+text-to-speech, the live-line token and the voice description go there, and the text calls go to the GPT brain, so
+the callers (the speak endpoint, core/livevoice.py, core/compose.py) need no change. Its failures are XaiError here.
 """
 import json
 import logging
@@ -10,6 +14,8 @@ import time
 
 import requests
 from django.conf import settings
+
+from . import gpt
 
 log = logging.getLogger("jarvis.xai")
 
@@ -25,7 +31,13 @@ class XaiError(Exception):
 
 
 def configured() -> bool:
+    if gpt.voice():
+        return gpt.configured()
     return bool(settings.XAI_API_KEY)
+
+
+def _xai_error(err: gpt.GptError) -> "XaiError":
+    return XaiError(err.status, err.message, err.body)
 
 
 def _headers(extra: dict | None = None) -> dict:
@@ -63,7 +75,15 @@ def responses(*, model: str, input, instructions: str | None = None, tools: list
               max_output_tokens: int | None = None, conversation_id: str | None = None, store: bool = False,
               timeout: float | None = None) -> dict:
     """One call to POST /responses. Returns the raw response JSON (use output_text / function_calls on it)."""
-    if not configured():
+    if gpt.brain():
+        # The GPT brain answers these too, in the same shape (the Grok model names map onto its own).
+        try:
+            return gpt.responses(model=gpt.model_for(model), input=input, instructions=instructions, tools=tools, tool_choice=tool_choice,
+                                 json_schema=json_schema, schema_name=schema_name, reasoning_effort=reasoning_effort,
+                                 max_output_tokens=max_output_tokens, timeout=timeout)
+        except gpt.GptError as err:
+            raise _xai_error(err) from err
+    if not settings.XAI_API_KEY:
         raise XaiError(0, "XAI_API_KEY is not set.")
     body: dict = {"model": model, "input": input, "store": store}
     if instructions:
@@ -131,8 +151,13 @@ def citations(data: dict) -> list[dict]:
 # ------------------------------------------------------------------ voice
 def tts(text: str, *, voice: str | None = None, language: str = "hi", codec: str = "mp3", sample_rate: int = 24000,
         speed: float = 1.0, timeout: float | None = None) -> bytes:
-    """Text in, audio bytes out (MP3 by default)."""
-    if not configured():
+    """Text in, audio bytes out (MP3 by default; a WAV file from the GPT voice)."""
+    if gpt.voice():
+        try:
+            return gpt.tts(text, voice=voice, language=language, sample_rate=sample_rate)
+        except gpt.GptError as err:
+            raise _xai_error(err) from err
+    if not settings.XAI_API_KEY:
         raise XaiError(0, "XAI_API_KEY is not set.")
     body = {"text": text[:60000], "voice_id": voice or settings.XAI_TTS_VOICE, "language": language,
             "output_format": {"codec": codec, "sample_rate": sample_rate}, "speed": speed}
@@ -166,6 +191,9 @@ def _tts_connect(voice: str, sample_rate: int):
 def tts_warm(voice: str | None = None, sample_rate: int = 24000) -> None:
     """Open the voice connection ahead of need (called when he starts talking), without blocking the caller."""
     global _tts_ws, _tts_key
+    if gpt.voice():
+        gpt.tts_warm(voice, sample_rate)
+        return
     if not (configured() and getattr(settings, "JARVIS_GROK_VOICE", True)) or _tts_ws is not None:
         return
 
@@ -195,7 +223,10 @@ def tts_stream(text: str, *, voice: str | None = None, sample_rate: int = 24000)
     import base64
 
     global _tts_ws, _tts_key
-    if not configured():
+    if gpt.voice():
+        yield from _gpt_stream(text, voice, sample_rate)
+        return
+    if not settings.XAI_API_KEY:
         raise XaiError(0, "XAI_API_KEY is not set.")
     voice = voice or settings.XAI_TTS_VOICE
     key = (voice, sample_rate)
@@ -268,6 +299,14 @@ def tts_stream(text: str, *, voice: str | None = None, sample_rate: int = 24000)
         raise XaiError(502, f"voice stream failed: {why}")
 
 
+def _gpt_stream(text: str, voice: str | None, sample_rate: int):
+    """The GPT voice's chunks, its failures said as XaiError (what the speak endpoint catches)."""
+    try:
+        yield from gpt.tts_stream(text, voice=voice, sample_rate=sample_rate)
+    except gpt.GptError as err:
+        raise _xai_error(err) from err
+
+
 def tts_voices() -> list:
     resp = requests.get(f"{settings.XAI_BASE_URL}/tts/voices", headers=_headers(), timeout=settings.XAI_TIMEOUT_SECONDS)
     _raise_for(resp)
@@ -299,7 +338,12 @@ def stt(audio: bytes, *, filename: str = "clip.wav", language: str | None = None
 
 def client_secret(seconds: int = 300) -> dict:
     """A short-lived token the phone uses to open the live voice connection itself (the key stays here)."""
-    if not configured():
+    if gpt.voice():
+        try:
+            return gpt.client_secret(seconds)
+        except gpt.GptError as err:
+            raise _xai_error(err) from err
+    if not settings.XAI_API_KEY:
         raise XaiError(0, "XAI_API_KEY is not set.")
     resp = requests.post(f"{settings.XAI_BASE_URL}/realtime/client_secrets", headers=_headers({"Content-Type": "application/json"}),
                          data=json.dumps({"expires_after": {"seconds": int(seconds)}}), timeout=settings.XAI_TIMEOUT_SECONDS)
@@ -308,6 +352,8 @@ def client_secret(seconds: int = 300) -> dict:
 
 
 def describe() -> str:
+    if gpt.voice():
+        return gpt.describe()
     if not configured():
         return "off (XAI_API_KEY not set)"
     zdr = LAST.get("zdr")

@@ -20,7 +20,7 @@ from datetime import date
 import anthropic
 from django.conf import settings
 
-from . import ai_usage
+from . import ai_brain, ai_usage, gpt
 from . import timeutils as tu
 from .models import AiUsage, BankCase, BrainThread, Memory, User
 
@@ -69,7 +69,7 @@ Reply with ONLY a JSON object, no other text:
 
 
 def enabled() -> bool:
-    return bool(settings.ANTHROPIC_API_KEY and settings.JARVIS_AI_ENABLED)
+    return bool(ai_brain.ai_key() and settings.JARVIS_AI_ENABLED)
 
 
 # ------------------------------------------------------------------------------------------------- the block
@@ -199,7 +199,10 @@ def transcript(messages: list) -> str:
     return text[-TRANSCRIPT_CHARS:] if len(text) > TRANSCRIPT_CHARS else text
 
 
-def _client() -> anthropic.Anthropic:
+def _client():
+    # GPT (core/gpt.py) or Claude: the same calls, the same answer shape (JARVIS_AI_PROVIDER, 27 Nov 2026).
+    if gpt.brain():
+        return gpt.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS)
     return anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY, timeout=settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS, max_retries=1)
 
 

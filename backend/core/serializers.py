@@ -239,6 +239,21 @@ class InterpretSerializer(serializers.Serializer):
         return value
 
 
+class FocusSerializer(serializers.Serializer):
+    """The item the phone just spoke about or opened (core/act.py set_focus): its id, list and title."""
+    id = serializers.CharField(max_length=64)
+    scope = serializers.ChoiceField(choices=["private", "shared"], required=False, default="shared")
+    title = serializers.CharField(max_length=500, required=False, allow_blank=True, default="", trim_whitespace=True)
+
+
+class WhatsAppSendSerializer(serializers.Serializer):
+    """A WhatsApp text from the message sheet: who (a name JARVIS knows, or a number), the words, and when (left out =
+    now)."""
+    to = serializers.CharField(max_length=120, trim_whitespace=True)
+    text = serializers.CharField(max_length=2000, trim_whitespace=True)
+    send_at = serializers.DateTimeField(required=False, allow_null=True, default=None)
+
+
 class LiveToolSerializer(InterpretSerializer):
     """A form the live voice model filled (core/livevoice.py): the tool's name and arguments, with the same
     conversation state the phone sends with a sentence (the waiting card, the choices, the screen)."""
@@ -246,6 +261,8 @@ class LiveToolSerializer(InterpretSerializer):
     name = serializers.CharField(max_length=40)
     arguments = serializers.JSONField(required=False, default=dict)
     private_ok = serializers.BooleanField(required=False, default=True)
+    # The id of the sentence the line committed for this call (one per sentence): the same id again is the same turn.
+    utterance_id = serializers.CharField(max_length=80, required=False, allow_blank=True, default="", trim_whitespace=True)
 
     def validate_arguments(self, value):
         import json

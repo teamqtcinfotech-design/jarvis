@@ -17,7 +17,7 @@ import re
 
 from django.conf import settings
 
-from . import act, ai_brain, assistant, datacards, hinglish_parser, services, xai
+from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, services, xai
 from . import timeutils as tu
 from .models import User
 
@@ -593,6 +593,9 @@ def instructions_for(user: User, ctx: dict, include_private: bool = True) -> str
         "HOW YOU TALK: short, warm and quick, like a sharp personal assistant: one sentence, two at most. Mirror the speaker: "
         "Hinglish in Latin letters when they speak Hinglish, Hindi when they speak Hindi, English when English. Never lecture, never "
         "read out options unless asked. When the speaker is quiet, stay quiet.",
+        "NEVER ON YOUR OWN: you never open a conversation, greet, offer help or ask what to do by yourself. When what you heard is "
+        "not a real sentence (silence, noise, a cough, a half word, your own voice), produce NO response at all: no words, no sound. "
+        "Never switch to English on your own: English only when the speaker spoke English; otherwise Hinglish or Hindi as they did.",
         f"Address the speaker (\"{address}\") rarely, never twice in a row, and never as a filler: no 'Ji Sir', 'Okay Sir', 'Theek hai Sir' "
         "or 'kar dunga Sir' on their own. Never say the same thing twice: a follow-up question gets only the new answer (the show tool "
         "again when it is about the data), never the previous list or summary read out again unless asked for.",
@@ -603,8 +606,18 @@ def instructions_for(user: User, ctx: dict, include_private: bool = True) -> str
         "second' (the answer comes back within a moment and is the whole reply). "
         "Every tool returns \"say\": read it to the speaker EXACTLY as written, in full, with nothing added before or after, in the "
         "script it is written in, then stop: no 'done', no 'aur kuch?', no repeating the speaker's words, no acknowledgement of your "
-        "own. If it returns \"error\", say it was not done and why. If the speaker then answers a question the "
-        "say text asked, that answer goes through the answer tool.",
+        "own. If it returns \"error\", say ONE short line in the speaker's own language (Hindi or Hinglish after a Hindi or "
+        "Hinglish sentence; English only after an English one) that it did not go through and they may say it again: never the "
+        "error text, never English on your own. If the speaker then answers a question the say text asked, that answer goes "
+        "through the answer tool.",
+        f"WAITING ON A TOOL: while a tool you called has not answered yet, the speaker may ask whether it is done or found "
+        f"('mila?', 'ho gaya?', 'kya hua?'): answer by yourself in a few words that you are still on it (\"Abhi dekh raha hoon, "
+        f"{address}.\"), never with a tool call; the result comes in a moment and its say is read as usual. Never say done or "
+        "found before the result has come.",
+        "ON IT: when asked to say that you are on it, say only that, in the speaker's own language: never the answer, never a "
+        "guess at it, never that you cannot do it or have no access. You have no calendar, list or record of your own: the "
+        "speaker's meetings, tasks and people are whatever the server's say reports, so never say you lack access to a calendar "
+        "or to data, and never answer such a question yourself.",
         "SEVERAL THINGS IN ONE BREATH: call a tool for each of them, in the order said. The server saves what is clear by itself and "
         "asks about ONE clash at a time; while that question is open the other results come back with ok and no say. Read only the "
         "say texts you get, in order; a result with no say needs no words at all: do not say done, do not name or repeat the items, "
@@ -643,6 +656,8 @@ def keyterms_for(user: User, ctx: dict) -> list[str]:
     """Names the transcription should expect, so they are not misheard (at most 100 terms of 50 characters)."""
     wake = services.wake_word_of(user)
     terms = ["JARVIS", wake["name"], wake["phrase"], services.md_address(), user.spoken_name]
+    # The app's own words, so they are not heard as something else ("staff" was heard as "stock", 28 Nov 2026).
+    terms += ["staff", "staff list", "team", "meeting", "task", "reminder", "panel", "partner", "franchise", "schedule", "WhatsApp"]
     terms += [m["name"] for m in ctx.get("team", [])]
     terms += [s["name"] for s in ctx.get("staff", [])[:30]]
     terms += [c["name"] for c in ctx.get("contacts", [])[:30]]
@@ -660,16 +675,126 @@ def available() -> bool:
     return bool(xai.configured() and getattr(settings, "JARVIS_LIVE_VOICE", True))
 
 
+CONTEXT_SECONDS = 90  # the speaker's facts for a line are kept this long: the next line opens without the wait
+_context_cache: dict[tuple[int, bool], tuple[float, dict]] = {}
+
+
+def _context(user: User, include_private: bool) -> dict:
+    """The facts the line is briefed with, kept for a short while (his ask, 28 Nov 2026: the orb must connect at
+    once). They are a snapshot for the model's reference only; the brain reads the database itself on every tool."""
+    import time  # noqa: PLC0415
+
+    key = (user.id, include_private)
+    hit = _context_cache.get(key)
+    now = time.monotonic()
+    if hit and now - hit[0] < CONTEXT_SECONDS:
+        return hit[1]
+    ctx = services.ai_context(user, include_private=include_private)
+    _context_cache[key] = (now, ctx)
+    return ctx
+
+
+ON_IT_FALLBACK = {
+    "hi": ["देखता हूँ।", "एक पल।", "अभी देखता हूँ।", "चेक करता हूँ।", "ज़रा रुकिए।", "देख रहा हूँ।"],
+    "en": ["One moment.", "Checking.", "Let me see.", "Just a second.", "Looking now.", "On it."],
+}
+# For a sentence that did not go through (the server could not be reached, or refused): the line says one of these,
+# never a failure worded by the voice model (28 Nov 2026: given an error, it spoke it in English).
+NOT_DONE_FALLBACK = {
+    "hi": ["{hi}, यह अभी नहीं हो पाया; एक बार फिर बोलिए।", "माफ़ कीजिए {hi}, यह नहीं हुआ; फिर से बोलिए।", "{hi}, अभी यह नहीं हो सका।"],
+    "en": ["{en}, that did not go through; please say it again.", "Sorry {en}, that did not work; once more, please.",
+           "{en}, I could not do that just now."],
+}
+ON_IT_SECONDS = 24 * 3600        # a person's on-it lines are worded afresh once a day
+ON_IT_RETRY_SECONDS = 600        # after a failed wording the built-in lines stand for this long before the model is asked again
+_on_it_cache: dict[int, tuple[float, dict]] = {}
+
+
+def _on_it_prompt(address: str, address_hi: str) -> str:
+    return (f"Write the tiny things a calm male personal assistant murmurs to his boss (addressed as \"{address}\", in Hindi "
+            f"\"{address_hi}\") while he looks something up: two to four words, no address and no \"{address}\" in them, no "
+            "exclamation mark, never a question, never an answer, never a promise about what the answer will be, no two alike. "
+            "Eight in Hindi/Hinglish written in Devanagari script (like \"देखता हूँ।\", \"एक पल।\", \"अभी देखता हूँ।\"), then eight in "
+            "English (like \"One moment.\", \"Checking.\"). Then, under \"failed\", four lines in each language for when something "
+            f"did not go through and he may say it again (like \"{address_hi}, यह अभी नहीं हो पाया; एक बार फिर बोलिए।\"): short, calm, "
+            "no excuse, no reason. "
+            'Reply with ONLY this JSON: {"hi": ["..."], "en": ["..."], "failed": {"hi": ["..."], "en": ["..."]}}')
+
+
+def _on_it_ok(lines, devanagari: bool) -> list[str]:
+    out = []
+    for raw in lines if isinstance(lines, list) else []:
+        line = " ".join(str(raw or "").split())
+        if not (3 <= len(line) <= 70) or "?" in line or "!" in line or bool(ai_brain._DEVANAGARI.search(line)) != devanagari:  # noqa: SLF001
+            continue
+        out.append(line)
+    return out[:8]
+
+
+def on_it_lines(user: User) -> dict:
+    """The lines the phone has the line SAY, word for word, while the server works on a sentence ("जी सर, देख रहा हूँ।"):
+    eight per language, worded by the text model once a day per person so they never sound like one recording (his
+    ask, 28 Nov 2026), the built-in ones when the model is off or fails. Asking the voice model itself for an on-it
+    line was the fault of 28 Nov 2026: with the question still open it answered it by itself ("I can't show you the
+    list", "aapka calendar mere paas nahi hai") before the brain's answer came."""
+    import time  # noqa: PLC0415
+
+    now = time.monotonic()
+    hit = _on_it_cache.get(user.id)
+    if hit and now < hit[0]:
+        return hit[1]
+    address, address_hi = services.address_of(user), services.address_hi_of(user)
+    fallback = {k: [line.format(en=address, hi=address_hi) for line in v] for k, v in ON_IT_FALLBACK.items()}
+    fallback["failed"] = {k: [line.format(en=address, hi=address_hi) for line in v] for k, v in NOT_DONE_FALLBACK.items()}
+    lines, keep = fallback, ON_IT_RETRY_SECONDS
+    if act.enabled():
+        try:
+            response = act._client().messages.create(  # noqa: SLF001 — the brain's own client (GPT or Claude)
+                model=settings.JARVIS_AI_ANSWER_MODEL, max_tokens=700, messages=[{"role": "user", "content": _on_it_prompt(address, address_hi)}],
+                output_config={"effort": "low"})
+            found = act._JSON.search(ai_brain._first_text(response) or "")  # noqa: SLF001 — the brain's own JSON finder
+            data = json.loads(found.group(0)) if found else {}
+            hi, en = _on_it_ok(data.get("hi"), True), _on_it_ok(data.get("en"), False)
+            failed = data.get("failed") if isinstance(data.get("failed"), dict) else {}
+            not_done = {"hi": _on_it_ok(failed.get("hi"), True), "en": _on_it_ok(failed.get("en"), False)}
+            if len(hi) >= 4 and len(en) >= 4:
+                if len(not_done["hi"]) < 2 or len(not_done["en"]) < 2:
+                    not_done = fallback["failed"]
+                lines, keep = {"hi": hi, "en": en, "failed": not_done}, ON_IT_SECONDS
+            else:
+                log.warning("live: the on-it lines came back unusable; the built-in ones stand")
+        except Exception as err:  # noqa: BLE001 — a wording that fails must never cost the line; the built-in lines stand
+            log.warning("live: the on-it lines could not be worded (%s); the built-in ones stand", type(err).__name__)
+    _on_it_cache[user.id] = (now + keep, lines)
+    return lines
+
+
 def session_config(user: User, include_private: bool = True) -> dict:
     """Everything the phone needs to open the line: where, a short-lived token, and the session to send first."""
     if not available():
         raise services.ServiceError("live_off", "The live voice is not set up on this server.", 503)
-    ctx = services.ai_context(user, include_private=include_private)
+    ctx = _context(user, include_private)
     secret = xai.client_secret(TOKEN_SECONDS)
     token = secret.get("value") or (secret.get("client_secret") or {}).get("value") or ""
     if not token:
         raise services.ServiceError("live_token", "The voice service gave no token.", 502)
     voice = services.voice_of(user)
+    effort = getattr(settings, "XAI_LIVE_REASONING", "")
+    if gpt.voice():
+        # OpenAI's realtime model as the ears and mouth (27 Nov 2026): the same persona, tools and events, in its
+        # own session shape (core/gpt.py); the phone's line code is unchanged.
+        session = gpt.realtime_session(instructions=instructions_for(user, ctx, include_private), voice=voice, tools=session_tools(),
+                                       keyterms=keyterms_for(user, ctx), rate=RATE, effort=effort)
+        url, model = gpt.ws_url(settings.OPENAI_VOICE_MODEL), settings.OPENAI_VOICE_MODEL
+        # manual_turns: the phone asks for every response itself (the session never answers by itself); route_tool:
+        # the one tool the speaker's turn is forced into (talk with the act brain on; any form otherwise).
+        return {"url": url, "token": token, "expires_at": secret.get("expires_at"), "model": model, "rate": RATE,
+                "idle_seconds": IDLE_SECONDS, "max_seconds": TOKEN_SECONDS - 30, "session": session,
+                "manual_turns": True, "route_tool": "talk" if act.enabled() else "", "on_it": on_it_lines(user),
+                # The phone sends the transcript itself the moment it is final (28 Nov 2026): no tool call to relay the
+                # words, about a second saved on every turn; the voice model is ears, mouth and small talk only.
+                "transcript_direct": act.enabled(),
+                "greeting": f"Ji {services.address_hi_of(user)}?" if user.is_md else "Ji?"}
     session = {
         "instructions": instructions_for(user, ctx, include_private),
         "voice": voice,
@@ -681,7 +806,6 @@ def session_config(user: User, include_private: bool = True) -> dict:
             "output": {"format": {"type": "audio/pcm", "rate": RATE}},
         },
     }
-    effort = getattr(settings, "XAI_LIVE_REASONING", "")
     if effort in ("none", "high"):
         session["reasoning"] = {"effort": effort}
     url = settings.XAI_BASE_URL.replace("https://", "wss://").replace("http://", "ws://") + f"/realtime?model={settings.XAI_VOICE_MODEL}"
@@ -693,7 +817,7 @@ def session_config(user: User, include_private: bool = True) -> dict:
 # ---------------------------------------------------------------------------------------------- a filled form
 def run_tool(user: User, name: str, arguments, *, previous: str = "", history: list | None = None, awaiting: str = "",
              choices: dict | None = None, pending: dict | None = None, screen: dict | None = None,
-             include_private: bool = True, asked: dict | None = None) -> dict:
+             include_private: bool = True, asked: dict | None = None, utterance: str = "") -> dict:
     """The form the voice model filled -> the brain's draft (exactly what /assistant/interpret/ returns), plus
     "say": the line the voice reads back, and "say_lang"."""
     if name not in TOOL_NAMES:
@@ -710,13 +834,15 @@ def run_tool(user: User, name: str, arguments, *, previous: str = "", history: l
         # too when the phone says what that was; a card waiting on the phone with nothing said about it keeps the
         # fixed engine, which owns that card.
         draft = assistant.build_draft(user, said or name, previous, history, awaiting, choices, include_private=include_private,
-                                      pending=pending, screen=screen, asked=asked)
+                                      pending=pending, screen=screen, asked=asked, utterance=utterance)
     else:
         cmd = cmd_for(user, name, arguments)
         text = cmd.pop("_said") or name
         draft = assistant.build_draft(user, text, previous, history, awaiting, choices, include_private=include_private,
                                       pending=pending, screen=screen, cmd=cmd)
     say = draft.get("speak_text") or draft.get("spoken_reply") or ""
+    if draft.get("duplicate") or draft.get("silent"):
+        say = ""  # a repeat of one sentence, or a filler the brain lets pass (core/act.py): nothing is said
     draft["say"] = say
     draft["say_lang"] = draft.get("speak_lang") or "en"
     draft["tool"] = name

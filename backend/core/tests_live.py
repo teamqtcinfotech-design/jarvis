@@ -4,6 +4,8 @@ import json
 from datetime import date, timedelta
 from unittest import mock
 
+from django.test import override_settings
+
 from core import livevoice, services
 from core import timeutils as tu
 from core.models import Alert, Kind, Priority, PrivateTask, SharedTask
@@ -141,6 +143,7 @@ class FormToCommandTests(BaseCase):
         self.assertIn("Undone", d["spoken_reply"])
 
 
+@override_settings(JARVIS_VOICE_PROVIDER="xai")  # the Grok shape of the session; the GPT shape has its own tests (tests_gpt.py)
 class LiveApiTests(BaseCase):
     def test_the_phone_gets_a_session_but_never_the_key(self):
         secret = {"value": "xai-short-lived-token", "expires_at": 1795081648}
@@ -168,6 +171,41 @@ class LiveApiTests(BaseCase):
         with mock.patch("core.xai.configured", return_value=False):
             r = self.md_client.get("/api/v1/assistant/live/session/")
         self.assertEqual(r.status_code, 503)
+
+    def test_the_on_it_lines_are_the_brains_words_once_a_day_and_the_built_in_ones_without_it(self):
+        # 28 Nov 2026: asked to word an on-it line itself, the voice model answered the open question instead ("I can't
+        # show you the list"); the phone now SAYS one of these, word for word, while the server works.
+        livevoice._on_it_cache.clear()  # noqa: SLF001
+        lines = livevoice.on_it_lines(self.md)  # the brain is off in tests: the built-in lines, two to four words, no address
+        self.assertEqual((len(lines["hi"]), len(lines["en"])), (6, 6))
+        self.assertTrue(all("सर" not in line for line in lines["hi"]) and all("Sir" not in line for line in lines["en"]))
+        self.assertTrue(all("?" not in line and "!" not in line for line in lines["hi"] + lines["en"]))
+        self.assertEqual((len(lines["failed"]["hi"]), len(lines["failed"]["en"])), (3, 3))  # the not-done lines, for the phone to say
+        self.assertTrue(all("सर" in line for line in lines["failed"]["hi"]))
+        # With the brain on, the model words them (Devanagari for Hindi, none for English, never a question), kept for the day.
+        from core.tests_act import _FakeModel  # noqa: PLC0415
+        words = {"hi": ["जी सर, देख रहा हूँ।", "अभी देखता हूँ सर।", "एक पल सर।", "देखकर बताता हूँ सर।", "जी सर, अभी आया।", "Sir, ready?", "ok"],
+                 "en": ["On it, Sir.", "One moment, Sir.", "Checking, Sir.", "Let me see, Sir.", "Right away, Sir.", "देख रहा हूँ"]}
+        model = _FakeModel(words)
+        livevoice._on_it_cache.clear()  # noqa: SLF001
+        with override_settings(JARVIS_AI_ACT_ENABLED=True), mock.patch("core.ai_brain.ai_available", return_value=True), \
+                mock.patch("core.act._client", return_value=model):
+            lines = livevoice.on_it_lines(self.md)
+            again = livevoice.on_it_lines(self.md)
+        self.assertEqual(lines["hi"], words["hi"][:5])   # the question and the Latin line are dropped
+        self.assertEqual(lines["en"], words["en"][:5])   # the Devanagari line is dropped
+        self.assertEqual(len(lines["failed"]["hi"]), 3)  # none worded by the model here: the built-in not-done lines
+        self.assertIs(again, lines)
+        self.assertEqual(len(model.requests), 1)
+        self.assertIn("Sir", model.requests[0]["messages"][0]["content"])
+        # A wording that fails leaves the built-in lines, asked again later rather than tomorrow.
+        from core.tests_act import _Down  # noqa: PLC0415
+        livevoice._on_it_cache.clear()  # noqa: SLF001
+        with override_settings(JARVIS_AI_ACT_ENABLED=True), mock.patch("core.ai_brain.ai_available", return_value=True), \
+                mock.patch("core.act._client", return_value=_Down()):
+            lines = livevoice.on_it_lines(self.md)
+        self.assertEqual(len(lines["hi"]), 6)
+        self.assertLess(livevoice._on_it_cache[self.md.id][0], __import__("time").monotonic() + livevoice.ON_IT_RETRY_SECONDS + 1)  # noqa: SLF001
 
     def test_a_tool_call_from_the_phone_runs_the_usual_pipeline(self):
         with mock.patch("core.ai_brain.interpret", side_effect=AssertionError("no model must be asked")):

@@ -28,7 +28,7 @@ _FILLER = re.compile(r"^\s*(Ji|Okay|Ok|Theek hai|Thik hai|Haan)\s*,?\s*(Sir|Ma'a
 
 
 @skipUnless(ON, "real-brain scenarios run only with JARVIS_REAL_BRAIN_TESTS=1 and an API key")
-@override_settings(JARVIS_AI_ENABLED=True)
+@override_settings(JARVIS_AI_ENABLED=True, JARVIS_AI_ACT_ENABLED=True)  # the act brain itself (BaseCase switches both off)
 class RealBrainScenarios(BaseCase):
     """Each test is one conversation, spoken turn by turn to the voice endpoint (no card is ever sent back, so the
     server's own memory of the conversation is what carries the follow-ups)."""
@@ -96,12 +96,14 @@ class RealBrainScenarios(BaseCase):
         when = "kal" if day == tu.today_local() + timedelta(days=1) else day.strftime("%d %B")
         d = self.say(f"{when} 11 baje Sharma ji ke saath meeting rakho")
         self.assert_brief(d)
-        self.check("Khanna" in d["show"], "the clash question does not name the meeting already there")
+        names_khanna = lambda s: "khanna" in s.lower() or "खन्ना" in s  # the line is in his script (Devanagari for Hinglish, 28 Nov 2026)
+        self.check(names_khanna(d["show"]), "the clash question does not name the meeting already there")
         d = self.say("kaun si meeting?")
         self.assert_brief(d)
-        self.check("Khanna" in d["show"], "asked which meeting, JARVIS did not name it from the context")
+        self.check(names_khanna(d["show"]), "asked which meeting, JARVIS did not name it from the context")
         self.check("which" not in d["show"].lower() and "kaun" not in d["show"].lower(), "JARVIS asked back instead of answering")
-        self.check(not PrivateTask.objects.filter(title__icontains="Sharma").exists(), "the new meeting was saved before a yes")
+        # Titles are encrypted at rest: matched in Python (a database lookup finds nothing and would pass for nothing).
+        self.check(not any("sharma" in t.title.lower() for t in PrivateTask.objects.filter(owner=self.md)), "the new meeting was saved before a yes")
 
     def test_an_ambiguous_delete_is_clarified_once_and_hits_the_right_record(self):
         day = _workday(2)
@@ -123,18 +125,21 @@ class RealBrainScenarios(BaseCase):
         self.assert_brief(d)
         if d.get("action") not in ("saved", "answer"):
             d = self.say("haan")
-        gst = SharedTask.objects.filter(assignee_user=self.nikki, title__icontains="GST").first()
-        self.check(gst is not None and gst.due_date == tomorrow, "Nikki's GST task is missing or on the wrong day")
-        self.check(SharedTask.objects.filter(assignee_user=self.pa, title__icontains="Sharma").exists(), "Priya's arrange task is missing")
-        self.check(PrivateTask.objects.filter(owner=self.md, title__icontains="entist").exists(), "the dentist reminder is missing")
-        self.check(not SharedTask.objects.filter(assignee_user=self.pa, title__icontains="GST").exists(), "GST went to the wrong person")
+        # Titles are encrypted at rest (Nov 2026): matched in Python, never with a database lookup (28 Nov 2026: the
+        # lookup found nothing while the brain had sent exactly the right work).
+        nikki_has = [t for t in SharedTask.objects.filter(assignee_user=self.nikki) if "gst" in t.title.lower()]
+        priya_has = list(SharedTask.objects.filter(assignee_user=self.pa))
+        self.check(nikki_has and nikki_has[0].due_date == tomorrow, "Nikki's GST task is missing or on the wrong day")
+        self.check(any("sharma" in t.title.lower() for t in priya_has), "Priya's arrange task is missing")
+        self.check(any("entist" in t.title.lower() for t in PrivateTask.objects.filter(owner=self.md)), "the dentist reminder is missing")
+        self.check(not any("gst" in t.title.lower() for t in priya_has), "GST went to the wrong person")
 
     def test_an_unfamiliar_way_of_asking_for_her_work(self):
         day = _workday(2)
         services.create_person_task(self.md, self.nikki, {"title": "Reconcile the bank statement", "due_date": day})
         d = self.say("Nikki ki plate pe abhi kya kya hai?")
         self.assert_brief(d)
-        self.check("bank" in d["show"].lower() or "1" in d["show"], "her one task was not answered")
+        self.check("bank" in d["show"].lower() or "बैंक" in d["show"] or "1" in d["show"], "her one task was not answered")
 
     def test_the_same_request_twice_is_done_once(self):
         tomorrow = tu.today_local() + timedelta(days=1)
