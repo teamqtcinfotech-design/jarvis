@@ -8,6 +8,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { MessageSheet } from '@/components/MessageSheet';
 import { Button, Chip, Empty, Icon, IconButton, PriorityTag, Tag, Txt } from '@/components/ui';
 import { ApiError, api, newIdempotencyKey } from '@/lib/api';
 import { dataChanged } from '@/lib/bus';
@@ -49,6 +50,7 @@ function PersonBody() {
   const [updatedAt, setUpdatedAt] = useState(0);
   const [open, setOpen] = useState<string | null>(null);
   const [giving, setGiving] = useState(false);
+  const [messaging, setMessaging] = useState(false);
   const [categories, setCategories] = useState<CategoryOption[]>([]);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -84,8 +86,9 @@ function PersonBody() {
       <View style={s.top}>
         <IconButton icon="chevron-back" label="Back" onPress={back} />
         <Txt variant="title" style={{ flex: 1, textAlign: 'center' }} numberOfLines={1}>{st?.name ?? 'Staff'}</Txt>
-        <IconButton icon="refresh-outline" label="Refresh" onPress={load} />
+        <IconButton icon="chatbubble-ellipses-outline" label="WhatsApp message" color={colors.success} onPress={() => setMessaging(true)} />
       </View>
+      {messaging && st ? <MessageSheet to={st.name} onClose={() => setMessaging(false)} /> : null}
       <ScrollView contentContainerStyle={{ padding: 20, paddingBottom: 80 }} refreshControl={<RefreshControl refreshing={false} onRefresh={load} tintColor={colors.accent} />} keyboardShouldPersistTaps="handled">
         {error ? <Txt variant="small" style={{ color: colors.danger, marginBottom: 10 }}>{error}</Txt> : null}
         {!card && !error ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 30 }}>Loading…</Txt> : null}

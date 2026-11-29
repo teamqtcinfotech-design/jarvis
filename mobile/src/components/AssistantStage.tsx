@@ -101,10 +101,10 @@ function Aura({ width, height }: { width: number; height: number }) {
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none">
       <Animated.View style={[s.blob, { left: -size * 0.45, top: -size * 0.25 }, move(a, [0, size * 0.22], [0, size * 0.18], [0.55, 1])]}>
-        <Blob size={size} color="#6C63FF" id="auraA" />
+        <Blob size={size} color="#2BB3A3" id="auraA" />
       </Animated.View>
       <Animated.View style={[s.blob, { left: width - size * 0.55, top: height * 0.22 }, move(b, [0, -size * 0.2], [0, size * 0.16], [1, 0.5])]}>
-        <Blob size={size} color="#D46BFF" id="auraB" />
+        <Blob size={size} color="#5FD6C7" id="auraB" />
       </Animated.View>
       <Animated.View style={[s.blob, { left: -size * 0.3, top: height - size * 0.75 }, move(c, [0, size * 0.25], [0, -size * 0.14], [0.45, 0.95])]}>
         <Blob size={size} color="#45C8FF" id="auraC" />

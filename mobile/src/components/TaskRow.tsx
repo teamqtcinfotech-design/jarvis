@@ -42,8 +42,11 @@ export function progressOf(item: TaskItem): number {
   return item.status === 'IN_PROGRESS' || item.status === 'BLOCKED' ? 50 : 0;
 }
 
-export function TaskRow({ item, onPress, showStaffStatus, flat, last }: {
-  item: TaskItem; onPress?: () => void; showStaffStatus?: boolean;
+export function TaskRow({ item, onPress, onLongPress, showStaffStatus, flat, last }: {
+  item: TaskItem; onPress?: () => void;
+  /** A long press: the detail sheet with its actions (a tap says the item and listens, 29 Nov 2026). */
+  onLongPress?: () => void;
+  showStaffStatus?: boolean;
   /** Inside a card: no own border, a hairline between rows instead. */
   flat?: boolean; last?: boolean;
 }) {
@@ -53,7 +56,7 @@ export function TaskRow({ item, onPress, showStaffStatus, flat, last }: {
   const staff = ['STAFF', 'USER', 'PA', 'MG'].includes(item.assignee?.type ?? '') ? item.assignee.staff_name : null;
   const status = item.status_label ? plainStatus(item.status_label) : null;
   return (
-    <Pressable onPress={onPress} style={({ pressed }) => [s.row, flat && s.rowFlat, flat && !last && s.rowLine, pressed && { opacity: 0.8 }]}>
+    <Pressable onPress={onPress} onLongPress={onLongPress} delayLongPress={300} style={({ pressed }) => [s.row, flat && s.rowFlat, flat && !last && s.rowLine, pressed && { opacity: 0.8 }]}>
       <View style={[s.bar, { backgroundColor: priorityColor[item.priority] }, flat && s.barFlat]} />
       <View style={[s.icon, { backgroundColor: item.scope === 'private' ? colors.surfaceAlt : colors.accentSoft }]}>
         <Icon name={kindIcon[item.kind] ?? 'ellipse-outline'} size={16} color={item.scope === 'private' ? colors.inkSoft : colors.accent} />

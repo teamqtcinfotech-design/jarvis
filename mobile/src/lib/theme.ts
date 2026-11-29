@@ -1,22 +1,29 @@
-// Clean, quiet, assistant-like: white surfaces, near-black text, neutral greys, one soft indigo accent.
-// System sans-serif everywhere (Roboto on Android), sized like a modern chat assistant.
-export const colors = {
-  bg: '#FAFAFC',
+// Calm, quiet, assistant-like (the brief of 29 Nov 2026): one accent (deep teal) for the orb and primary actions;
+// red only for late / urgent, amber only for "waiting for you", green only for done; everything else neutral.
+// Two palettes: near-black navy in the dark (the car), warm off-white in the light (the office). The phone's own
+// dark-mode setting picks one when the app starts (the stylesheets are built once, at load).
+import { Appearance } from 'react-native';
+
+export const isDark = Appearance.getColorScheme() === 'dark';
+
+const LIGHT = {
+  bg: '#F8F6F1',
   surface: '#FFFFFF',
-  surfaceAlt: '#F3F3F7',
-  ink: '#141427', // primary: buttons, headings
-  inkSoft: '#3F3F55',
-  text: '#1A1A2E',
-  muted: '#6B6B80',
-  faint: '#A1A1B0',
-  line: '#E6E6EF',
-  // The accent (kept under its old name so every screen picks it up): soft indigo, like the references.
-  gold: '#5B5BD6',
-  goldSoft: '#ECECFB',
-  accent: '#5B5BD6',
-  accentSoft: '#ECECFB',
-  accentDeep: '#3A3AA8',
-  accentGlow: '#8E8EF2',
+  surfaceAlt: '#F1EEE7',
+  ink: '#141A2A', // primary: buttons, headings
+  onInk: '#FFFFFF', // text on an ink button
+  inkSoft: '#3B4256',
+  text: '#1C2233',
+  muted: '#6B7284',
+  faint: '#9AA0B0',
+  line: '#E6E2D9',
+  // The accent (kept under its old name too, so every screen picks it up): deep teal.
+  gold: '#0F8A7E',
+  goldSoft: '#E3F3F0',
+  accent: '#0F8A7E',
+  accentSoft: '#E3F3F0',
+  accentDeep: '#0B6B62',
+  accentGlow: '#5FC9BC',
   success: '#1F7A4D',
   successSoft: '#E6F4EC',
   danger: '#C0392B',
@@ -29,12 +36,43 @@ export const colors = {
   white: '#FFFFFF',
 };
 
+const DARK: typeof LIGHT = {
+  bg: '#0B1020',
+  surface: '#121A2E',
+  surfaceAlt: '#1A2340',
+  ink: '#EEF2FA',
+  onInk: '#0B1020',
+  inkSoft: '#C5CCDC',
+  text: '#E6EAF3',
+  muted: '#9AA3B8',
+  faint: '#6B748A',
+  line: '#232D47',
+  gold: '#2BB3A3',
+  goldSoft: 'rgba(43,179,163,0.16)',
+  accent: '#2BB3A3',
+  accentSoft: 'rgba(43,179,163,0.16)',
+  accentDeep: '#1E8C80',
+  accentGlow: '#5FD6C7',
+  success: '#3DBE7A',
+  successSoft: 'rgba(61,190,122,0.16)',
+  danger: '#F0655A',
+  dangerSoft: 'rgba(240,101,90,0.16)',
+  warn: '#E5A63A',
+  warnSoft: 'rgba(229,166,58,0.16)',
+  info: '#6EA8F5',
+  infoSoft: 'rgba(110,168,245,0.16)',
+  overlay: 'rgba(0,0,0,0.55)',
+  white: '#FFFFFF',
+};
+
+export const colors = isDark ? DARK : LIGHT;
+
 /** Gradients used by the orb and the hero cards. */
 export const gradients = {
-  orb: ['#9B9BFF', '#5B5BD6', '#2B2B86'] as const,
-  orbListening: ['#B6A6FF', '#6E5BE0', '#3B2F9E'] as const,
-  orbSpeaking: ['#8FD3FF', '#5B7BE0', '#2E3A9E'] as const,
-  hero: ['#F2F1FF', '#FAFAFC'] as const,
+  orb: ['#5FD6C7', '#1E8C80', '#0B4F49'] as const,
+  orbListening: ['#7FE3D6', '#2BB3A3', '#145E57'] as const,
+  orbSpeaking: ['#8FD3FF', '#2B9BB3', '#0F4F66'] as const,
+  hero: isDark ? (['#16243A', '#0B1020'] as const) : (['#E3F3F0', '#F8F6F1'] as const),
   sheen: ['rgba(255,255,255,0)', 'rgba(255,255,255,0.45)', 'rgba(255,255,255,0)'] as const,
 };
 
@@ -87,8 +125,8 @@ export const tone: Record<string, { fg: string; bg: string }> = {
   muted: { fg: colors.muted, bg: colors.surfaceAlt },
 };
 
-// Poppins everywhere (loaded in app/_layout.tsx). Android needs the family per weight, so fontFor() maps a
-// fontWeight to the right file; Txt applies it automatically.
+// Poppins everywhere (loaded in app/_layout.tsx); Devanagari falls back to the phone's own Noto Sans Devanagari.
+// Android needs the family per weight, so fontFor() maps a fontWeight to the right file; Txt applies it automatically.
 export const fonts = {
   regular: 'Poppins_400Regular',
   medium: 'Poppins_500Medium',
@@ -106,12 +144,13 @@ export function fontFor(weight?: string | number): string {
   return fonts.regular;
 }
 
-export const radius = { sm: 10, md: 14, lg: 20, xl: 28 };
+// 16 px cards (the brief), 8-pt grid.
+export const radius = { sm: 10, md: 12, lg: 16, xl: 24 };
 
 export const shadow = {
-  shadowColor: '#141427',
-  shadowOpacity: 0.06,
+  shadowColor: '#000000',
+  shadowOpacity: isDark ? 0.3 : 0.06,
   shadowRadius: 14,
   shadowOffset: { width: 0, height: 4 },
-  elevation: 2,
+  elevation: isDark ? 0 : 2,
 };

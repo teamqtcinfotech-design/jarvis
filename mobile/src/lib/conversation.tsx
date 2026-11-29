@@ -29,7 +29,7 @@ import { dayLabel, dayLabelHi, greeting, timeLabel, timeLabelHi } from './format
 import { usePrefs } from './prefs';
 import { WAKE_PHRASE, WAKE_WORDS, wakeWordOf } from './wakeWords';
 import { useSession } from './session';
-import { closeLine, hasCollected, type LineState, lineOpen, lineSpeaking, lineState, liveAvailable, openLine, takeCollected } from './liveVoice';
+import { ackOnLine, closeLine, hasCollected, type LineState, lineOpen, lineSpeaking, lineState, liveAvailable, notDoneLine, openLine, prefetchLine, sayOnLine, takeCollected } from './liveVoice';
 import { enqueue, flush, queued } from './offlineQueue';
 import { onSpeakingChange, say, setSpeechQuiet, stopSpeaking, type SpeakLang, restOfCutShort } from './speech';
 import type { AlertAnswer, AskAnswer, AskedNow, ContactItem, DataView, Draft, DraftAction, StaffOption } from './types';
@@ -91,6 +91,12 @@ interface ConversationValue {
   openTalk: (mode?: 'voice' | 'type' | 'dock') => void;
   closeTalk: () => void;
   micPress: () => void;
+  /** A tap on an item (29 Nov 2026): the brain is told it is the focus, JARVIS says it in one line, then listens in
+   *  place, with no chat screen: "isko 5 baje kar do" / "ho gaya" next does it on the spot. */
+  focusItem: (item: { id: string; scope: 'private' | 'shared'; title: string }, line: { en: string; hi: string }) => void;
+  /** "Bol kar" on a person's message sheet (29 Nov 2026): the next sentence is the WhatsApp text for that person
+   *  ("Sharma ji ko WhatsApp bhejo: …"), scheduling words and all, read by the brain as usual. */
+  dictateTo: (name: string) => void;
   send: (text: string) => void;
   editDraft: (patch: Partial<Draft>) => void;
   cancelDraft: () => void;
@@ -228,6 +234,14 @@ const VOICE_MODE_SILENCE_MS = 30 * 60_000;
 const VOICE_OFF_FOR_MS = 10 * 60_000;
 /** He spoke this recently: a conversation is going on, and nothing new is said or shown over it. */
 const EXCHANGE_MS = 20_000;
+// With the conversation sheet or the live line open, a pause of a minute and a half is still the same conversation
+// (his test, 28 Nov 2026: a reminder spoke itself in full between two of his sentences): what comes meanwhile waits
+// on the strip and is offered as a count once he has really stopped.
+const EXCHANGE_LIVE_MS = 90_000;
+// "Nahi" to the count of what came, mid-conversation: nothing more is offered or said for this long, unless he asks
+// for them ("ab batao jo aaye the"); they stay on the strip and the list.
+const OFFERS_MUTE_MS = 30 * 60_000;
+const READ_THEM_NOW = /\b(reminders?|alerts?|updates?|messages?|jo\s+aaye|aaye\s+the|jitne\s+aaye|kya\s+aaya)\b[\s\S]*\b(batao|bataiye|sunao|sunaiye|padho|padhiye|bolo|dikhao)\b|\b(ab|abhi)\s+(batao|bataiye|sunao)\b|(रिमाइंडर|अलर्ट|मैसेज|जो\s+आए|आए\s+थे)[\s\S]*(बताओ|बताइए|सुनाओ|पढ़ो|दिखाओ)|अब\s+बताओ/i;
 /** "5 baje tak": minutes from now till that clock time today (the evening reading when the morning one has gone). */
 function untilMinutes(text: string): number | undefined {
   const m = text.match(/(\d{1,2})(?::(\d{2}))?\s*(?:baje|बजे|pm|am|o'?clock)/i);
@@ -308,18 +322,29 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const talkOpenRef = useRef(false);
   const [exchanging, setExchanging] = useState(false);
   const exchangeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // "Nahi" to the count of what came while talking: the rest of the conversation is his; nothing is offered or said
+  // until he asks for them or the mute runs out (the engine keeps them on the strip and the list meanwhile).
+  const [offersMuted, setOffersMuted] = useState(false);
+  const muteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const muteOffers = (on: boolean) => {
+    if (muteTimer.current) clearTimeout(muteTimer.current);
+    muteTimer.current = null;
+    setOffersMuted(on);
+    if (on) muteTimer.current = setTimeout(() => setOffersMuted(false), OFFERS_MUTE_MS);
+  };
   // The lock cover (AppLock): while it is up nothing opens and nothing is said; a wake waits for the unlock.
   const [locked, setLockedState] = useState(isLockedNow());
   const wakeWaiting = useRef(false);
   useEffect(() => onLockChange(setLockedState), []);
-  const markExchange = (forMs: number = EXCHANGE_MS, heard = true) => {
+  const markExchange = (forMs?: number, heard = true) => {
     if (heard) lastHeardAt.current = nowMs();
+    const ms = forMs ?? (lineOpen() || talkOpenRef.current ? EXCHANGE_LIVE_MS : EXCHANGE_MS);
     setExchanging(true);
     if (exchangeTimer.current) clearTimeout(exchangeTimer.current);
     exchangeTimer.current = setTimeout(() => {
       exchangeTimer.current = null;
       setExchanging(false);
-    }, forMs);
+    }, ms);
   };
   useEffect(() => {
     talkOpenRef.current = talkOpen;
@@ -354,7 +379,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     presentAlert: (item: EngineItem, spoken: string) => void;
     wake: () => void;
     barge: () => void;
-    liveTool: (name: string, args: Record<string, unknown>) => Promise<string>;
+    liveTool: (name: string, args: Record<string, unknown>, utterance?: string) => Promise<string>;
     flushOffline: () => Promise<void>;
     autoVoice: (greetFirst: boolean) => 'started' | 'later' | 'no';
     reopenLive: () => void;
@@ -395,6 +420,10 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   // Names the recogniser should expect, so "JARVIS", "Mansi" and "Sharma ji" are not turned into other words:
   // the two of them, the staff, and the contacts this person has explained to JARVIS.
   const mdName = dash?.md_name ?? '';
+  // The first live line of the session is made ready as soon as he is signed in: the orb connects at once.
+  useEffect(() => {
+    if (user && liveAvailable) prefetchLine();
+  }, [user]);
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
@@ -509,7 +538,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const reply = (show: string, speakText: string | undefined, lang: SpeakLang, keepOpen: boolean, extra: Partial<Msg> = {}) => {
     // Nothing to say (an item saved quietly while a clash question is still open): no empty bubble, no empty speech.
     if (!show && !speakText) return;
-    push('jarvis', show, extra);
+    // The bubble shows the words the voice says (the Devanagari line when the reply is Hindi), never a different
+    // version of them (his test, 28 Nov 2026: the text and the voice did not match).
+    push('jarvis', lang === 'hi' && speakText ? speakText : show, extra);
     expectingRef.current = keepOpen;
     silenceRef.current = 0;
     say(speakText || show, { interrupt: true, lang, fallback: show, onDone: keepOpen ? listen : undefined });
@@ -777,7 +808,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     expectingRef.current = false;
     // "Hey JARVIS" said while JARVIS was already listening is a call, not an instruction: answer it here, at
     // once. With more after it ("Hey JARVIS, kal 5 baje…") only the rest is the instruction.
-    const text = said.replace(WAKE_PHRASE, '').trim();
+    const text = withDictation(said.replace(WAKE_PHRASE, '').trim());
     if (!text) {
       greet();
       return;
@@ -956,6 +987,16 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       return true;
     }
     expectingRef.current = false;
+    if (lineOpen() || talkOpenRef.current) {
+      // Mid-conversation (his rule, 28 Nov 2026): "nahi" means not now; they stay on the strip and the list, nothing
+      // more is offered until he asks ("ab batao jo aaye the") or the conversation is long over.
+      declineOffer();
+      muteOffers(true);
+      const hi = hiLine('Okay.', 'ठीक है।');
+      if (hi) reply(hi.show, hi.speak, 'hi', false);
+      else reply('Okay.', undefined, 'en', false);
+      return true;
+    }
     snoozeOffer()
       .then((back) => {
         const en = back ? `Okay, I'll bring it up again ${back.label}.` : "Okay, I'll remind you again later.";
@@ -970,10 +1011,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   // "Sir, while you were away: … Shall I read them?" — asked once JARVIS is idle (or right after "Hey JARVIS").
   const presentOffer = (o: HeldOffer, greetFirst: boolean) => {
     offerRef.current = o;
-    // With the live line open behind the home (voice mode), the count is asked from where he is and the screen stays
-    // as it was: the conversation comes up the moment he answers (his ask, 26 Nov 2026: "just say Namaste, Sir; the
-    // screen opens when I speak"). Without the line, the conversation comes up so he sees JARVIS listening.
-    if (!lineOpen()) openTalk();
+    // The count is asked from where he is and the screen stays as it was; the orb in the bar shows JARVIS listening
+    // (his rule, 29 Nov 2026: the chat screen never opens by itself to begin a conversation).
     const hi = replyLang() === 'hi'; // the language JARVIS is using with him now (Hindi right after the opening greeting)
     const show = (greetFirst ? `Ji ${address}? ` : '') + o.text;
     const speak = (greetFirst ? `जी ${isMD ? addressHi : ''}? `.replace(' ?', '?') : '') + (hi ? o.textHi : o.text);
@@ -1101,6 +1140,12 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     const pq = questionRef.current;
     if (pq) return { kind: 'question', text: pq.q.en || pq.spoken, title: pq.item.title, question: { kind: pq.q.kind, en: pq.q.en || pq.spoken } };
     if (card) return { kind: 'card', text: describeDraft(card) };
+    const ch = choicesRef.current;
+    if (ch?.items?.length) {
+      // "Which one?" is waiting: the brain reads the answer with the choices in front of it, instead of the old
+      // reader taking the turn (his test, 28 Nov 2026: that reading took 16 s on the new model).
+      return { kind: 'choice', text: previousRef.current || ch.intent || 'which one?', items: ch.items.slice(0, 20).map((i) => ({ id: String(i.id), title: i.title })) };
+    }
     return null;
   };
 
@@ -1172,9 +1217,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         setHeldVisible(false);
         noteHere('spoke');
         markExchange();
-        // In voice mode the line listens behind the home; the moment he speaks, the conversation comes up docked
-        // so he sees what was heard, the answer and any card.
-        if (!talkOpenRef.current) openTalk('dock');
+        // The line listens behind the home; what he says and the answer show on the home's own strip, and the chat
+        // screen stays closed unless he opens it (his rule, 29 Nov 2026).
         const last = messagesRef.current[messagesRef.current.length - 1];
         if (last?.role === 'user' && last.text === text) return;
         push('user', text);
@@ -1186,16 +1230,24 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         if (lastLiveSay.current && norm(text) === norm(lastLiveSay.current)) return;
         push('jarvis', text);
       },
-      onTool: (_callId, name, args) => fns.current.liveTool(name, args),
+      onTool: (_callId, name, args, utterance) => fns.current.liveTool(name, args, utterance),
       onState: (s, reason) => {
         setLive(s);
         if (s === 'open') opened = true;
         if (s === 'off') {
           setLiveSpeaking(false);
+          if (reason !== 'no_session') prefetchLine(); // the next tap connects at once
           const wasEnding = endAfterSpeech.current;
           endAfterSpeech.current = false;
-          // (A line that never opened and is about to be tried again says nothing yet.)
-          if (reason === 'failed' && (opened || tries <= 1)) push('jarvis', 'The live line dropped. Tap the orb to carry on.', { tone: 'error' });
+          // A line that dropped mid-conversation (the phone's network blinked) comes straight back by itself in voice
+          // mode; only when that fails too is he told (his ask, 28 Nov 2026: never stuck).
+          const dropped = reason === 'failed' && opened;
+          if (dropped && voiceModeRef.current && AppState.currentState === 'active') {
+            setTimeout(() => fns.current.reopenLive(), 1000);
+          } else if (reason === 'failed' && (opened || tries <= 1)) {
+            // (A line that never opened and is about to be tried again says nothing yet.)
+            push('jarvis', 'The live line dropped. Tap the orb to carry on.', { tone: 'error' });
+          }
           // Voice mode: a line that closed only because it was quiet (or lived its full span) comes straight back,
           // for as long as the app is in front and he has said something within the last while.
           if ((reason === 'idle' || reason === 'expired') && !wasEnding && voiceModeRef.current && AppState.currentState === 'active'
@@ -1320,9 +1372,19 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
 
   /** A form the live model filled: run it on the server exactly like a sentence the brain read, let the usual
    *  handling show cards and decide what JARVIS says, and give the model that line to read back. */
-  const liveTool = async (name: string, args: Record<string, unknown>): Promise<string> => {
-    const said = String(args.said ?? '').trim();
+  const liveTool = async (name: string, rawArgs: Record<string, unknown>, utterance = ''): Promise<string> => {
+    const heardSaid = String(rawArgs.said ?? '').trim();
+    const said = withDictation(heardSaid); // "Bol kar" on a message sheet: the sentence is the WhatsApp text for that person
+    const args = said !== heardSaid ? { ...rawArgs, said } : rawArgs;
+    // Every committed turn is forced into talk, so a cough, a half word or silence arrives too: nothing to do, and
+    // nothing is said back (his go, 28 Nov 2026: no unasked speech).
+    if (name === 'talk' && said.replace(/[^\p{L}\p{N}]/gu, '').length < 2) return JSON.stringify({ ok: true });
     const pq = questionRef.current;
+    if (said && offersMuted && READ_THEM_NOW.test(said)) {
+      // "Ab batao jo aaye the": the mute ends and the engine offers the count of what came, as always; a yes reads them.
+      muteOffers(false);
+      return JSON.stringify({ ok: true });
+    }
     if (said && offerRef.current && answerOffer(offerAnswer(said))) {
       // A yes or no to the count on the live line: what the engine then says is the voice's answer.
       const until = nowMs() + 8000;
@@ -1342,6 +1404,15 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       return JSON.stringify({ say: takeCollected() || 'Ji.' });
     }
     setBusy('thinking');
+    // The server may take a few seconds (the brain, a lookup): past a second and a bit the line says it is on it,
+    // so the silence never feels like a drop (his ask, 28 Nov 2026); the answer follows as soon as it is there.
+    const startedAt = nowMs();
+    const onIt = setTimeout(() => {
+      // One of the server's on-it lines ("Ji Sir, dekh raha hoon"), a different one each time; nothing about the answer
+      // itself. Only for a turn that is really taking a while: a one-round answer comes in 3-5 s and a PA says nothing
+      // for that long (his test, 28 Nov 2026: "ek pal… dekh raha hoon… boliye" before a 4 s answer was noise).
+      if (lineOpen()) ackOnLine(replyLang() === 'hi' ? 'hi' : 'en');
+    }, 6000);
     try {
       const card = waitingCard();
       const slim = card ? { ...card, categories: [], staff_candidates: [], target_candidates: [] } : null;
@@ -1352,11 +1423,23 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       const res = await api<Draft & { say: string }>('/assistant/live/tool/', {
         method: 'POST',
         body: { name, arguments: args, previous: card ? card.transcript : previousRef.current, awaiting,
-          choices: card ? null : choicesRef.current, pending: slim, history: history(), screen: onScreen(), asked: askedNow(card) },
-        timeoutMs: 30000,
+          choices: card ? null : choicesRef.current, pending: slim, history: history(), screen: onScreen(), asked: askedNow(card),
+          utterance_id: utterance },
+        // The brain answers from what it has past 18 s (core/act.py), so this is only a backstop: a cut at 30 s left the
+        // model to word the failure itself, in English, while the answer was still on its way (his test, 28 Nov 2026).
+        timeoutMs: 75000,
       });
+      clearTimeout(onIt);
       setBusy('');
       const d = res.data;
+      const quiet = d as { duplicate?: boolean; silent?: boolean };
+      if (quiet.duplicate || quiet.silent) {
+        // A repeat of one sentence (the first call's answer stands), or a filler the brain lets pass ("okay", "hmm"):
+        // nothing is said and nothing is shown (28 Nov 2026).
+        console.log(`live tool ${name}: ${quiet.duplicate ? 'duplicate' : 'silent'}, ${nowMs() - startedAt} ms`);
+        return JSON.stringify({ ok: true });
+      }
+      console.log(`live tool ${name}: ${nowMs() - startedAt} ms (${d.engine ?? ''})`);
       handleDraft(d);
       // A line said after a wait (a save, a search) arrives a moment later: give it that moment.
       const until = nowMs() + (d.action === 'confirm_pending' || d.action === 'ask' || d.action === 'briefing' ? 12000 : 250);
@@ -1366,10 +1449,15 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       if (d.action === 'end') endAfterSpeech.current = true;
       return JSON.stringify(line ? { say: line } : { ok: true });
     } catch (e) {
+      clearTimeout(onIt);
       setBusy('');
       const msg = e instanceof ApiError ? e.message : 'Something went wrong.';
       push('jarvis', msg, { tone: 'error' });
-      return JSON.stringify({ error: msg });
+      // The line never words a failure itself (28 Nov 2026: given an error it spoke it in English): one of the server's
+      // own not-done lines is said, in his language, and the model is told nothing it could read out.
+      const line = notDoneLine(replyLang() === 'hi' ? 'hi' : 'en');
+      if (line && lineOpen()) sayOnLine(line);
+      return JSON.stringify({ ok: true });
     }
   };
 
@@ -2007,7 +2095,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       silenceRef.current = 0;
       expectingRef.current = true;
       voiceModeRef.current = prefs.autoVoice; // the line he opens stays open afterwards, with voice mode on
-      startLive(true).catch(() => listen()); // "Ji Sir?" from the line: he hears that it is listening
+      // No "Ji Sir?" on the tap (his ask, 28 Nov 2026: it broke the flow): the orb shows it is listening, and he speaks.
+      startLive(false).catch(() => listen());
       return;
     }
     if (voice.state === 'listening') {
@@ -2022,6 +2111,47 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     silenceRef.current = 0;
     expectingRef.current = true; // a tap opens the conversation: JARVIS keeps listening after each reply
     listen();
+  };
+
+  // The person a dictated WhatsApp is for: set by the message sheet's "Bol kar", used up by the next sentence.
+  const dictateRef = useRef('');
+  const withDictation = (text: string) => {
+    const to = dictateRef.current;
+    if (!to || !text) return text;
+    dictateRef.current = '';
+    return `${to} ko WhatsApp bhejo: ${text}`;
+  };
+  const dictateTo = (name: string) => {
+    dictateRef.current = name;
+    ensureListening();
+  };
+
+  /** Listening, in place: the live line if it is not open yet (it listens by itself once open), else the recogniser. */
+  const ensureListening = () => {
+    noteHere('tap');
+    markExchange();
+    voiceOffUntil.current = 0;
+    setHeldVisible(false);
+    silenceRef.current = 0;
+    expectingRef.current = true;
+    if (liveWanted) {
+      if (lineOpen() || live === 'connecting') return;
+      voiceModeRef.current = prefs.autoVoice;
+      startLive(false).catch(() => listen());
+      return;
+    }
+    if (voice.state !== 'listening') listen();
+  };
+
+  const focusItem = (item: { id: string; scope: 'private' | 'shared'; title: string }, line: { en: string; hi: string }) => {
+    // The brain's focus first (a short call; the sentence that follows reads it), then the line, then the ear.
+    api('/assistant/focus/', { method: 'POST', body: { id: item.id, scope: item.scope, title: item.title } }).catch(() => undefined);
+    stopSpeaking();
+    const t = twin(line.en, line.hi);
+    push('jarvis', t.text);
+    lastLiveSay.current = t.text;
+    say(t.text, { interrupt: true, lang: t.lang, fallback: t.fallback, onDone: ensureListening });
+    if (liveWanted && !lineOpen() && live !== 'connecting') ensureListening(); // the line takes a moment to open: start it now
   };
 
   const send = (text: string) => {
@@ -2070,9 +2200,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     stopSpeaking();
     const rest = restOfCutShort();
     cutRef.current = rest ? { ...rest, at: Date.now() } : null;
-    // He talked over a reminder or a notification read out on the home screen: the conversation opens so he sees
-    // JARVIS listening, and what he says is taken as the answer to it (its question, if it had one, still stands).
-    if (!talkOpen) openTalk();
+    // He talked over a reminder or a notification read out on the home screen: what he says is taken as the answer
+    // to it (its question, if it had one, still stands); the screen stays as it is (his rule, 29 Nov 2026).
     expectingRef.current = true;
     silenceRef.current = 0;
     // The live line listens the moment it opens (no greeting: he is already talking); the usual way otherwise.
@@ -2142,7 +2271,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     // While he has just spoken, or the opening greeting is on its way (an exchange), or the lock cover is up, the
     // offer waits its turn.
-    if (!offer || offer.id === presentedOffer.current || busy || speakingAny || live === 'connecting' || exchanging || locked) return;
+    if (!offer || offer.id === presentedOffer.current || busy || speakingAny || live === 'connecting' || exchanging || locked || offersMuted) return;
     const justWoke = Date.now() - wokeAtRef.current < 8000 && !voice.partial;
     if (listening && !justWoke && !liveOn) return;
     presentedOffer.current = offer.id;
@@ -2151,7 +2280,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       fns.current.presentOffer(offer, false);
     }, 0);
     return () => clearTimeout(kick);
-  }, [offer, listening, busy, speakingAny, liveOn, live, exchanging, locked, voice.partial, cancelVoice]);
+  }, [offer, listening, busy, speakingAny, liveOn, live, exchanging, locked, offersMuted, voice.partial, cancelVoice]);
 
   // "Hey JARVIS": the native listener either tells us directly (app open) or brings the app to the front
   // with a pending flag (app was closed). One microphone user at a time: it pauses while JARVIS talks or listens.
@@ -2189,6 +2318,23 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     return undefined;
   }, [listening, busy, prefs.wakeWordEnabled]);
 
+  // The next line's session is kept fresh all the while the app is in front (every few minutes, and on each return),
+  // so a tap on the orb connects at once instead of fetching a session first (his ask, 28 Nov 2026).
+  useEffect(() => {
+    if (!user || !liveWanted) return;
+    const refresh = () => {
+      if (AppState.currentState === 'active' && !lineOpen()) prefetchLine();
+    };
+    const every = setInterval(refresh, 4 * 60_000);
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') refresh();
+    });
+    return () => {
+      clearInterval(every);
+      sub.remove();
+    };
+  }, [user, liveWanted]);
+
   // A conversation is going on while JARVIS speaks, thinks or has the recogniser open, and while he has spoken
   // within the last moments or the opening greeting is on its way (an exchange): nothing new is said or shown over
   // it, and it is counted once the conversation ends (his rule, 25 Nov 2026). In voice mode the line stays open
@@ -2196,8 +2342,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   // a while, reminders and messages come as they always did.
   useEffect(() => {
     const micOpen = voice.state === 'listening';
-    setTalking(micOpen || speakingAny || busy !== '' || exchanging);
-  }, [voice.state, speakingAny, busy, exchanging, setTalking]);
+    // A mute ("nahi" to the count, mid-conversation) keeps the engine quiet the same way a conversation does.
+    setTalking(micOpen || speakingAny || busy !== '' || exchanging || offersMuted);
+  }, [voice.state, speakingAny, busy, exchanging, offersMuted, setTalking]);
 
   // Voice mode when the app comes up (his ask, 26 Nov 2026): at a cold start, and again whenever the app comes back
   // to the front (the line is closed while it is away). The fingerprint lock, a tapped notification and "Hey JARVIS"
@@ -2371,7 +2518,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const value: ConversationValue = {
     messages, draft, draftError, busy, speaking: speakingAny, listening, partial: voice.partial, orb, status, level,
     answers, removeAnswer, clearAnswers, showView, itemToOpen, clearItemToOpen, talkOpen, talkOpenedAt, talkMode, openTalk, closeTalk,
-    micPress, send, editDraft, cancelDraft, save, undo, clear, greet,
+    micPress, focusItem, dictateTo, send, editDraft, cancelDraft, save, undo, clear, greet,
   };
   return <ConversationContext.Provider value={value}>{children}</ConversationContext.Provider>;
 }

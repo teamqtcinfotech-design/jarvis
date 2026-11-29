@@ -19,7 +19,7 @@ import * as diag from '@/lib/diag';
 import { PrefsProvider } from '@/lib/prefs';
 import { noteHere } from '@/lib/presence';
 import { SessionProvider, useSession } from '@/lib/session';
-import { colors } from '@/lib/theme';
+import { colors, isDark } from '@/lib/theme';
 import { DashboardProvider } from '@/lib/useDashboard';
 import { WalkieProvider } from '@/lib/walkie';
 
@@ -64,8 +64,8 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
   return (
     <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32, backgroundColor: colors.bg }}>
       <Text style={{ fontSize: 18, color: colors.text, textAlign: 'center' }}>Something went wrong on this screen.</Text>
-      <Pressable onPress={retry} style={{ marginTop: 20, paddingHorizontal: 24, paddingVertical: 12, borderRadius: 24, backgroundColor: colors.text }}>
-        <Text style={{ color: '#FFFFFF', fontSize: 16 }}>Try again</Text>
+      <Pressable onPress={retry} style={{ marginTop: 20, paddingHorizontal: 24, paddingVertical: 12, borderRadius: 24, backgroundColor: colors.ink }}>
+        <Text style={{ color: colors.onInk, fontSize: 16 }}>Try again</Text>
       </Pressable>
     </View>
   );
@@ -79,7 +79,7 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <SessionProvider>
         <PrefsProvider>
-          <StatusBar style="dark" />
+          <StatusBar style={isDark ? 'light' : 'dark'} />
           <Shell />
         </PrefsProvider>
       </SessionProvider>

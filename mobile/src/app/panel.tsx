@@ -8,6 +8,7 @@ import React, { useEffect, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { BAR_HEIGHT, BottomBar } from '@/components/BottomBar';
 import { Chip, Empty, Icon, IconButton, Txt } from '@/components/ui';
 import { ApiError, api } from '@/lib/api';
 import { useSession } from '@/lib/session';
@@ -77,10 +78,10 @@ function PanelBody() {
   const cell = (row: ViewRow, key: string) => String((row as unknown as Record<string, unknown>)[key] ?? '');
 
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }} edges={['top']}>
       <View style={s.top}>
         <IconButton icon="chevron-back" label="Back" onPress={back} />
-        <Txt variant="title" style={{ flex: 1, textAlign: 'center' }}>Partners & franchise</Txt>
+        <Txt variant="title" style={{ flex: 1, textAlign: 'center' }}>Reports</Txt>
         <IconButton icon="refresh-outline" label="Refresh" onPress={() => load()} />
       </View>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 20, columnGap: 6, alignItems: 'center' }} style={{ flexGrow: 0, height: 56 }}>
@@ -91,7 +92,7 @@ function PanelBody() {
         <TextInput value={q} onChangeText={setQ} onSubmitEditing={() => { setPage(1); setAsked(q.trim()); }} returnKeyType="search" placeholder={`Search ${label.toLowerCase()} by name or ID`} placeholderTextColor={colors.faint} style={s.searchInput} autoCorrect={false} autoCapitalize="none" />
         {q || asked ? <Pressable onPress={() => { setQ(''); setAsked(''); setPage(1); }} hitSlop={8}><Icon name="close-circle" size={16} color={colors.faint} /></Pressable> : null}
       </View>
-      <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 8, paddingBottom: 60 }} refreshControl={<RefreshControl refreshing={loading} onRefresh={() => load()} tintColor={colors.accent} />} keyboardShouldPersistTaps="handled">
+      <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 8, paddingBottom: BAR_HEIGHT + 40 }} refreshControl={<RefreshControl refreshing={loading} onRefresh={() => load()} tintColor={colors.accent} />} keyboardShouldPersistTaps="handled">
         {error ? <Txt variant="small" style={{ color: colors.danger, marginBottom: 10 }}>{error}</Txt> : null}
         {view ? (
           <View style={s.head}>
@@ -139,8 +140,9 @@ function PanelBody() {
             </Pressable>
           </View>
         ) : null}
-        {view ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 16 }}>View only · from the main software{view.panel?.as_of ? ` · as of ${new Date(view.panel.as_of).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}` : ''}</Txt> : null}
+        {view ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 16 }}>Sirf dekhne ke liye · main software se{view.panel?.as_of ? ` · ${new Date(view.panel.as_of).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })} tak ka` : ''}</Txt> : null}
       </ScrollView>
+      <BottomBar active="panel" />
     </SafeAreaView>
   );
 }

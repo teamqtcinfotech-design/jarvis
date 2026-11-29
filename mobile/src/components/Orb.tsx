@@ -109,9 +109,9 @@ function OrbitArc({ size }: { size: number }) {
   const around = 2 * Math.PI * r;
   return (
     <Svg width={size} height={size}>
-      <Circle cx={size / 2} cy={size / 2} r={r} stroke="rgba(142,142,242,0.28)" strokeWidth={1} fill="none" />
+      <Circle cx={size / 2} cy={size / 2} r={r} stroke="rgba(95,214,199,0.28)" strokeWidth={1} fill="none" />
       <Circle
-        cx={size / 2} cy={size / 2} r={r} stroke="#B9B6FF" strokeWidth={2} strokeLinecap="round" fill="none"
+        cx={size / 2} cy={size / 2} r={r} stroke="#9FF0E4" strokeWidth={2} strokeLinecap="round" fill="none"
         strokeDasharray={`${around * 0.16} ${around}`}
       />
     </Svg>
@@ -129,9 +129,9 @@ function Glass({ size }: { size: number }) {
     <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
       <Defs>
         <RadialGradient id="orbDepth" cx="48%" cy="40%" r="64%">
-          <Stop offset="0.5" stopColor="#1A1466" stopOpacity={0} />
-          <Stop offset="0.85" stopColor="#1A1466" stopOpacity={0.22} />
-          <Stop offset="1" stopColor="#120C4A" stopOpacity={0.5} />
+          <Stop offset="0.5" stopColor="#0B4F49" stopOpacity={0} />
+          <Stop offset="0.85" stopColor="#0B4F49" stopOpacity={0.22} />
+          <Stop offset="1" stopColor="#06302C" stopOpacity={0.5} />
         </RadialGradient>
         <RadialGradient id="orbShine" cx="50%" cy="50%" r="50%">
           <Stop offset="0" stopColor="#FFFFFF" stopOpacity={0.62} />
@@ -145,7 +145,8 @@ function Glass({ size }: { size: number }) {
   );
 }
 
-const HALO: Record<OrbState, string> = { idle: '#8E8EF2', listening: '#A78BFA', thinking: '#8E8EF2', speaking: '#7DB7FF' };
+// One accent, teal (the brief of 29 Nov 2026); speaking leans blue so the two states read apart.
+const HALO: Record<OrbState, string> = { idle: '#5FD6C7', listening: '#7FE3D6', thinking: '#5FD6C7', speaking: '#7DB7FF' };
 
 /**
  * The JARVIS orb: a glass sphere with waves moving inside it.
@@ -157,6 +158,7 @@ export function Orb({
   size = 190,
   level,
   onPress,
+  onLongPress,
   shift,
 }: {
   state: OrbState;
@@ -164,7 +166,9 @@ export function Orb({
   /** 0..1 loudness while listening (from the recogniser). */
   level?: Animated.Value;
   onPress: () => void;
-  /** The sphere slowly drifts between colours (indigo, violet-pink, sky blue): it looks alive. */
+  /** A long press (the chat screen, from the bar's orb; 29 Nov 2026). */
+  onLongPress?: () => void;
+  /** The sphere slowly drifts between colours: it looks alive. */
   shift?: boolean;
 }) {
   // Two colour washes that fade in and out at different speeds, so the mix never quite repeats.
@@ -235,6 +239,8 @@ export function Orb({
   return (
     <Pressable
       onPress={onPress}
+      onLongPress={onLongPress}
+      delayLongPress={350}
       accessibilityLabel="Talk to JARVIS"
       style={({ pressed }) => [s.wrap, { width: size, height: size }, pressed && { transform: [{ scale: 0.95 }] }]}
     >
@@ -256,10 +262,10 @@ export function Orb({
         {shift ? (
           <>
             <Animated.View style={[StyleSheet.absoluteFill, { opacity: washA }]} pointerEvents="none">
-              <LinearGradient colors={['#FF9BE0', '#B45CE6', '#5527B0']} start={{ x: 0.2, y: 0 }} end={{ x: 0.9, y: 1 }} style={StyleSheet.absoluteFill} />
+              <LinearGradient colors={['#9FF0E4', '#2BB3A3', '#145E57']} start={{ x: 0.2, y: 0 }} end={{ x: 0.9, y: 1 }} style={StyleSheet.absoluteFill} />
             </Animated.View>
             <Animated.View style={[StyleSheet.absoluteFill, { opacity: washB }]} pointerEvents="none">
-              <LinearGradient colors={['#8DF0FF', '#3C9CEA', '#27379E']} start={{ x: 0.2, y: 0 }} end={{ x: 0.9, y: 1 }} style={StyleSheet.absoluteFill} />
+              <LinearGradient colors={['#8DF0FF', '#2B9BB3', '#0F4F66']} start={{ x: 0.2, y: 0 }} end={{ x: 0.9, y: 1 }} style={StyleSheet.absoluteFill} />
             </Animated.View>
           </>
         ) : null}

@@ -3,12 +3,16 @@ import React, { useEffect, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { BAR_HEIGHT, BottomBar } from '@/components/BottomBar';
 import { RequestCard } from '@/components/RequestCard';
 import { TaskRow } from '@/components/TaskRow';
 import { TaskSheet } from '@/components/TaskSheet';
-import { Button, Card, Empty, Icon, IconButton, Tag, Txt } from '@/components/ui';
+import { Button, Card, Chip, Empty, Icon, IconButton, Tag, Txt } from '@/components/ui';
 import { useAlertEngine } from '@/lib/alertEngine';
 import { ApiError, api } from '@/lib/api';
+import { unlock } from '@/lib/appLock';
+import { useConversation } from '@/lib/conversation';
+import { describeItem } from '@/lib/describe';
 import { dataChanged } from '@/lib/bus';
 import { relativeAgo } from '@/lib/format';
 import { useLayout } from '@/lib/layout';
@@ -28,24 +32,42 @@ interface Section {
 const all = (d: Dashboard) => [...d.overdue, ...d.today, ...d.upcoming, ...d.anytime];
 const isMeeting = (t: TaskItem) => t.kind === 'MEETING' || t.kind === 'CALL';
 
+// Plain words, Hinglish where the word is everyday (the brief of 29 Nov 2026); empty states say what is true and stop.
 const SECTIONS: Record<string, Section> = {
-  today: { title: 'Today', empty: 'Nothing planned for today.', items: (d) => d.today },
-  // Tasks and meetings apart, today and ahead (the home screen's four cards).
-  today_tasks: { title: 'Today’s tasks', empty: 'No tasks today.', items: (d) => d.today.filter((t) => !isMeeting(t)) },
-  today_meetings: { title: 'Today’s meetings', empty: 'No meetings or calls today.', items: (d) => d.today.filter(isMeeting) },
-  late: { title: 'Late', empty: 'Nothing is late. Well done.', items: (d) => d.overdue },
-  upcoming: { title: 'Coming up', empty: 'Nothing coming up.', items: (d) => d.upcoming },
-  upcoming_tasks: { title: 'Coming up · tasks', empty: 'No tasks ahead.', items: (d) => d.upcoming.filter((t) => !isMeeting(t)) },
-  upcoming_meetings: { title: 'Coming up · meetings', empty: 'No meetings or calls ahead.', items: (d) => d.upcoming.filter(isMeeting) },
-  nodate: { title: 'No date yet', empty: 'No undated tasks.', items: (d) => d.anytime },
-  private: { title: 'Personal', empty: 'No personal items. Only you would see them.', items: (d) => all(d).filter((t) => t.scope === 'private') },
-  pa: { title: 'Given to your PA', empty: 'Say “PA ko bolo…” to give your PA a task.', staff: true, items: (d) => d.pa_tasks ?? [] },
-  md_tasks: { title: 'Tasks you gave the MD', empty: 'None yet. Say “Sir ko bolo…” to put something on the MD’s list.', staff: true, items: (d) => d.md_tasks ?? [] },
-  mg: { title: 'Given to the manager', empty: 'Say “Mansi ko bolo…” to give the manager a task.', staff: true, items: (d) => d.mg_tasks ?? [] },
-  given: { title: 'Given by you', empty: 'Nothing given yet. Say “Sunil ko bolo…” to give someone work.', staff: true, items: (d) => d.given_tasks ?? [] },
-  team: { title: 'Team’s work', empty: 'Nobody on the team has open work.', staff: true, items: (d) => d.team_tasks ?? [] },
-  staff: { title: 'Given to staff', empty: 'Say “Ramesh ko bolo…” to give work to someone in the team.', staff: true, items: (d) => d.delegated },
+  today: { title: 'Aaj', empty: 'Aaj kuch planned nahi.', items: (d) => d.today },
+  // Tasks and meetings apart, today and ahead.
+  today_tasks: { title: 'Aaj ke kaam', empty: 'Aaj koi kaam nahi.', items: (d) => d.today.filter((t) => !isMeeting(t)) },
+  today_meetings: { title: 'Aaj ki meetings', empty: 'Aaj koi meeting ya call nahi.', items: (d) => d.today.filter(isMeeting) },
+  late: { title: 'Late', empty: 'Kuch late nahi.', items: (d) => d.overdue },
+  upcoming: { title: 'Aane wale', empty: 'Aage kuch nahi.', items: (d) => d.upcoming },
+  upcoming_tasks: { title: 'Aane wale · kaam', empty: 'Aage koi kaam nahi.', items: (d) => d.upcoming.filter((t) => !isMeeting(t)) },
+  upcoming_meetings: { title: 'Aane wale · meetings', empty: 'Aage koi meeting ya call nahi.', items: (d) => d.upcoming.filter(isMeeting) },
+  nodate: { title: 'Bina date', empty: 'Bina date ka kuch nahi.', items: (d) => d.anytime },
+  private: { title: 'Personal', empty: 'Koi personal item nahi. Ye sirf aap dekhte hain.', items: (d) => all(d).filter((t) => t.scope === 'private') },
+  pa: { title: 'PA ko diya', empty: 'Boliye “PA ko bolo…” aur kaam chala jayega.', staff: true, items: (d) => d.pa_tasks ?? [] },
+  md_tasks: { title: 'MD ko diya', empty: 'Abhi kuch nahi. Boliye “Sir ko bolo…”.', staff: true, items: (d) => d.md_tasks ?? [] },
+  mg: { title: 'Manager ko diya', empty: 'Boliye “Mansi ko bolo…” aur kaam chala jayega.', staff: true, items: (d) => d.mg_tasks ?? [] },
+  given: { title: 'Aapne diya', empty: 'Abhi kisi ko kuch diya nahi. Boliye “Sunil ko bolo…”.', staff: true, items: (d) => d.given_tasks ?? [] },
+  team: { title: 'Team ka kaam', empty: 'Team ke paas koi open kaam nahi.', staff: true, items: (d) => d.team_tasks ?? [] },
+  staff: { title: 'Staff ko diya', empty: 'Boliye “Ramesh ko bolo…” aur kaam chala jayega.', staff: true, items: (d) => d.delegated },
 };
+
+/** The chips at the top of the Kaam screen: one tap switches the list in place (two taps to anything). */
+function chipsFor(isMD: boolean, pending: number): { key: string; label: string }[] {
+  return [
+    { key: 'today', label: 'Aaj' },
+    { key: 'upcoming', label: 'Aane wale' },
+    { key: 'late', label: 'Late' },
+    { key: 'nodate', label: 'Bina date' },
+    ...(pending ? [{ key: 'requests', label: 'Aapka jawab' }] : []),
+    { key: 'private', label: 'Personal' },
+    { key: 'given', label: 'Aapne diya' },
+    ...(isMD ? [{ key: 'team', label: 'Team ka kaam' }] : [{ key: 'md_tasks', label: 'MD ko diya' }]),
+    { key: 'staff', label: 'Staff ko diya' },
+    { key: 'updates', label: 'Updates' },
+    { key: 'cancelled', label: 'Cancelled' },
+  ];
+}
 
 /** His own lists come in parts (his rule, 24 Nov 2026): personal items, work others gave him, his own official
  *  work, and then what he gave others that falls in the same window. */
@@ -168,17 +190,30 @@ function ListBody({ user }: { user: NonNullable<ReturnType<typeof useSession>['u
   const router = useRouter();
   const { data, error, updatedAt, reload } = useDashboard();
   const { isTablet } = useLayout();
+  const conv = useConversation();
   const [openTask, setOpenTask] = useState<TaskItem | null>(null);
   const isMD = user.role === 'MD';
+  // A tap says the item and listens; a long press opens its sheet (his rule, 29 Nov 2026).
+  const tapItem = (t: TaskItem) => conv.focusItem({ id: t.id, scope: t.scope, title: t.title }, describeItem(t));
 
   const back = () => (router.canGoBack() ? router.back() : router.replace('/'));
   const md = mdWord(data);
-  let title = SECTIONS[section]?.title ?? 'Tasks';
-  if (section === 'requests') title = isMD ? 'Need your OK' : `Waiting for ${md}`;
-  if (section === 'md_tasks') title = user.role === 'PA' || user.role === 'MG' ? `${md}’s official tasks` : `${md}’s tasks from you`;
-  if (section === 'busy') title = `When ${md} is busy today`;
+  let title = SECTIONS[section]?.title ?? 'Kaam';
+  if (section === 'requests') title = isMD ? 'Aapka jawab' : `${md} ka jawab`;
+  if (section === 'md_tasks') title = user.role === 'PA' || user.role === 'MG' ? `${md} ke official kaam` : `${md} ko diya`;
+  if (section === 'busy') title = `${md} aaj busy kab`;
   if (section === 'updates') title = 'Updates';
   if (section === 'cancelled') title = 'Cancelled';
+  const pendingCount = (data?.requests.filter((r) => r.state === 'PENDING').length ?? 0);
+  const chips = chipsFor(isMD, pendingCount);
+  const switchTo = (key: string) => {
+    if (key === section) return;
+    if (key === 'private') {
+      unlock('Personal list').then((ok) => ok && router.setParams({ section: key })).catch(() => undefined);
+      return;
+    }
+    router.setParams({ section: key });
+  };
 
   let body: React.ReactNode = null;
   if (section === 'updates') {
@@ -195,7 +230,7 @@ function ListBody({ user }: { user: NonNullable<ReturnType<typeof useSession>['u
     body = list.length || approvals.length
       ? (
         <>
-          {approvals.map((t) => <TaskRow key={`${t.scope}-${t.id}`} item={t} onPress={() => setOpenTask(t)} />)}
+          {approvals.map((t) => <TaskRow key={`${t.scope}-${t.id}`} item={t} onPress={() => tapItem(t)} onLongPress={() => setOpenTask(t)} />)}
           {list.map((r) => <RequestCard key={r.id} request={r} mode={isMD ? 'md' : 'pa'} />)}
         </>
       )
@@ -221,27 +256,31 @@ function ListBody({ user }: { user: NonNullable<ReturnType<typeof useSession>['u
               <Txt variant="label">{g.title.toUpperCase()}</Txt>
               <Txt variant="caption" style={{ marginLeft: 8 }}>{g.items.length}</Txt>
             </View>
-            {g.items.map((t) => <TaskRow key={`${t.scope}-${t.id}`} item={t} onPress={() => setOpenTask(t)} showStaffStatus={g.staff} />)}
+            {g.items.map((t) => <TaskRow key={`${t.scope}-${t.id}`} item={t} onPress={() => tapItem(t)} onLongPress={() => setOpenTask(t)} showStaffStatus={g.staff} />)}
           </View>
         ))
       : items.length
-        ? items.map((t) => <TaskRow key={`${t.scope}-${t.id}`} item={t} onPress={() => setOpenTask(t)} showStaffStatus={sec.staff} />)
+        ? items.map((t) => <TaskRow key={`${t.scope}-${t.id}`} item={t} onPress={() => tapItem(t)} onLongPress={() => setOpenTask(t)} showStaffStatus={sec.staff} />)
         : <Empty text={empty} />;
   }
 
   return (
-    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>
+    <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }} edges={['top']}>
       <View style={s.top}>
         <IconButton icon="chevron-back" label="Back" onPress={back} />
         <Txt variant="title" style={{ flex: 1, textAlign: 'center', marginRight: 40 }}>{title}</Txt>
       </View>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 20, alignItems: 'center' }} style={{ flexGrow: 0, height: 52 }}>
+        {chips.map((c) => <Chip key={c.key} label={c.label} selected={c.key === section} onPress={() => switchTo(c.key)} color={colors.accent} />)}
+      </ScrollView>
       <ScrollView
-        contentContainerStyle={[{ padding: 20, paddingBottom: 60 }, isTablet && { maxWidth: 820, width: '100%', alignSelf: 'center' }]}
-        refreshControl={<RefreshControl refreshing={false} onRefresh={() => reload(true)} tintColor={colors.gold} />}
+        contentContainerStyle={[{ padding: 20, paddingTop: 8, paddingBottom: BAR_HEIGHT + 40 }, isTablet && { maxWidth: 820, width: '100%', alignSelf: 'center' }]}
+        refreshControl={<RefreshControl refreshing={false} onRefresh={() => reload(true)} tintColor={colors.accent} />}
       >
         {body}
-        {data ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 20 }}>Updated {relativeAgo(updatedAt)} · pull down to refresh</Txt> : null}
+        {data ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 20 }}>Updated {relativeAgo(updatedAt)} · niche kheench kar refresh</Txt> : null}
       </ScrollView>
+      <BottomBar active="lists" />
       {openTask ? <TaskSheet item={openTask} onClose={() => setOpenTask(null)} /> : null}
     </SafeAreaView>
   );
