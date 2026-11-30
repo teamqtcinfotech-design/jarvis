@@ -165,6 +165,20 @@ cd /srv/jarvis/backend && .venv/bin/python manage.py app_update tester 1a2b3c4d 
 The same three (status / promote / rollback) are buttons on GitHub: **Actions → App update → Run workflow**.
 The phone id is in the app: **Settings → bottom card → "Phone ID"**.
 
+## 11. The GPT-Live voice line (30 Nov 2026)
+The phone talks and listens at once through JARVIS's own relay (`core/live11.py`): PM2 runs it as **jarvis-live11**
+on 8012 (the deploy starts it from `ecosystem.config.js`), nginx passes `/live` to it, and the phones open
+`ws://<host>:8088/live` with their own sign-in token. Without the three lines below the phones keep the earlier
+realtime line, so nothing changes until you choose to. **As root, one line at a time:**
+```bash
+cd /srv/jarvis/backend && grep -q '^JARVIS_LIVE_LINE=' .env || printf 'JARVIS_LIVE_LINE=live11\nJARVIS_LIVE11_URL=ws://201.18.193.128:8088/live\nOPENAI_LIVE11_VOICE=cedar\n' >> .env
+pm2 reload /srv/jarvis/deploy/ecosystem.config.js --update-env
+pm2 logs jarvis-live11 --lines 20
+```
+Then add the `/live` block from `deploy/nginx-jarvis.conf` to the LIVE site file (`/etc/nginx/sites-enabled/jarvis`,
+next to the `/ws/` block; never copy the whole repo file over it), `nginx -t`, `systemctl reload nginx`. The relay
+log shows `GPT-Live relay on port 8012` and then `opening for <user>` whenever a phone's line opens.
+
 ## Everyday commands (JARVIS only)
 ```bash
 pm2 logs jarvis-api --lines 50       # server log
