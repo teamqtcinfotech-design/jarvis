@@ -140,7 +140,7 @@ function PanelBody() {
             </Pressable>
           </View>
         ) : null}
-        {view ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 16 }}>Sirf dekhne ke liye · main software se{view.panel?.as_of ? ` · ${new Date(view.panel.as_of).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })} tak ka` : ''}</Txt> : null}
+        {view ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 16 }}>View only · from the main software{view.panel?.as_of ? ` · as of ${new Date(view.panel.as_of).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}` : ''}</Txt> : null}
       </ScrollView>
       <BottomBar active="panel" />
     </SafeAreaView>

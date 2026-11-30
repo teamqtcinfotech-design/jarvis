@@ -32,38 +32,39 @@ interface Section {
 const all = (d: Dashboard) => [...d.overdue, ...d.today, ...d.upcoming, ...d.anytime];
 const isMeeting = (t: TaskItem) => t.kind === 'MEETING' || t.kind === 'CALL';
 
-// Plain words, Hinglish where the word is everyday (the brief of 29 Nov 2026); empty states say what is true and stop.
+// Plain English words (his ask, 30 Nov 2026: the UI in English; JARVIS still speaks his language); empty states say
+// what is true and stop. The spoken examples in quotes stay as he would say them.
 const SECTIONS: Record<string, Section> = {
-  today: { title: 'Aaj', empty: 'Aaj kuch planned nahi.', items: (d) => d.today },
+  today: { title: 'Today', empty: 'Nothing planned today.', items: (d) => d.today },
   // Tasks and meetings apart, today and ahead.
-  today_tasks: { title: 'Aaj ke kaam', empty: 'Aaj koi kaam nahi.', items: (d) => d.today.filter((t) => !isMeeting(t)) },
-  today_meetings: { title: 'Aaj ki meetings', empty: 'Aaj koi meeting ya call nahi.', items: (d) => d.today.filter(isMeeting) },
-  late: { title: 'Late', empty: 'Kuch late nahi.', items: (d) => d.overdue },
-  upcoming: { title: 'Aane wale', empty: 'Aage kuch nahi.', items: (d) => d.upcoming },
-  upcoming_tasks: { title: 'Aane wale · kaam', empty: 'Aage koi kaam nahi.', items: (d) => d.upcoming.filter((t) => !isMeeting(t)) },
-  upcoming_meetings: { title: 'Aane wale · meetings', empty: 'Aage koi meeting ya call nahi.', items: (d) => d.upcoming.filter(isMeeting) },
-  nodate: { title: 'Bina date', empty: 'Bina date ka kuch nahi.', items: (d) => d.anytime },
-  private: { title: 'Personal', empty: 'Koi personal item nahi. Ye sirf aap dekhte hain.', items: (d) => all(d).filter((t) => t.scope === 'private') },
-  pa: { title: 'PA ko diya', empty: 'Boliye “PA ko bolo…” aur kaam chala jayega.', staff: true, items: (d) => d.pa_tasks ?? [] },
-  md_tasks: { title: 'MD ko diya', empty: 'Abhi kuch nahi. Boliye “Sir ko bolo…”.', staff: true, items: (d) => d.md_tasks ?? [] },
-  mg: { title: 'Manager ko diya', empty: 'Boliye “Mansi ko bolo…” aur kaam chala jayega.', staff: true, items: (d) => d.mg_tasks ?? [] },
-  given: { title: 'Aapne diya', empty: 'Abhi kisi ko kuch diya nahi. Boliye “Sunil ko bolo…”.', staff: true, items: (d) => d.given_tasks ?? [] },
-  team: { title: 'Team ka kaam', empty: 'Team ke paas koi open kaam nahi.', staff: true, items: (d) => d.team_tasks ?? [] },
-  staff: { title: 'Staff ko diya', empty: 'Boliye “Ramesh ko bolo…” aur kaam chala jayega.', staff: true, items: (d) => d.delegated },
+  today_tasks: { title: "Today's tasks", empty: 'No tasks today.', items: (d) => d.today.filter((t) => !isMeeting(t)) },
+  today_meetings: { title: "Today's meetings", empty: 'No meeting or call today.', items: (d) => d.today.filter(isMeeting) },
+  late: { title: 'Late', empty: 'Nothing late.', items: (d) => d.overdue },
+  upcoming: { title: 'Upcoming', empty: 'Nothing ahead.', items: (d) => d.upcoming },
+  upcoming_tasks: { title: 'Upcoming · tasks', empty: 'No tasks ahead.', items: (d) => d.upcoming.filter((t) => !isMeeting(t)) },
+  upcoming_meetings: { title: 'Upcoming · meetings', empty: 'No meeting or call ahead.', items: (d) => d.upcoming.filter(isMeeting) },
+  nodate: { title: 'No date', empty: 'Nothing without a date.', items: (d) => d.anytime },
+  private: { title: 'Personal', empty: 'No personal items. Only you see these.', items: (d) => all(d).filter((t) => t.scope === 'private') },
+  pa: { title: 'Given to PA', empty: 'Say “PA ko bolo…” and the work goes over.', staff: true, items: (d) => d.pa_tasks ?? [] },
+  md_tasks: { title: 'Given to MD', empty: 'Nothing yet. Say “Sir ko bolo…”.', staff: true, items: (d) => d.md_tasks ?? [] },
+  mg: { title: 'Given to Manager', empty: 'Say “Mansi ko bolo…” and the work goes over.', staff: true, items: (d) => d.mg_tasks ?? [] },
+  given: { title: 'Given by you', empty: 'Nothing given to anyone yet. Say “Sunil ko bolo…”.', staff: true, items: (d) => d.given_tasks ?? [] },
+  team: { title: "Team's work", empty: 'The team has no open work.', staff: true, items: (d) => d.team_tasks ?? [] },
+  staff: { title: 'Given to staff', empty: 'Say “Ramesh ko bolo…” and the work goes over.', staff: true, items: (d) => d.delegated },
 };
 
-/** The chips at the top of the Kaam screen: one tap switches the list in place (two taps to anything). */
+/** The chips at the top of the Tasks screen: one tap switches the list in place (two taps to anything). */
 function chipsFor(isMD: boolean, pending: number): { key: string; label: string }[] {
   return [
-    { key: 'today', label: 'Aaj' },
-    { key: 'upcoming', label: 'Aane wale' },
+    { key: 'today', label: 'Today' },
+    { key: 'upcoming', label: 'Upcoming' },
     { key: 'late', label: 'Late' },
-    { key: 'nodate', label: 'Bina date' },
-    ...(pending ? [{ key: 'requests', label: 'Aapka jawab' }] : []),
+    { key: 'nodate', label: 'No date' },
+    ...(pending ? [{ key: 'requests', label: 'Your answer' }] : []),
     { key: 'private', label: 'Personal' },
-    { key: 'given', label: 'Aapne diya' },
-    ...(isMD ? [{ key: 'team', label: 'Team ka kaam' }] : [{ key: 'md_tasks', label: 'MD ko diya' }]),
-    { key: 'staff', label: 'Staff ko diya' },
+    { key: 'given', label: 'Given by you' },
+    ...(isMD ? [{ key: 'team', label: "Team's work" }] : [{ key: 'md_tasks', label: 'Given to MD' }]),
+    { key: 'staff', label: 'Given to staff' },
     { key: 'updates', label: 'Updates' },
     { key: 'cancelled', label: 'Cancelled' },
   ];
@@ -198,10 +199,10 @@ function ListBody({ user }: { user: NonNullable<ReturnType<typeof useSession>['u
 
   const back = () => (router.canGoBack() ? router.back() : router.replace('/'));
   const md = mdWord(data);
-  let title = SECTIONS[section]?.title ?? 'Kaam';
-  if (section === 'requests') title = isMD ? 'Aapka jawab' : `${md} ka jawab`;
-  if (section === 'md_tasks') title = user.role === 'PA' || user.role === 'MG' ? `${md} ke official kaam` : `${md} ko diya`;
-  if (section === 'busy') title = `${md} aaj busy kab`;
+  let title = SECTIONS[section]?.title ?? 'Tasks';
+  if (section === 'requests') title = isMD ? 'Your answer' : `${md}'s answer`;
+  if (section === 'md_tasks') title = user.role === 'PA' || user.role === 'MG' ? `${md}'s official work` : `Given to ${md}`;
+  if (section === 'busy') title = `When ${md} is busy today`;
   if (section === 'updates') title = 'Updates';
   if (section === 'cancelled') title = 'Cancelled';
   const pendingCount = (data?.requests.filter((r) => r.state === 'PENDING').length ?? 0);

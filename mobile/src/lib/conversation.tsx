@@ -299,6 +299,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const [itemToOpen, setItemToOpen] = useState('');
   // The live conversation (src/lib/liveVoice.ts): the line's state, and whether its voice is playing right now.
   const [live, setLive] = useState<LineState>('off');
+  /** His words as the live line hears them, before the sentence is final (shown under the orb, 30 Nov 2026). */
+  const [livePartial, setLivePartial] = useState('');
   const [liveSpeaking, setLiveSpeaking] = useState(false);
   // In a meeting with silent replies on: JARVIS still saves and sends, but answers on the screen (and a vibration),
   // never aloud; the live line (which speaks by itself) is not opened then.
@@ -1212,13 +1214,21 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     let opened = false;
     const ok = await openLine({
       onHeard: (text, final) => {
-        if (!final || !text.trim()) return;
+        const words = text.trim();
+        if (!words) return;
+        // The conversation shows itself the moment HE speaks (his rule, 30 Nov 2026: what is said must be seen while
+        // it happens): the docked chat opens over the home with his words as they come, and the answer under them.
+        // Never for JARVIS's own opening line, and never on a mere tap (his rule of 29 Nov 2026).
+        if (!talkOpenRef.current) openTalk('dock');
+        if (!final) {
+          setLivePartial(words);
+          return;
+        }
+        setLivePartial('');
         Haptics.selectionAsync().catch(() => undefined);
         setHeldVisible(false);
         noteHere('spoke');
         markExchange();
-        // The line listens behind the home; what he says and the answer show on the home's own strip, and the chat
-        // screen stays closed unless he opens it (his rule, 29 Nov 2026).
         const last = messagesRef.current[messagesRef.current.length - 1];
         if (last?.role === 'user' && last.text === text) return;
         push('user', text);
@@ -1231,6 +1241,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         push('jarvis', text);
       },
       onTool: (_callId, name, args, utterance) => fns.current.liveTool(name, args, utterance),
+      onCard: (view, label) => addAnswer(view as DataView, label || 'JARVIS'),
       onState: (s, reason) => {
         setLive(s);
         if (s === 'open') opened = true;
@@ -2516,7 +2527,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     : 'Tap and speak';
 
   const value: ConversationValue = {
-    messages, draft, draftError, busy, speaking: speakingAny, listening, partial: voice.partial, orb, status, level,
+    messages, draft, draftError, busy, speaking: speakingAny, listening, partial: voice.partial || livePartial, orb, status, level,
     answers, removeAnswer, clearAnswers, showView, itemToOpen, clearItemToOpen, talkOpen, talkOpenedAt, talkMode, openTalk, closeTalk,
     micPress, focusItem, dictateTo, send, editDraft, cancelDraft, save, undo, clear, greet,
   };

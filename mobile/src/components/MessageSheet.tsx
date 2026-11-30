@@ -17,10 +17,10 @@ import { Button, Chip, Icon, Txt } from './ui';
 
 type When = 'now' | 'today18' | 'tomorrow9' | 'tomorrow18';
 const WHENS: { key: When; label: string }[] = [
-  { key: 'now', label: 'Abhi' },
-  { key: 'today18', label: 'Aaj 6 PM' },
-  { key: 'tomorrow9', label: 'Kal 9 AM' },
-  { key: 'tomorrow18', label: 'Kal 6 PM' },
+  { key: 'now', label: 'Now' },
+  { key: 'today18', label: 'Today 6 PM' },
+  { key: 'tomorrow9', label: 'Tomorrow 9 AM' },
+  { key: 'tomorrow18', label: 'Tomorrow 6 PM' },
 ];
 
 function momentOf(w: When): string | null {
@@ -33,10 +33,10 @@ function momentOf(w: When): string | null {
 }
 
 const STATUS: Record<WhatsAppItem['status'], { label: string; color: string }> = {
-  queued: { label: 'Hold par', color: colors.warn },
-  sent: { label: 'Bhej diya', color: colors.success },
-  failed: { label: 'Nahi gaya', color: colors.danger },
-  cancelled: { label: 'Roka', color: colors.muted },
+  queued: { label: 'On hold', color: colors.warn },
+  sent: { label: 'Sent', color: colors.success },
+  failed: { label: 'Failed', color: colors.danger },
+  cancelled: { label: 'Stopped', color: colors.muted },
 };
 
 export function MessageSheet({ to, number, onClose }: { to: string; number?: string; onClose: () => void }) {
@@ -66,10 +66,10 @@ export function MessageSheet({ to, number, onClose }: { to: string; number?: str
     try {
       const r = await api<WhatsAppItem>('/whatsapp/messages/', { method: 'POST', body: { to: number || to, text: t, send_at: momentOf(when) } });
       setText('');
-      setDone(r.data.status === 'queued' && r.data.send_at ? `Hold par: ${dayLabel(r.data.send_at.slice(0, 10))} ${timeOf(r.data.send_at)} ko jayega.` : r.data.status === 'sent' ? 'Bhej diya.' : r.data.error || 'Nahi gaya.');
+      setDone(r.data.status === 'queued' && r.data.send_at ? `On hold: goes ${dayLabel(r.data.send_at.slice(0, 10))} at ${timeOf(r.data.send_at)}.` : r.data.status === 'sent' ? 'Sent.' : r.data.error || 'Failed.');
       await load();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Bhej nahi paya.');
+      setError(e instanceof ApiError ? e.message : 'Could not send.');
     } finally {
       setBusy(false);
     }
@@ -79,7 +79,7 @@ export function MessageSheet({ to, number, onClose }: { to: string; number?: str
       await api(`/whatsapp/messages/${id}/`, { method: 'DELETE' });
       await load();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Rok nahi paya.');
+      setError(e instanceof ApiError ? e.message : 'Could not stop it.');
     }
   };
   // The spoken way: the sheet closes, JARVIS listens, and the next sentence is the message for this person.
@@ -97,14 +97,14 @@ export function MessageSheet({ to, number, onClose }: { to: string; number?: str
             <View style={s.badge}><Icon name="logo-whatsapp" size={18} color={colors.success} /></View>
             <View style={{ flex: 1, marginLeft: 10 }}>
               <Txt variant="heading" numberOfLines={1}>{to}</Txt>
-              <Txt variant="caption" numberOfLines={1}>{number ? `WhatsApp · ${number}` : 'WhatsApp · number JARVIS ke paas se'}</Txt>
+              <Txt variant="caption" numberOfLines={1}>{number ? `WhatsApp · ${number}` : 'WhatsApp · number known to JARVIS'}</Txt>
             </View>
             <Pressable onPress={onClose} hitSlop={10} style={s.close} accessibilityLabel="Close"><Icon name="close" size={20} color={colors.inkSoft} /></Pressable>
           </View>
           <TextInput
             value={text}
             onChangeText={(v) => { setText(v); setDone(''); }}
-            placeholder="Message likhiye… ya Bol kar dabaiye"
+            placeholder="Type a message… or tap Speak"
             placeholderTextColor={colors.faint}
             multiline
             style={s.input}
@@ -114,15 +114,15 @@ export function MessageSheet({ to, number, onClose }: { to: string; number?: str
             {WHENS.map((w) => <Chip key={w.key} label={w.label} selected={when === w.key} onPress={() => setWhen(w.key)} color={colors.accent} />)}
           </View>
           <View style={s.actions}>
-            <Button title="Bol kar" icon="mic-outline" kind="secondary" onPress={speak} style={{ flex: 1 }} />
-            <Button title={when === 'now' ? 'Bhejo' : 'Schedule karo'} icon={when === 'now' ? 'send-outline' : 'time-outline'} onPress={send} loading={busy} disabled={!text.trim()} style={{ flex: 1, marginLeft: 8 }} />
+            <Button title="Speak" icon="mic-outline" kind="secondary" onPress={speak} style={{ flex: 1 }} />
+            <Button title={when === 'now' ? 'Send' : 'Schedule'} icon={when === 'now' ? 'send-outline' : 'time-outline'} onPress={send} loading={busy} disabled={!text.trim()} style={{ flex: 1, marginLeft: 8 }} />
           </View>
           {error ? <Txt variant="small" style={{ color: colors.danger, marginTop: 8 }}>{error}</Txt> : null}
           {done ? <Txt variant="small" style={{ color: colors.success, marginTop: 8 }}>{done}</Txt> : null}
-          <Txt variant="label" style={{ marginTop: 16, marginBottom: 6 }}>Pichhle messages</Txt>
+          <Txt variant="label" style={{ marginTop: 16, marginBottom: 6 }}>Earlier messages</Txt>
           <ScrollView style={{ maxHeight: 220 }} keyboardShouldPersistTaps="handled">
-            {history === null ? <Txt variant="caption">Dekh raha hoon…</Txt> : null}
-            {history && !history.length ? <Txt variant="caption">Abhi tak koi message nahi.</Txt> : null}
+            {history === null ? <Txt variant="caption">Loading…</Txt> : null}
+            {history && !history.length ? <Txt variant="caption">No messages yet.</Txt> : null}
             {history?.map((m) => {
               const st = STATUS[m.status] ?? STATUS.sent;
               const at = m.status === 'queued' && m.send_at ? `${dayLabel(m.send_at.slice(0, 10))} ${timeOf(m.send_at)}` : relativeAgo(Date.parse(m.sent_at || m.created_at));
@@ -134,8 +134,8 @@ export function MessageSheet({ to, number, onClose }: { to: string; number?: str
                     <Txt variant="caption">{st.label} · {at}{m.error ? ` · ${m.error}` : ''}</Txt>
                   </View>
                   {m.status === 'queued' ? (
-                    <Pressable onPress={() => stop(m.id)} hitSlop={8} accessibilityLabel="Rok do">
-                      <Txt variant="small" style={{ color: colors.danger, fontFamily: fonts.semibold }}>Rok do</Txt>
+                    <Pressable onPress={() => stop(m.id)} hitSlop={8} accessibilityLabel="Stop">
+                      <Txt variant="small" style={{ color: colors.danger, fontFamily: fonts.semibold }}>Stop</Txt>
                     </Pressable>
                   ) : null}
                 </View>

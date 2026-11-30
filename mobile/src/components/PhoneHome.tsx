@@ -53,8 +53,8 @@ function Glance({ label, dot, icon, right, more, onMore, children }: {
       </View>
       {children}
       {onMore ? (
-        <Pressable onPress={onMore} hitSlop={8} style={s.more} accessibilityLabel={more ?? 'Sab dekho'}>
-          <Txt variant="small" style={{ color: colors.accent, fontWeight: '600' }}>{more ?? 'Sab dekho'}</Txt>
+        <Pressable onPress={onMore} hitSlop={8} style={s.more} accessibilityLabel={more ?? 'See all'}>
+          <Txt variant="small" style={{ color: colors.accent, fontWeight: '600' }}>{more ?? 'See all'}</Txt>
           <Icon name="chevron-forward" size={14} color={colors.accent} />
         </Pressable>
       ) : null}
@@ -239,6 +239,15 @@ export function PhoneHome({ user }: { user: SessionUser }) {
   };
   // While JARVIS is up, the page behind goes soft (a real blur on Android 12 and later).
   const soft = conv.talkOpen && CAN_BLUR ? s.blurred : null;
+  // The last thing he said and JARVIS's answer to it (an answer alone when JARVIS spoke first), for the strip above the bar.
+  const lastExchange = (() => {
+    const msgs = conv.messages.filter((m) => m.tone !== 'error');
+    if (!msgs.length) return null;
+    let i = msgs.length - 1;
+    const jarvis = msgs[i].role === 'jarvis' ? msgs[i--].text : '';
+    const user = i >= 0 && msgs[i].role === 'user' ? msgs[i].text : '';
+    return user || jarvis ? { user, jarvis } : null;
+  })();
   // A report opens right in front of him (the sheet shows it fitted to the screen), not somewhere down the page.
   const report = (kind: string, label: string) => {
     tick();
@@ -247,23 +256,23 @@ export function PhoneHome({ user }: { user: SessionUser }) {
   };
   const reports = isMD
     ? [
-        { kind: 'today', label: 'Aaj ka plan', icon: 'today-outline' },
-        { kind: 'week', label: 'Is hafte', icon: 'bar-chart-outline' },
+        { kind: 'today', label: "Today's plan", icon: 'today-outline' },
+        { kind: 'week', label: 'This week', icon: 'bar-chart-outline' },
         { kind: 'performance', label: 'Team performance', icon: 'podium-outline' },
-        { kind: 'people', label: 'Meri team', icon: 'people-outline' },
-        { kind: 'done', label: 'Ho gaya', icon: 'checkmark-done-outline' },
+        { kind: 'people', label: 'My team', icon: 'people-outline' },
+        { kind: 'done', label: 'Done', icon: 'checkmark-done-outline' },
         { kind: 'late', label: 'Late', icon: 'alert-circle-outline' },
         { kind: 'messages', label: 'Messages', icon: 'chatbubbles-outline' },
-        { kind: 'pa', label: `${paName} ke saath`, icon: 'person-outline' },
+        { kind: 'pa', label: `With ${paName}`, icon: 'person-outline' },
       ]
     : [
-        { kind: 'today', label: 'Mera din', icon: 'today-outline' },
-        { kind: 'pa', label: 'Mere kaam', icon: 'list-outline' },
-        { kind: 'busy', label: `${md} busy kab`, icon: 'time-outline' },
+        { kind: 'today', label: 'My day', icon: 'today-outline' },
+        { kind: 'pa', label: 'My work', icon: 'list-outline' },
+        { kind: 'busy', label: `When ${md} is busy`, icon: 'time-outline' },
         { kind: 'performance', label: 'Staff performance', icon: 'podium-outline' },
         { kind: 'people', label: 'Staff list', icon: 'people-outline' },
-        { kind: 'done', label: 'Ho gaya', icon: 'checkmark-done-outline' },
-        { kind: 'requests', label: `${md} ka jawab`, icon: 'hand-left-outline' },
+        { kind: 'done', label: 'Done', icon: 'checkmark-done-outline' },
+        { kind: 'requests', label: `${md}'s answers`, icon: 'hand-left-outline' },
       ];
 
   // The waiting pile, counted by kind in plain words (never a title), for the card and its speaker icon.
@@ -334,7 +343,7 @@ export function PhoneHome({ user }: { user: SessionUser }) {
         {/* (1) Late and urgent: the one thing that needs him first. Red only here. */}
         <Glance label="Late · urgent" dot={late.length || urgent.length ? colors.danger : colors.faint} onMore={late.length || urgent.length ? () => { tick(); select(late.length ? 'late' : 'today'); } : undefined}>
           {!data ? (
-            <Txt variant="small" style={{ marginTop: 8 }}>{loadError ? 'Server se baat nahi ho rahi. Niche kheench kar dobara try karein.' : 'Aapka din load ho raha hai…'}</Txt>
+            <Txt variant="small" style={{ marginTop: 8 }}>{loadError ? 'Cannot reach the server. Pull down to try again.' : 'Loading your day…'}</Txt>
           ) : late.length || urgent.length ? (
             <>
               <View style={s.numbers}>
@@ -353,12 +362,12 @@ export function PhoneHome({ user }: { user: SessionUser }) {
               ))}
             </>
           ) : (
-            <Txt variant="body" style={{ marginTop: 8, color: colors.muted }}>Aaj kuch late nahi.</Txt>
+            <Txt variant="body" style={{ marginTop: 8, color: colors.muted }}>Nothing late today.</Txt>
           )}
         </Glance>
 
         {/* (2) Today by the clock: time, what, who; the next one marked; the past ones quiet. */}
-        <Glance label="Aaj" icon="time-outline" onMore={data ? () => { tick(); select('today'); } : undefined}
+        <Glance label="Today" icon="time-outline" onMore={data ? () => { tick(); select('today'); } : undefined}
           right={data && timeline.length ? (
             <Pressable onPress={() => { const n = timeline[Math.max(0, nextIdx)]; if (n) tapItem(n.t); }} hitSlop={10} style={s.speak} accessibilityLabel="Say the next one">
               <Icon name="volume-high-outline" size={15} color={colors.accent} />
@@ -381,12 +390,12 @@ export function PhoneHome({ user }: { user: SessionUser }) {
               })}
               {timeline.length > 5 || untimed ? (
                 <Txt variant="caption" style={{ marginTop: 8 }}>
-                  {[timeline.length > 5 ? `+${timeline.length - 5} aur time ke saath` : '', untimed ? `${untimed} ${untimed === 1 ? 'kaam' : 'kaam'} bina time` : ''].filter(Boolean).join(' · ')}
+                  {[timeline.length > 5 ? `+${timeline.length - 5} more with a time` : '', untimed ? `${untimed} ${untimed === 1 ? 'task' : 'tasks'} without a time` : ''].filter(Boolean).join(' · ')}
                 </Txt>
               ) : null}
             </>
           ) : data ? (
-            <Txt variant="body" style={{ marginTop: 8, color: colors.muted }}>{untimed ? `Aaj time wala kuch nahi · ${untimed} kaam bina time` : 'Aaj time wala kuch nahi.'}</Txt>
+            <Txt variant="body" style={{ marginTop: 8, color: colors.muted }}>{untimed ? `Nothing timed today · ${untimed} ${untimed === 1 ? 'task' : 'tasks'} without a time` : 'Nothing timed today.'}</Txt>
           ) : null}
           {/* Free time as a window he can see (his ask, 29 Nov 2026: "main free hoon is time, aur app keh raha hai main
               ye kar sakta hoon"): when, how long, and the work that fits, each a row. */}
@@ -395,15 +404,15 @@ export function PhoneHome({ user }: { user: SessionUser }) {
               <View style={s.freeHead}>
                 <Icon name="sparkles-outline" size={15} color={colors.accentDeep} />
                 <Txt variant="heading" style={{ color: colors.accentDeep, marginLeft: 6, flex: 1 }} numberOfLines={1}>
-                  {freeWindow.nowFree ? 'Aap abhi free hain' : 'Aap free honge'}
+                  {freeWindow.nowFree ? 'You are free now' : 'You will be free'}
                 </Txt>
               </View>
               <Txt variant="body" style={{ color: colors.accentDeep, marginTop: 2 }} numberOfLines={1}>
-                {freeWindow.nowFree ? 'Ab' : timeOf(new Date(freeWindow.from).toISOString())} – {timeOf(new Date(freeWindow.to).toISOString())} · {hoursWord(freeWindow.to - freeWindow.from)}
+                {freeWindow.nowFree ? 'Now' : timeOf(new Date(freeWindow.from).toISOString())} – {timeOf(new Date(freeWindow.to).toISOString())} · {hoursWord(freeWindow.to - freeWindow.from)}
               </Txt>
               {plan.length ? (
                 <>
-                  <Txt variant="caption" style={{ marginTop: 6, color: colors.accentDeep }}>Is time mein ye ho sakta hai:</Txt>
+                  <Txt variant="caption" style={{ marginTop: 6, color: colors.accentDeep }}>What fits in this time:</Txt>
                   {plan.slice(0, 3).map((p, i) => (
                     <View key={`${p.title}-${i}`} style={s.freeRow}>
                       <View style={[s.dot, { backgroundColor: colors.accent, marginRight: 10 }]} />
@@ -412,21 +421,21 @@ export function PhoneHome({ user }: { user: SessionUser }) {
                     </View>
                   ))}
                   {served?.question ? (
-                    <Pressable onPress={() => { tick(); engine.answerQuestion(served, served.question!, true).catch(() => undefined); }} style={[s.btn, s.btnPrimary, { alignSelf: 'flex-start', marginTop: 10 }]} accessibilityLabel="Daal do">
+                    <Pressable onPress={() => { tick(); engine.answerQuestion(served, served.question!, true).catch(() => undefined); }} style={[s.btn, s.btnPrimary, { alignSelf: 'flex-start', marginTop: 10 }]} accessibilityLabel="Put them in">
                       <Icon name="calendar-outline" size={15} color={colors.onInk} />
-                      <Txt variant="small" style={[s.btnText, { color: colors.onInk }]}>Daal do</Txt>
+                      <Txt variant="small" style={[s.btnText, { color: colors.onInk }]}>Put them in</Txt>
                     </Pressable>
                   ) : null}
                 </>
               ) : (
-                <Txt variant="caption" style={{ marginTop: 6, color: colors.accentDeep }}>Late ya bina date ka kuch fit nahi hota.</Txt>
+                <Txt variant="caption" style={{ marginTop: 6, color: colors.accentDeep }}>Nothing late or undated fits here.</Txt>
               )}
             </View>
           ) : null}
         </Glance>
 
         {/* (3) Waiting for him: the count by kind and "Batao"; never the items themselves (his rule). Amber only here. */}
-        <Glance label="Aapke liye" dot={pile.length ? colors.warn : colors.faint}
+        <Glance label="For you" dot={pile.length ? colors.warn : colors.faint}
           right={pile.length ? (
             <Pressable onPress={() => { tick(); speakTwin(said.en, said.hi); }} hitSlop={10} style={s.speak} accessibilityLabel="Say it">
               <Icon name="volume-high-outline" size={15} color={colors.accent} />
@@ -442,18 +451,18 @@ export function PhoneHome({ user }: { user: SessionUser }) {
                 </Txt>
               ) : null}
               <View style={s.actions}>
-                <Pressable onPress={() => { tick(); engine.readItems(pile); }} style={[s.btn, s.btnPrimary]} accessibilityLabel="Batao">
+                <Pressable onPress={() => { tick(); engine.readItems(pile); }} style={[s.btn, s.btnPrimary]} accessibilityLabel="Tell me">
                   <Icon name="volume-high" size={15} color={colors.onInk} />
-                  <Txt variant="small" style={[s.btnText, { color: colors.onInk }]}>Batao</Txt>
+                  <Txt variant="small" style={[s.btnText, { color: colors.onInk }]}>Tell me</Txt>
                 </Pressable>
-                <Pressable onPress={() => { tick(); openPile(null, latest ?? undefined); }} style={s.btn} accessibilityLabel="Dekho">
+                <Pressable onPress={() => { tick(); openPile(null, latest ?? undefined); }} style={s.btn} accessibilityLabel="See">
                   <Icon name="list-outline" size={15} color={colors.ink} />
-                  <Txt variant="small" style={[s.btnText, { color: colors.ink }]}>Dekho</Txt>
+                  <Txt variant="small" style={[s.btnText, { color: colors.ink }]}>See</Txt>
                 </Pressable>
               </View>
             </>
           ) : (
-            <Txt variant="body" style={{ marginTop: 8, color: colors.muted }}>Kuch naya nahi aaya.</Txt>
+            <Txt variant="body" style={{ marginTop: 8, color: colors.muted }}>Nothing new.</Txt>
           )}
         </Glance>
 
@@ -464,29 +473,29 @@ export function PhoneHome({ user }: { user: SessionUser }) {
               <>
                 <View style={s.numbers}>
                   <Txt variant="number">{staff.length}</Txt>
-                  <Txt variant="small" style={s.numWord}>log</Txt>
+                  <Txt variant="small" style={s.numWord}>people</Txt>
                   <Txt style={s.numDot}>·</Txt>
                   <Txt variant="number" style={{ color: away.length ? colors.warn : colors.faint }}>{away.length}</Txt>
-                  <Txt variant="small" style={s.numWord}>chhutti par</Txt>
+                  <Txt variant="small" style={s.numWord}>on leave</Txt>
                 </View>
                 {busiest.map((p) => (
                   <Pressable key={p.id} onPress={() => { tick(); router.push({ pathname: '/staff/[id]', params: { id: String(p.id) } }); }} style={s.line}>
                     <View style={s.mini}><Txt style={s.miniText}>{initials(p.name)}</Txt></View>
                     <Txt variant="body" numberOfLines={1} style={{ flex: 1 }}>{p.name}</Txt>
-                    <Txt variant="small" style={s.when}>{p.open_tasks} kaam</Txt>
+                    <Txt variant="small" style={s.when}>{p.open_tasks} {p.open_tasks === 1 ? 'task' : 'tasks'}</Txt>
                   </Pressable>
                 ))}
-                {away.length ? <Txt variant="caption" numberOfLines={1} style={{ marginTop: 6 }}>Chhutti: {away.map((p) => p.name).join(', ')}</Txt> : null}
+                {away.length ? <Txt variant="caption" numberOfLines={1} style={{ marginTop: 6 }}>On leave: {away.map((p) => p.name).join(', ')}</Txt> : null}
               </>
             ) : (
-              <Txt variant="small" style={{ marginTop: 8 }}>Staff list aa rahi hai…</Txt>
+              <Txt variant="small" style={{ marginTop: 8 }}>Loading the staff list…</Txt>
             )}
           </Glance>
         ) : null}
 
         {data && loadError ? (
           <Pressable onPress={() => reload(true)} style={s.offline}>
-            <Txt variant="small" style={{ color: colors.warn }}>Purana data: server tak nahi pahunch raha. Tap karke dobara try karein.</Txt>
+            <Txt variant="small" style={{ color: colors.warn }}>Old data: the server cannot be reached. Tap to try again.</Txt>
           </Pressable>
         ) : null}
 
@@ -510,13 +519,26 @@ export function PhoneHome({ user }: { user: SessionUser }) {
             <View style={s.sectionHead}>
               <Txt variant="label">{conv.answers[0].question}</Txt>
               <Pressable onPress={conv.clearAnswers} hitSlop={8}>
-                <Txt variant="caption" style={{ color: colors.muted }}>Hatao</Txt>
+                <Txt variant="caption" style={{ color: colors.muted }}>Clear</Txt>
               </Pressable>
             </View>
             <DataCard view={conv.answers[0].view} extraText={conv.answers[0].text} onRemove={() => conv.removeAnswer(conv.answers[0].id)} />
           </View>
         ) : null}
       </ScrollView>
+
+      {/* The last exchange (his rule, 30 Nov 2026: what is said must be seen): his line and JARVIS's answer sit above
+          the bar while the conversation is closed; a tap opens it. */}
+      {!conv.talkOpen && lastExchange ? (
+        <Pressable onPress={() => conv.openTalk('dock')} style={[s.exchange, { bottom: BAR_HEIGHT + 6 }]} accessibilityLabel="Open the conversation">
+          {lastExchange.user ? (
+            <Txt variant="caption" numberOfLines={1} style={{ color: colors.muted }}>{lastExchange.user}</Txt>
+          ) : null}
+          {lastExchange.jarvis ? (
+            <Txt variant="small" numberOfLines={2} style={{ color: colors.text, marginTop: 2 }}>{lastExchange.jarvis}</Txt>
+          ) : null}
+        </Pressable>
+      ) : null}
 
       <BottomBar active="home" />
 
@@ -557,7 +579,7 @@ const s = StyleSheet.create({
   numWord: { marginLeft: 6, color: colors.inkSoft },
   numDot: { color: colors.faint, marginHorizontal: 10, fontSize: 18 },
   line: { flexDirection: 'row', alignItems: 'center', minHeight: 44, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.line },
-  time: { width: 56, fontSize: 15, fontFamily: fonts.semibold, color: colors.inkSoft, fontVariant: ['tabular-nums'] },
+  time: { width: 66, fontSize: 14, fontFamily: fonts.semibold, color: colors.inkSoft, fontVariant: ['tabular-nums'] },
   when: { marginLeft: 10, maxWidth: 110, textAlign: 'right', color: colors.inkSoft },
   free: { marginTop: 12, paddingVertical: 10, paddingHorizontal: 12, borderRadius: radius.md, backgroundColor: colors.accentSoft },
   freeHead: { flexDirection: 'row', alignItems: 'center' },
@@ -571,4 +593,5 @@ const s = StyleSheet.create({
   offline: { marginTop: 12, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 10, backgroundColor: colors.warnSoft },
   sectionHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 24, marginBottom: 10 },
   report: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line, borderRadius: 999, paddingVertical: 11, paddingHorizontal: 16 },
+  exchange: { position: 'absolute', left: 12, right: 12, backgroundColor: colors.surface, borderRadius: radius.lg, borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, paddingVertical: 8, paddingHorizontal: 14, ...shadow },
 });

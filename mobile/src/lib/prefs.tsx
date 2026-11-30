@@ -17,6 +17,8 @@ export interface Prefs {
   replyLanguage: 'auto' | 'hi' | 'en';
   /** JARVIS's voice (the MD's choice; the server keeps it for both phones). */
   voiceName: string;
+  /** Which voice line the phone opens (30 Nov 2026): '' = the server's default, 'live11' = GPT-Live through JARVIS's relay, 'realtime'. */
+  liveLine: '' | 'live11' | 'realtime';
   /** How JARVIS addresses the MD ("Sir", "Ma'am"): the MD's setting. */
   addressAs: string;
   /** Whether the PA is a man or a woman ("unset", "male", "female"): the MD's setting. */
@@ -93,6 +95,7 @@ const DEFAULTS: Prefs = {
   voiceAccent: 'hi-IN',
   replyLanguage: 'auto',
   voiceName: 'naksh',
+  liveLine: '',
   addressAs: 'Sir',
   paGender: 'female',
   speakPrivateDetails: true,

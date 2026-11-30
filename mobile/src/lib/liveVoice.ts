@@ -25,6 +25,8 @@ export interface LiveSession {
   manual_turns?: boolean;
   route_tool?: string;
   transcript_direct?: boolean;
+  /** How every given line is spoken (the server's one style for the line and the spoken lines, 30 Nov 2026). */
+  speak_instructions?: string;
   /** Short on-it lines per language, worded by the server's brain, that the line says word for word while a sentence
    *  runs; `failed`: the lines for a sentence that did not go through (the line never words a failure itself). */
   on_it?: { hi?: string[]; en?: string[]; failed?: { hi?: string[]; en?: string[] } };
@@ -37,6 +39,8 @@ export interface LineHooks {
   onHeard: (text: string, final: boolean) => void;
   /** What JARVIS said (the line's transcript of its own voice). */
   onSaid: (text: string) => void;
+  /** A card the relay sends for the app to show (GPT-Live line, 30 Nov 2026): the brain's view for a lookup. */
+  onCard?: (view: unknown, label: string) => void;
   /** The model filled a form: run it on the server and resolve to the tool output (JSON text with "say"). `utterance`
    *  is the id of the sentence the line committed for it (one per sentence; the server reads a repeat as one turn). */
   onTool: (callId: string, name: string, args: Record<string, unknown>, utterance: string) => Promise<string>;
@@ -154,6 +158,9 @@ function handle(e: LiveEvent) {
       }
       break;
     }
+    case 'card':
+      if (d.view) h.onCard?.(d.view, String(d.label || ''));
+      break;
     case 'listening':
       h.onListening(!!d.on);
       break;
@@ -250,6 +257,7 @@ export async function openLine(h: LineHooks, opts: { greet: boolean; bargeIn: bo
     manualTurns: session.manual_turns === true,
     routeTool: session.route_tool ?? '',
     transcriptDirect: session.transcript_direct === true,
+    speakInstructions: session.speak_instructions ?? '',
   });
   if (!ok) {
     state = 'off';

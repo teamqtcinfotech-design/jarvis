@@ -73,10 +73,15 @@ object LiveVoice {
     // Every line the server gives the phone to say is spoken OUT OF BAND (28 Nov 2026): the response sees only the text,
     // never the conversation, so the voice model cannot answer the speaker's question itself or add to the server's answer
     // (asked for an on-it line with the question still open, it answered it: "I can't show you the list").
-    private const val SPEAK_INSTRUCTIONS = "You are the voice of a personal assistant app. The user message is a line to be " +
-        "read aloud: say it exactly as written, word for word, in the language and script it is written in (Devanagari as " +
-        "Hindi, Roman Hinglish as Hinglish, English as English), warmly, at a brisk conversational pace, with no pause before " +
-        "the first word. Never add, drop, translate, summarise, answer or comment on anything."
+    // The server sends the style every given line is spoken with (speakInstructions, 30 Nov 2026); this stands in for an
+    // older server.
+    private const val SPEAK_INSTRUCTIONS = "You are JARVIS, the personal assistant of an Indian executive, speaking to him. The user " +
+        "message is one line to be said aloud: say it exactly as written, word for word, in the language and script it is written in " +
+        "(Devanagari as natural spoken Hindi with a Delhi accent, Roman Hinglish as Hinglish, English as Indian English). Sound like a " +
+        "warm, composed person talking, never like a machine: natural rhythm, a short breath at commas, numbers and times the way " +
+        "people say them. Conversational pace, no pause before the first word. Never add, drop, translate, summarise, answer or " +
+        "comment on anything."
+    private var speakInstructions = SPEAK_INSTRUCTIONS
 
     // capture
     private var captureThread: Thread? = null
@@ -102,7 +107,24 @@ object LiveVoice {
     // again within the window holds the route; the next commit routes both pieces as one; a start that never commits
     // (noise) is routed after a longer wait, so nothing is lost.
     private const val COMMIT_SETTLE_MS = 250L   // the semantic turn detector already waits for the thought to end (29 Nov 2026)
+    private const val COMMIT_SETTLE_HALF_MS = 1100L   // a piece that reads unfinished ("…aur", "…ko", two words) waits this long for the rest (30 Nov 2026)
     private const val COMMIT_SETTLE_MAX_MS = 4000L
+    // A transcript ending on one of these is a sentence cut in the middle: the next piece belongs to it.
+    private val CONNECTORS = setOf("aur", "ki", "ke", "ka", "ko", "se", "me", "mein", "par", "pe", "jo", "phir", "fir", "toh", "to", "ya",
+        "mere", "meri", "mera", "uska", "uski", "usko", "isko", "iska", "iski", "wo", "woh", "ye", "yeh", "aaj", "kal", "parso", "then", "and",
+        "or", "the", "for", "with", "at", "on", "in", "my", "our", "और", "की", "के", "का", "को", "से", "में", "पर", "जो", "फिर", "तो", "या",
+        "मेरे", "मेरी", "मेरा", "उसका", "उसकी", "उसको", "इसको", "इसका", "इसकी", "वो", "ये", "आज", "कल", "परसों")
+
+    /** Does the transcript so far read like a finished sentence? A full stop, or three or more words not ending on a connector. */
+    private fun looksFinished(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return true
+        if (t.endsWith("।") || t.endsWith(".") || t.endsWith("?") || t.endsWith("!")) return true
+        val words = t.split(Regex("\\s+"))
+        if (words.size < 3) return SMALL_TALK.matches(t)
+        val last = words.last().trim { !it.isLetter() }.lowercase()
+        return last !in CONNECTORS
+    }
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
     // The transcript goes to the server itself the moment it is final (28 Nov 2026): no tool call asked of the model
     // to relay the words (about a second saved every turn, and no second turn out of a pause). Pieces of one
@@ -207,6 +229,7 @@ object LiveVoice {
         manualTurns = config.optBoolean("manualTurns", false)
         routeTool = config.optString("routeTool", "")
         transcriptDirect = config.optBoolean("transcriptDirect", false)
+        speakInstructions = config.optString("speakInstructions", "").ifBlank { SPEAK_INSTRUCTIONS }
         pendingTranscript.setLength(0)
         routing = false
         val gen = ++generation
@@ -316,7 +339,7 @@ object LiveVoice {
         val input = JSONArray().put(JSONObject().put("type", "message").put("role", "user")
             .put("content", JSONArray().put(JSONObject().put("type", "input_text").put("text", text))))
         val response = JSONObject().put("conversation", "none").put("output_modalities", JSONArray().put("audio"))
-            .put("tool_choice", "none").put("input", input).put("instructions", SPEAK_INSTRUCTIONS)
+            .put("tool_choice", "none").put("input", input).put("instructions", speakInstructions)
             .put("metadata", JSONObject().put("speech_job", job))
         return JSONObject().put("type", "response.create").put("response", response)
     }
@@ -492,7 +515,8 @@ object LiveVoice {
                         emit("heard", JSONObject().put("text", heardText).put("final", false))
                     }
                     main.removeCallbacks(turnNow)
-                    main.postDelayed(turnNow, COMMIT_SETTLE_MS)
+                    // A finished sentence goes at once; a piece cut in the middle waits for the rest a while longer.
+                    main.postDelayed(turnNow, if (looksFinished(pendingTranscript.toString())) COMMIT_SETTLE_MS else COMMIT_SETTLE_HALF_MS)
                 } else if (text.isNotBlank()) {
                     heardText = text
                     emit("heard", JSONObject().put("text", text).put("final", false))
@@ -544,8 +568,18 @@ object LiveVoice {
                 toolsPending++
                 routing = false
                 lastActivity = SystemClock.elapsedRealtime()
+                if (heardText.isNotBlank()) {
+                    // The sentence is final once the model acts on it (JARVIS's relay hands it over this way, 30 Nov 2026).
+                    emit("heard", JSONObject().put("text", heardText).put("final", true))
+                    heardText = ""
+                }
                 emit("tool", JSONObject().put("callId", msg.optString("call_id", "")).put("name", msg.optString("name", ""))
                     .put("arguments", msg.optString("arguments", "{}")).put("utterance", lastCommittedItem))
+            }
+            "jarvis.card", "jarvis.note" -> {
+                // JARVIS's own relay (GPT-Live, 30 Nov 2026) passes a card or a note for the app straight through.
+                lastActivity = SystemClock.elapsedRealtime()
+                emit(if (t == "jarvis.card") "card" else "note", msg)
             }
             "response.done" -> {
                 lastActivity = SystemClock.elapsedRealtime()

@@ -84,8 +84,8 @@ export function TabletHome({ user }: { user: SessionUser }) {
         .find((t) => t.id === conv.itemToOpen) ?? null
     : null;
   const suggestions = isMD
-    ? ['Aaj ka plan kya hai?', 'Meri staff ki list dikhao', `${data?.pa_name || 'PA'} ke tasks dikhao`, 'Kal 11 baje Sharma ji ke saath meeting']
-    : [`${md} aaj free kab hain?`, 'Mere tasks dikhao', `${md} ke liye kal 3 baje bank meeting`];
+    ? ["What's my plan today?", 'Show my staff list', `Show ${data?.pa_name || 'PA'}'s tasks`, 'Meeting with Sharma ji tomorrow at 11']
+    : [`When is ${md} free today?`, 'Show my tasks', `Bank meeting for ${md} tomorrow at 3`];
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }}>

@@ -156,11 +156,13 @@ export interface LiveConfig {
   routeTool?: string;
   /** The transcript goes to the server itself the moment it is final; small talk is answered by the voice. */
   transcriptDirect?: boolean;
+  /** The style every given line is spoken with (the server's, 30 Nov 2026); blank = the module's own. */
+  speakInstructions?: string;
 }
 
 /** What the live line reports: the event name and its details (JSON text from the native side). */
 export interface LiveEvent {
-  event: 'state' | 'heard' | 'said' | 'spoken' | 'tool' | 'speaking' | 'listening' | 'barge' | 'usage' | 'level' | 'error';
+  event: 'state' | 'heard' | 'said' | 'spoken' | 'tool' | 'speaking' | 'listening' | 'barge' | 'usage' | 'level' | 'error' | 'card' | 'note';
   data: string;
 }
 

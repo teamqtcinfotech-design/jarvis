@@ -229,8 +229,8 @@ export function AssistantStage() {
   };
   const md = mdWord(data);
   const suggestions = isMD
-    ? ['Aaj ka plan kya hai?', 'Meri staff ki list dikhao', `${data?.pa_name || 'PA'} ke kal ke tasks dikhao`, 'Kal 11 baje Sharma ji ke saath meeting']
-    : [`${md} aaj free kab hain?`, 'Mere tasks dikhao', `${md} ke liye kal 3 baje bank meeting`, 'Kya kya ho gaya?'];
+    ? ["What's my plan today?", 'Show my staff list', `Show ${data?.pa_name || 'PA'}'s tasks for tomorrow`, 'Meeting with Sharma ji tomorrow at 11']
+    : [`When is ${md} free today?`, 'Show my tasks', `Bank meeting for ${md} tomorrow at 3`, 'What got done?'];
   const recent = conv.draft ? conv.messages.slice(-2) : conv.messages.slice(-6);
 
   const orbY = Animated.add(orbTop, rise.interpolate({ inputRange: [0, 1], outputRange: [60, 0] }));

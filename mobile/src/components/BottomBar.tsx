@@ -35,9 +35,9 @@ export function BottomBar({ active }: { active: TabKey }) {
   const conv = useConversation();
   const isMD = user?.role === 'MD';
   const tabs: Tab[] = [
-    { key: 'home', label: 'Aaj', icon: 'home-outline', on: 'home', href: '/' },
-    { key: 'lists', label: 'Kaam', icon: 'checkbox-outline', on: 'checkbox', href: { pathname: '/lists/[section]', params: { section: 'today' } } },
-    { key: 'staff', label: 'Log', icon: 'people-outline', on: 'people', href: '/staff' },
+    { key: 'home', label: 'Today', icon: 'home-outline', on: 'home', href: '/' },
+    { key: 'lists', label: 'Tasks', icon: 'checkbox-outline', on: 'checkbox', href: { pathname: '/lists/[section]', params: { section: 'today' } } },
+    { key: 'staff', label: 'People', icon: 'people-outline', on: 'people', href: '/staff' },
     isMD
       ? { key: 'panel', label: 'Reports', icon: 'bar-chart-outline', on: 'bar-chart', href: '/panel' }
       : { key: 'panel', label: 'Updates', icon: 'newspaper-outline', on: 'newspaper', href: { pathname: '/lists/[section]', params: { section: 'updates' } } },
@@ -48,10 +48,12 @@ export function BottomBar({ active }: { active: TabKey }) {
     tick();
     router.replace(t.href);
   };
-  // A tap listens in place, never the chat screen (his rule, 29 Nov 2026); a long press opens the chat, docked.
+  // A tap on the orb listens AND shows the conversation, docked (his rule, 30 Nov 2026: "when I tap the orb the
+  // communication must be seen"); an item tap elsewhere still speaks and listens in place.
   const talk = () => {
     tick();
     if (active !== 'home') router.replace('/');
+    conv.openTalk('dock');
     conv.micPress();
   };
   const chat = () => {

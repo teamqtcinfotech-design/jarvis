@@ -52,6 +52,9 @@ const SECTIONS: { key: SectionKey; title: string; detail: string; icon: string; 
 /** JARVIS's male voices (Grok). Naksh is the Indian one. */
 const VOICES: { id: string; label: string }[] = [
   { id: 'naksh', label: 'Naksh (Indian)' },
+  // OpenAI's two newest voices (30 Nov 2026): Cedar is the man (Naksh maps onto it), Marin the woman.
+  { id: 'cedar', label: 'Cedar (male)' },
+  { id: 'marin', label: 'Marin (female)' },
   { id: 'rex', label: 'Rex' },
   { id: 'leo', label: 'Leo' },
   { id: 'orion', label: 'Orion' },
@@ -458,6 +461,11 @@ function VoiceSection() {
         {VOICES.map((v) => (
           <Chip key={v.id} label={v.label} selected={prefs.voiceName === v.id} onPress={() => chooseVoice(v.id)} />
         ))}
+      </View>
+      <Row title="Voice line" detail="Live: JARVIS talks and listens at once, in a natural voice. Realtime: the earlier line. The change takes the next time the line opens." />
+      <View style={s.chips}>
+        <Chip label="Live (new)" selected={prefs.liveLine === 'live11'} onPress={() => update({ liveLine: 'live11' })} />
+        <Chip label="Realtime" selected={prefs.liveLine === 'realtime'} onPress={() => update({ liveLine: 'realtime' })} />
       </View>
       <Row
         title="Talk over JARVIS to interrupt"

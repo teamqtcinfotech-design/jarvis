@@ -45,7 +45,7 @@ function PeopleBody() {
       setConnected(r.data.connected !== false);
       setError('');
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Staff list nahi aa payi.');
+      setError(e instanceof ApiError ? e.message : 'The staff list could not be loaded.');
     }
   };
   const loadContacts = async () => {
@@ -89,9 +89,9 @@ function PeopleBody() {
   const busy = staff?.filter((s) => (s.open_tasks ?? 0) > 0).length ?? 0;
   const back = () => (router.canGoBack() ? router.back() : router.replace('/'));
   const removeContact = (c: ContactItem) => {
-    Alert.alert(c.name, 'Contact list se hata dun?', [
-      { text: 'Rehne do', style: 'cancel' },
-      { text: 'Hata do', style: 'destructive', onPress: () => api(`/contacts/${c.id}/`, { method: 'DELETE' }).then(loadContacts).catch(() => undefined) },
+    Alert.alert(c.name, 'Remove from your contacts?', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Remove', style: 'destructive', onPress: () => api(`/contacts/${c.id}/`, { method: 'DELETE' }).then(loadContacts).catch(() => undefined) },
     ]);
   };
 
@@ -99,10 +99,10 @@ function PeopleBody() {
     <SafeAreaView style={{ flex: 1, backgroundColor: colors.bg }} edges={['top']}>
       <View style={s.top}>
         <IconButton icon="chevron-back" label="Back" onPress={back} />
-        <Txt variant="title" style={{ flex: 1, textAlign: 'center' }}>Log</Txt>
+        <Txt variant="title" style={{ flex: 1, textAlign: 'center' }}>People</Txt>
         {mode === 'staff'
           ? <IconButton icon={syncing ? 'hourglass-outline' : 'refresh-outline'} label="Refresh from the staff panel" onPress={resync} />
-          : <IconButton icon="person-add-outline" label="Naya contact" onPress={() => setAdding(true)} color={colors.accent} />}
+          : <IconButton icon="person-add-outline" label="New contact" onPress={() => setAdding(true)} color={colors.accent} />}
       </View>
       <View style={s.modes}>
         <Chip label={`Staff${staff ? ` · ${total}` : ''}`} selected={mode === 'staff'} onPress={() => setMode('staff')} color={colors.accent} icon="people-outline" />
@@ -111,7 +111,7 @@ function PeopleBody() {
       <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 4, paddingBottom: BAR_HEIGHT + 40 }} refreshControl={<RefreshControl refreshing={false} onRefresh={load} tintColor={colors.accent} />} keyboardShouldPersistTaps="handled">
         <View style={s.search}>
           <Icon name="search-outline" size={16} color={colors.muted} />
-          <TextInput value={q} onChangeText={setQ} placeholder={mode === 'staff' ? 'Naam ya department' : 'Naam, number ya note'} placeholderTextColor={colors.faint} style={s.searchInput} autoCorrect={false} />
+          <TextInput value={q} onChangeText={setQ} placeholder={mode === 'staff' ? 'Name or department' : 'Name, number or note'} placeholderTextColor={colors.faint} style={s.searchInput} autoCorrect={false} />
           {q ? <Pressable onPress={() => setQ('')} hitSlop={8}><Icon name="close-circle" size={16} color={colors.faint} /></Pressable> : null}
         </View>
         {error ? <Txt variant="small" style={{ color: colors.danger, marginBottom: 10 }}>{error}</Txt> : null}
@@ -120,14 +120,14 @@ function PeopleBody() {
           <>
             {staff ? (
               <View style={s.statRow}>
-                <Stat label="Log" value={total} />
-                <Stat label="Kaam ke saath" value={busy} tone={colors.accent} />
-                <Stat label="Chhutti par" value={away} tone={away ? colors.warn : colors.muted} />
+                <Stat label="People" value={total} />
+                <Stat label="With work" value={busy} tone={colors.accent} />
+                <Stat label="On leave" value={away} tone={away ? colors.warn : colors.muted} />
               </View>
             ) : null}
-            {!connected ? <Txt variant="caption" style={{ color: colors.warn, marginBottom: 10 }}>Staff panel is server par connected nahi; ye test list hai.</Txt> : null}
-            {!staff && !error ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 30 }}>Aa raha hai…</Txt> : null}
-            {staff && !groups.length ? <Empty text={q ? `“${q}” jaisa koi nahi.` : 'Panel mein abhi koi staff nahi.'} /> : null}
+            {!connected ? <Txt variant="caption" style={{ color: colors.warn, marginBottom: 10 }}>The staff panel is not connected on this server; this is a test list.</Txt> : null}
+            {!staff && !error ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 30 }}>Loading…</Txt> : null}
+            {staff && !groups.length ? <Empty text={q ? `Nobody like “${q}”.` : 'No staff in the panel yet.'} /> : null}
             {groups.map((g) => (
               <View key={g.dept} style={{ marginBottom: 18 }}>
                 <View style={s.deptHead}>
@@ -145,16 +145,16 @@ function PeopleBody() {
                       <View style={{ flex: 1 }}>
                         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                           <Txt variant="heading" numberOfLines={1} style={{ flexShrink: 1 }}>{p.name}</Txt>
-                          {p.self ? <Tag label="Aap" color={colors.accent} bg={colors.accentSoft} /> : null}
+                          {p.self ? <Tag label="You" color={colors.accent} bg={colors.accentSoft} /> : null}
                         </View>
                         <Txt variant="caption" numberOfLines={1}>{[p.level, p.role].filter(Boolean).join(' · ') || p.designation || ''}</Txt>
                         {p.on_leave ? <Tag label={leaveLabel(p)} icon="airplane-outline" color={colors.warn} bg={colors.warnSoft} /> : null}
                       </View>
                       <View style={{ alignItems: 'flex-end', marginLeft: 8, marginRight: 4 }}>
                         <Txt style={[s.count, { color: p.open_tasks ? colors.ink : colors.faint }]}>{p.open_tasks ?? 0}</Txt>
-                        <Txt variant="caption">kaam</Txt>
+                        <Txt variant="caption">tasks</Txt>
                       </View>
-                      <Pressable onPress={() => setMsg({ to: p.name })} hitSlop={6} style={s.msgBtn} accessibilityLabel={`${p.name} ko message`}>
+                      <Pressable onPress={() => setMsg({ to: p.name })} hitSlop={6} style={s.msgBtn} accessibilityLabel={`Message ${p.name}`}>
                         <Icon name="chatbubble-ellipses-outline" size={20} color={colors.success} />
                       </Pressable>
                     </Pressable>
@@ -166,9 +166,9 @@ function PeopleBody() {
         ) : (
           <>
             {adding ? <AddContact onDone={() => { setAdding(false); loadContacts(); }} onCancel={() => setAdding(false)} /> : null}
-            {!contacts ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 30 }}>Aa raha hai…</Txt> : null}
+            {!contacts ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 30 }}>Loading…</Txt> : null}
             {contacts && !shownContacts.length ? (
-              <Empty text={q ? `“${q}” jaisa koi contact nahi.` : 'Abhi koi contact nahi. Upar + se jodiye, ya JARVIS se boliye “Sharma ji ka number 98765 43210 hai”.'} />
+              <Empty text={q ? `No contact like “${q}”.` : 'No contacts yet. Add one with + above, or tell JARVIS “Sharma ji ka number 98765 43210 hai”.'} />
             ) : null}
             {shownContacts.length ? (
               <View style={s.listCard}>
@@ -180,16 +180,16 @@ function PeopleBody() {
                     </View>
                     <View style={{ flex: 1 }}>
                       <Txt variant="heading" numberOfLines={1}>{c.name}</Txt>
-                      <Txt variant="caption" numberOfLines={1}>{[c.note, c.phone_shown].filter(Boolean).join(' · ') || 'Number nahi hai'}</Txt>
+                      <Txt variant="caption" numberOfLines={1}>{[c.note, c.phone_shown].filter(Boolean).join(' · ') || 'No number'}</Txt>
                     </View>
-                    <Pressable onPress={() => setMsg({ to: c.name, number: c.phone_shown || undefined })} hitSlop={6} style={s.msgBtn} accessibilityLabel={`${c.name} ko message`}>
+                    <Pressable onPress={() => setMsg({ to: c.name, number: c.phone_shown || undefined })} hitSlop={6} style={s.msgBtn} accessibilityLabel={`Message ${c.name}`}>
                       <Icon name="chatbubble-ellipses-outline" size={20} color={c.phone ? colors.success : colors.faint} />
                     </Pressable>
                   </Pressable>
                 ))}
               </View>
             ) : null}
-            {contacts ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 12 }}>Hataane ke liye naam ko der tak dabaiye.</Txt> : null}
+            {contacts ? <Txt variant="caption" style={{ textAlign: 'center', marginTop: 12 }}>Long-press a name to remove it.</Txt> : null}
           </>
         )}
       </ScrollView>
@@ -213,21 +213,21 @@ function AddContact({ onDone, onCancel }: { onDone: () => void; onCancel: () => 
       await api('/contacts/', { method: 'POST', body: { name: name.trim(), phone: phone.trim(), note: note.trim() } });
       onDone();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : 'Save nahi hua.');
+      setError(e instanceof ApiError ? e.message : 'Could not save.');
     } finally {
       setBusy(false);
     }
   };
   return (
     <View style={s.form}>
-      <Txt variant="label" style={{ marginBottom: 8 }}>Naya contact</Txt>
-      <TextInput value={name} onChangeText={setName} placeholder="Naam (Sharma ji)" placeholderTextColor={colors.faint} style={s.field} autoCorrect={false} />
+      <Txt variant="label" style={{ marginBottom: 8 }}>New contact</Txt>
+      <TextInput value={name} onChangeText={setName} placeholder="Name (Sharma ji)" placeholderTextColor={colors.faint} style={s.field} autoCorrect={false} />
       <TextInput value={phone} onChangeText={setPhone} placeholder="WhatsApp number (98765 43210)" placeholderTextColor={colors.faint} style={s.field} keyboardType="phone-pad" />
-      <TextInput value={note} onChangeText={setNote} placeholder="Kaun hain (CA, Pune vendor)" placeholderTextColor={colors.faint} style={s.field} autoCorrect={false} />
+      <TextInput value={note} onChangeText={setNote} placeholder="Who they are (CA, Pune vendor)" placeholderTextColor={colors.faint} style={s.field} autoCorrect={false} />
       {error ? <Txt variant="small" style={{ color: colors.danger, marginBottom: 8 }}>{error}</Txt> : null}
       <View style={{ flexDirection: 'row' }}>
-        <Button title="Rehne do" kind="ghost" onPress={onCancel} compact style={{ flex: 1 }} />
-        <Button title="Save karo" icon="checkmark" onPress={save} loading={busy} disabled={!name.trim()} compact style={{ flex: 1, marginLeft: 8 }} />
+        <Button title="Cancel" kind="ghost" onPress={onCancel} compact style={{ flex: 1 }} />
+        <Button title="Save" icon="checkmark" onPress={save} loading={busy} disabled={!name.trim()} compact style={{ flex: 1, marginLeft: 8 }} />
       </View>
     </View>
   );
