@@ -190,13 +190,23 @@ def _model(name: str, claude: str, gpt: str) -> str:
 # key is set, else "xai"; JARVIS_VOICE_PROVIDER pins it.
 JARVIS_VOICE_PROVIDER = os.environ.get("JARVIS_VOICE_PROVIDER", "openai" if OPENAI_API_KEY else "xai").lower()
 OPENAI_VOICE_MODEL = os.environ.get("OPENAI_VOICE_MODEL", "gpt-realtime-2.1")        # the live line: ears and mouth
-OPENAI_TTS_MODEL = os.environ.get("OPENAI_TTS_MODEL", "gpt-realtime-2.1-mini")       # the spoken lines (text in, voice out)
+OPENAI_TTS_MODEL = os.environ.get("OPENAI_TTS_MODEL", "gpt-realtime-2.1")            # the spoken lines (text in, voice out): the full voice, not the mini (his ask, 30 Nov 2026)
 OPENAI_TTS_VOICE = os.environ.get("OPENAI_TTS_VOICE", "cedar")                       # a male voice (the MD's choice in Settings maps onto one)
 OPENAI_TRANSCRIBE_MODEL = os.environ.get("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")  # what the line heard, for the screen
 OPENAI_LIVE_VAD = os.environ.get("OPENAI_LIVE_VAD", "semantic_vad")        # when the speaker's turn ends: semantic_vad | server_vad
 OPENAI_TRANSCRIBE_LANGUAGE = os.environ.get("OPENAI_TRANSCRIBE_LANGUAGE", "hi")  # the speaker's language for the transcript ("" = guessed)
 OPENAI_SERVICE_TIER = os.environ.get("OPENAI_SERVICE_TIER", "")            # "priority" = faster, steadier brain calls at a higher price; "" = default
-OPENAI_LIVE_EAGERNESS = os.environ.get("OPENAI_LIVE_EAGERNESS", "medium")  # semantic_vad: low | medium | high | auto
+OPENAI_LIVE_EAGERNESS = os.environ.get("OPENAI_LIVE_EAGERNESS", "low")  # semantic_vad: low | medium | high | auto; low waits for the whole thought (30 Nov 2026: pieces of one sentence confused the brain)
+# GPT-Live-1.1 (30 Nov 2026): a full-duplex speech-to-speech line through JARVIS's own relay (core/live11.py, `manage.py
+# live11_server`), which holds the OpenAI session (the key never reaches a phone), runs the brain when the model hands
+# over and has it say the brain's exact line. JARVIS_LIVE_LINE picks the default line ("realtime" or "live11"); each
+# person may choose in Settings. The relay's public address is what phones connect to (the laptop: adb reverse 8012).
+# The default stays "realtime": a server with no relay running must never send phones to one (the laptop .env says live11).
+JARVIS_LIVE_LINE = os.environ.get("JARVIS_LIVE_LINE", "realtime")
+JARVIS_LIVE11_PORT = int(os.environ.get("JARVIS_LIVE11_PORT", "8012"))
+JARVIS_LIVE11_URL = os.environ.get("JARVIS_LIVE11_URL", f"ws://localhost:{JARVIS_LIVE11_PORT}/live")
+OPENAI_LIVE11_MODEL = os.environ.get("OPENAI_LIVE11_MODEL", "gpt-live-1.1")
+OPENAI_LIVE11_VOICE = os.environ.get("OPENAI_LIVE11_VOICE", "cedar")                   # a male voice (his rule); nira is the feminine Hindi one, marin the other
 # TaskPanel connector. "mock" = built-in contract double; "live" = the 3 Nov integration door; "gateway" = the real
 # TaskPanel's api.php (contract v1, 23 Nov 2026, core/taskpanel/gateway.py), one token acting as the MD's account.
 TASKPANEL_MODE = os.environ.get("TASKPANEL_MODE", os.environ.get("LARAVEL_MODE", "mock")).lower()

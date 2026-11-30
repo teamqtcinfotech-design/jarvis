@@ -34,8 +34,9 @@ log = logging.getLogger("jarvis.act")
 MAX_ROUNDS = 8               # tool rounds for one sentence (several tools per round)
 TOOL_RESULT_CHARS = 6000     # one tool's facts, cut (the model asks again, narrower, if it needs more)
 THREAD_MAX_CHARS = 150_000   # a thread longer than this starts again with a short recap (never edited in place)
-WINDOW_TURNS = 16            # the model reads at most this many turns of the day; past it the window moves (28 Nov 2026)
-KEEP_TURNS = 8               # ... and keeps this many, the rest folded into the recap (the window moves rarely, so the cache holds)
+WINDOW_TURNS = 10            # the model reads at most this many turns of the day; past it the window moves (28 Nov 2026;
+                             # 16/8 until 30 Nov, when a day of testing made a 27k-token prompt and 5–7 s rounds)
+KEEP_TURNS = 6               # ... and keeps this many, the rest folded into the recap (the window moves rarely, so the cache holds)
 RECAP_CHARS = 1500
 OPEN_ITEMS_PER_LIST = 14     # open items named in every turn (with their ids), per list
 QUEUE_FROM = 3               # this many panel items in one breath go through the worker, not one by one while he waits
@@ -88,6 +89,7 @@ THE REPLY
 - SHORT (his rule, 28 Nov 2026, said three times): a card shown = "Ye rahi." or the count and nothing more, never what is on it. "X ke baare mein batao" / "tell me about X" = who they are in ONE short line (department, role, leave if on leave), nothing about their work, numbers or history until he asks the next question. An answer is one short sentence, under about fifteen words; only "batao sab kuch" / "detail mein" / "explain" earns two or three. No exclamation marks.
 - "Batao / sunao / dikhao" a day's or a person's items ("kal ke tasks batao", "parso kya hai", "beete hue kal ke pending"): name them, each in three or four words with its time when it has one, up to five; six or more → the count, the first three, and show the card (show: tasks / today / upcoming with the day). Never only a count when he asked to be told what they are. "Beete hue kal" / "pichhla kal" / "jo kal tha" is yesterday; "parso" ahead is the day after tomorrow, "parso" in the past tense is two days ago.
 - Never "bhej dun?", "save kar dun?", "kar dun?" when who and what are clear: it is done and said as done. A question only for the one thing that is missing, in one line.
+- Several items in one instruction (six meetings moved, three tasks cancelled): ONE line for all of them, never one per item (his rule, 30 Nov 2026): give said_if_done on the LAST call of the batch only ("छह मीटिंग 5 बजे से रख दीं।", "तीनों हटा दिए।") and leave it out of the earlier calls.
 - SILENCE (his rule, 28 Nov 2026): a filler, a greeting or a half sentence that asks for nothing ("okay", "hmm", "hello", "hi", "theek hai", "arey", "haan" with nothing asked, "kal...", a few words cut off) gets NO words at all: reply with exactly {{"silent": true}} and nothing is said; the words stay in this thread and the sentence that follows is read with them. A PA does not say "boliye" or "sun raha hoon" every time his boss clears his throat. Only "how are you" / "kaise ho" gets one short Hinglish line, never English.
 - Language is the speaker's, always: Hindi or Hinglish from him → the line is Hindi/Hinglish in Devanagari; plain English only when his whole sentence was English. Never read anything back in English after a Hindi or Hinglish sentence, not even a list of tasks.
 - No "Ji Sir", no "Okay Sir", no filler; the address at most once, and only in a question. Never open two replies in a row the same way (look at your last reply in this thread).
@@ -249,7 +251,9 @@ class _Turn:
         self.asked = asked if isinstance(asked, dict) and asked.get("kind") else None  # what JARVIS just asked (an offer, a question, a card)
         self.pending = pending if isinstance(pending, dict) else None                # the card on the phone, when one waits
         self.answered: dict | None = None                                             # the speaker's answer to it (answer_asked)
-        self.facts = ask._Facts(user, include_private)  # noqa: SLF001 — the answer path's facts and lookups
+        warm = evidence.take_warm(user, include_private)  # the day's facts and lookups done while he was still talking
+        self.facts = warm["facts"] if warm else ask._Facts(user, include_private)  # noqa: SLF001 — the answer path's facts and lookups
+        self.warm_results: dict = warm["results"] if warm else {}
         self.writes = 0
         self.refs: list[dict] = []
         self.label = ""
@@ -1287,6 +1291,18 @@ def _parse(raw: str) -> dict | None:
 
 
 # ------------------------------------------------------------------------------------------------- the model
+def _one_line(given: list[tuple[str, str, list]]) -> list[tuple[str, str, list]]:
+    """The lines a round of changes is said with: the same line twice is one; two different things keep their two
+    lines ("Nikki ko bhej diya." + "Reminder laga diya."); three or more are a batch, said with the last line alone
+    (his rule, 30 Nov 2026)."""
+    out: list[tuple[str, str, list]] = []
+    for line in given:
+        if out and (out[-1][0], out[-1][1]) == (line[0], line[1]):
+            continue
+        out.append(line)
+    return out[-1:] if len(out) > 2 else out
+
+
 def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, started: float | None = None) -> tuple[dict | None, list]:
     """One model's reading of the turn: tool rounds until the reply. Returns (the answer object or None, the
     turn's messages as sent and received, for the thread). `started` is when the turn began: past TIME_BUDGET_SECONDS
@@ -1313,8 +1329,9 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
         turn_messages.append({"role": "assistant", "content": _blocks(response.content)})
         if response.stop_reason == "tool_use":
             results = []
-            given: list[tuple[str, str, list]] = []   # (said_if_done, said_if_done_hi, the ids named) per call, when every call gave one
-            sure = True
+            given: list[tuple[str, str, list]] = []   # (said_if_done, said_if_done_hi, the ids named) per call that gave one
+            changed: list[str] = []                   # the ids of every sure change of the round, line or no line
+            sure, last_said = True, False
             for block in response.content:
                 if getattr(block, "type", "") != "tool_use":
                     continue
@@ -1329,21 +1346,30 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
                 ids = [str(x) for x in ([args.get("id")] if args.get("id") else list(args.get("ids") or []))]
                 clean = isinstance(facts, dict) and facts.get("done") is True \
                     and not any(k in facts for k in ("clash", "needs", "error", "ask", "card", "question", "on_the_way"))
-                if said and block.name in _SURE_WRITES and clean:
-                    given.append((said, said_hi, ids))
+                if block.name in _SURE_WRITES and clean and (said or not str(facts.get("said") or "").strip()):
+                    # A sure change, done: its line when it gave one. Several items in one breath carry ONE line, on the
+                    # last call (his rule, 30 Nov 2026: six meetings moved were read out six times).
+                    changed += ids
+                    last_said = bool(said)
+                    if said:
+                        given.append((said, said_hi, ids))
                 elif block.name in _SAID_WRITES and clean and str(facts.get("said") or "").strip():
                     # Work given, a message sent (28 Nov 2026): the engine's own line ("Sent to Nikki and Priya.") is
                     # the reply, said now instead of after a second round that only repeated it.
                     given.append((str(facts["said"]).strip(), str(facts.get("said_hi") or "").strip(), [str(facts.get("id") or "")] if facts.get("id") else []))
+                    last_said = True
                 else:
                     sure = False
             turn_messages.append({"role": "user", "content": results})
             if t.engine_answer:
                 return {"card": True}, turn_messages  # the fixed engine's line stands (a setting, a screen action)
-            if sure and given and t.draft is None:
-                # Every change of the round is done and came with its line (28 Nov 2026): said now, no second round.
-                return {"say_en": " ".join(s for s, _h, _i in given), "say_hi": " ".join(h for _s, h, _i in given if h),
-                        "about": [i for _s, _h, ids in given for i in ids], "show": "", "learned": ""}, turn_messages
+            if sure and given and last_said and t.draft is None:
+                # Every change of the round is done and the batch ends with its line (28 Nov 2026): said now, no second
+                # round. A line per item anyway is cut to the last one: never six lines for six meetings.
+                lines = _one_line(given)
+                about = list(dict.fromkeys([i for _s, _h, ids in given for i in ids] + changed))
+                return {"say_en": " ".join(s for s, _h, _i in lines), "say_hi": " ".join(h for _s, h, _i in lines if h),
+                        "about": about, "show": "", "learned": ""}, turn_messages
             continue  # a card on the phone included: the model writes the line said with it
         if response.stop_reason == "refusal":
             return None, turn_messages
@@ -1466,6 +1492,8 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
         else:
             return None
     rounds = sum(1 for m in turn_messages if m.get("role") == "assistant")
+    if t.writes:
+        evidence.forget(t.user)  # whatever was warmed while he spoke describes the world before this turn's writes
     log.info("act turn: %s round(s) on %s, %.1f s (%.2f s before the model), %s tool call(s), evidence: %s", rounds, used, monotonic() - started,
              started - began,
              sum(1 for m in turn_messages if m.get("role") == "assistant" for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "tool_use"),

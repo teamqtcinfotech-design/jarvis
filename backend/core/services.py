@@ -309,7 +309,7 @@ def giver_words(user: User | None) -> tuple[str, str]:
 # The MD chooses how JARVIS addresses them, and the PA refers to the MD the same way: "Sir", "Ma'am", "Madam" or
 # the MD's own name. The PA is always addressed by first name. Nothing else in the code should spell "Sir".
 # JARVIS speaks with a male voice. Naksh is the Indian voice; the others are offered so the MD can pick by ear.
-VOICE_CHOICES = ("naksh", "rex", "leo", "orion", "atlas", "sirius")
+VOICE_CHOICES = ("naksh", "rex", "leo", "orion", "atlas", "sirius", "cedar", "marin", "nira")  # the last three: OpenAI's own (30 Nov 2026)
 DEFAULT_VOICE = "naksh"
 
 ADDRESS_HI = {"sir": "सर", "ma'am": "मैम", "maam": "मैम", "mam": "मैम", "madam": "मैडम", "madame": "मैडम", "boss": "बॉस"}
@@ -3003,6 +3003,10 @@ PREF_SCHEMA = {
     # JARVIS's voice (the Grok voice it speaks with). Male voices only; Naksh is the Indian one.
     "voiceName": {"type": "enum", "values": list(VOICE_CHOICES), "default": DEFAULT_VOICE, "say": "JARVIS's voice",
                   "labels": {v: v.title() for v in VOICE_CHOICES}},
+    # Which voice line the phone opens (30 Nov 2026): the realtime line (ears and mouth, the brain words every line) or
+    # GPT-Live through JARVIS's relay (full duplex, the model talks, the brain is handed the work).
+    "liveLine": {"type": "enum", "values": ["realtime", "live11"], "default": "", "say": "the voice line",
+                 "labels": {"realtime": "Realtime", "live11": "Live"}},
     # Whether the PA is a man or a woman (set by the MD): how JARVIS refers to the PA (he / she, and the Hindi forms).
     "paGender": {"type": "enum", "values": ["unset", "male", "female"], "default": "female", "say": "the PA's gender",
                  "aliases": {"man": "male", "male": "male", "m": "male", "ladka": "male", "purush": "male",

@@ -133,6 +133,27 @@ class ActPathTests(BaseCase):
         self.say("theek hai", model3)
         self.assertNotIn("<evidence", model3.requests[0]["messages"][-1]["content"][0]["text"])
 
+    def test_lookups_warmed_while_he_spoke_are_not_run_again(self):
+        from core import evidence  # noqa: PLC0415
+
+        done = evidence.warm(self.md, "kal meri pehli", True)
+        self.assertIn("diary:kal", done["keys"])
+        model = _FakeModel({"say_en": "Kal 10:30 baje Sharma ji ke saath.", "say_hi": "", "about": [str(self.sharma.id)]})
+        with mock.patch("core.evidence.run_jobs", wraps=evidence.run_jobs) as jobs_run:
+            d = self.say("kal meri pehli meeting kaunsi hai", model)
+        self.assertEqual(d["spoken_reply"], "Kal 10:30 baje Sharma ji ke saath.")
+        asked_for = [job[0] for call in jobs_run.call_args_list for job in call.args[0]]
+        self.assertNotIn("diary:kal", asked_for)  # taken from the warm-up, not fetched again
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn("Meeting with Sharma ji", turn)  # and the model still got the day
+        self.assertIsNone(evidence.take_warm(self.md, True))  # consumed by that turn
+        # a turn that writes drops whatever was warmed meanwhile
+        evidence.warm(self.md, "kal", True)
+        writer = _FakeModel([("move_item", {"id": str(self.sharma.id), "time": "11:00", "said_if_done": "Sharma ji 11 baje pe."})],
+                            {"say_en": "Moved to 11.", "say_hi": "", "about": [str(self.sharma.id)]})
+        self.say("Sharma ji wali 11 baje kar do", writer)
+        self.assertIsNone(evidence.take_warm(self.md, True))
+
     def test_a_lookup_that_misses_its_deadline_is_marked_incomplete_not_empty(self):
         import time as clock  # noqa: PLC0415
         from core import evidence  # noqa: PLC0415
@@ -559,6 +580,22 @@ class ActPathTests(BaseCase):
             c = Contact.objects.get(owner=self.md)
             self.assertEqual((c.phone, c.note), ("919876543210", "Sharma Traders"))
             self.assertEqual(whatsapp.number_for(self.md, "Sharma ji"), ("919876543210", f"{c.name} (contact)"))
+
+    def test_several_items_changed_in_one_breath_are_said_as_one_line(self):
+        # His complaint, 30 Nov 2026: "jo meri 6 meeting hai aaj, 5 baje se rakh do" was read out six times. One line, on
+        # the last call of the batch; a line per item anyway is cut to the last one.
+        extra = [services.create_private_task(self.md, {"title": f"Meeting {n}", "kind": Kind.MEETING, "priority": Priority.NORMAL,
+                                                       "due_date": self.day, "due_time": time(9 + n, 0), "duration_minutes": 30}) for n in range(3)]
+        calls = [("move_item", {"id": str(t.id), "time": f"{13 + n}:00"}) for n, t in enumerate(extra)]
+        calls[-1][1]["said_if_done"] = "तीनों मीटिंग दोपहर 1 बजे से रख दीं।"
+        model = _FakeModel(calls)
+        d = self.say("meri teeno meetings 1 baje se rakh do", model)
+        self.assertEqual((len(model.requests), d["speak_text"]), (1, "तीनों मीटिंग दोपहर 1 बजे से रख दीं।"))
+        for n, t in enumerate(extra):
+            self.assertEqual(tu.to_local(PrivateTask.objects.get(id=t.id).due_at).hour, 13 + n)
+        model2 = _FakeModel([("move_item", {"id": str(t.id), "time": f"{9 + n}:00", "said_if_done": f"Meeting {n} {9 + n} baje kar di."}) for n, t in enumerate(extra)])
+        d2 = self.say("sab wapas subah kar do", model2)
+        self.assertEqual((len(model2.requests), d2["spoken_reply"]), (1, "Meeting 2 11 baje kar di."))
 
     def test_work_given_ends_in_one_round_with_the_engines_own_line(self):
         # 28 Nov 2026: "give work" always came back for a second round that only repeated the engine's "Sent to…" line.

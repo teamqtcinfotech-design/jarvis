@@ -17,7 +17,7 @@ import re
 
 from django.conf import settings
 
-from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, services, xai
+from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, quick, services, xai
 from . import timeutils as tu
 from .models import User
 
@@ -769,10 +769,34 @@ def on_it_lines(user: User) -> dict:
     return lines
 
 
-def session_config(user: User, include_private: bool = True) -> dict:
+def line_for(user: User) -> str:
+    """Which line this person's phone opens: their Settings choice, else the server's default (JARVIS_LIVE_LINE)."""
+    chosen = str(services.get_prefs(user).get("liveLine") or "")
+    line = chosen if chosen in ("realtime", "live11") else str(getattr(settings, "JARVIS_LIVE_LINE", "realtime"))
+    return line if line == "live11" and gpt.configured() else "realtime"
+
+
+def session_config(user: User, include_private: bool = True, phone_token: str = "") -> dict:
     """Everything the phone needs to open the line: where, a short-lived token, and the session to send first."""
     if not available():
         raise services.ServiceError("live_off", "The live voice is not set up on this server.", 503)
+    if line_for(user) == "live11" and phone_token:
+        # GPT-Live through JARVIS's own relay (core/live11.py, 30 Nov 2026): the phone speaks the realtime vocabulary it
+        # already knows to the relay, which holds the OpenAI session, runs the brain on each hand-over and has the model
+        # say the brain's line. The phone's own sign-in token opens the relay; no OpenAI key goes out.
+        url = f"{settings.JARVIS_LIVE11_URL}?private_ok={'1' if include_private else '0'}"
+        # The session the phone sends first carries only its microphone rate (the phone fills the real one in); the
+        # relay opens the OpenAI session with it. manual_turns: every line the app wants said goes as a speech job
+        # (with its spoke-as-given check); the phone never asks for a turn, the model finds them itself.
+        session = {"audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}}}}
+        # No on-it lines on this line (a filler before the answer was noise to him, 30 Nov 2026): the phone finds none
+        # and asks the model to word one, which the relay drops; the not-done lines stay for a sentence that failed.
+        on_it = {"hi": [], "en": [], "failed": on_it_lines(user).get("failed") or {}}
+        return {"mode": "live11", "url": url, "token": phone_token, "expires_at": None, "model": settings.OPENAI_LIVE11_MODEL, "rate": RATE,
+                "idle_seconds": IDLE_SECONDS, "max_seconds": TOKEN_SECONDS - 30, "session": session,
+                "manual_turns": True, "route_tool": "", "transcript_direct": False, "on_it": on_it,
+                "speak_instructions": gpt.SPEAK_STYLE,
+                "greeting": f"Ji {services.address_hi_of(user)}?" if user.is_md else "Ji?"}
     ctx = _context(user, include_private)
     secret = xai.client_secret(TOKEN_SECONDS)
     token = secret.get("value") or (secret.get("client_secret") or {}).get("value") or ""
@@ -794,6 +818,8 @@ def session_config(user: User, include_private: bool = True) -> dict:
                 # The phone sends the transcript itself the moment it is final (28 Nov 2026): no tool call to relay the
                 # words, about a second saved on every turn; the voice model is ears, mouth and small talk only.
                 "transcript_direct": act.enabled(),
+                # How the phone has every given line spoken (one style for the line and the spoken lines, 30 Nov 2026).
+                "speak_instructions": gpt.SPEAK_STYLE,
                 "greeting": f"Ji {services.address_hi_of(user)}?" if user.is_md else "Ji?"}
     session = {
         "instructions": instructions_for(user, ctx, include_private),
@@ -829,7 +855,10 @@ def run_tool(user: User, name: str, arguments, *, previous: str = "", history: l
             arguments = {}
     arguments = arguments if isinstance(arguments, dict) else {}
     said = " ".join(str(arguments.get("said") or "").split())[:1000]
-    if name == "talk" or (name in BRAIN_TOOL_NAMES and said and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items")))):
+    clock = quick.answer(user, said) if said and not awaiting and not (choices or {}).get("items") and not asked else None
+    if clock:
+        draft = clock  # the date, the day, the time: answered here, never a brain round (30 Nov 2026)
+    elif name == "talk" or (name in BRAIN_TOOL_NAMES and said and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items")))):
         # The sentence itself goes to the brain (core/act.py through build_draft), the answer to what JARVIS asked
         # too when the phone says what that was; a card waiting on the phone with nothing said about it keeps the
         # fixed engine, which owns that card.

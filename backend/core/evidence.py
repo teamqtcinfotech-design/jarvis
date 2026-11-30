@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic
 
@@ -226,6 +227,67 @@ def jobs(t) -> list[tuple[str, str, object, bool]]:
     return out
 
 
+# ---------------------------------------------------------------------------- the lookups run while he is still talking
+# His rule (30 Nov 2026): the words go to the server as they come; when he stops, the model starts at once. The live
+# line's relay calls warm() with the partial transcript every second or so; the day's facts (the dashboard) and the
+# lookups the words so far name are done by the time the sentence ends, and the turn takes them from here. One
+# entry per person, consumed by the next turn, dropped after WARM_SECONDS or after a write (a stale fact is worse
+# than a slow one).
+WARM_SECONDS = 15
+_warm: dict[int, dict] = {}
+_warm_lock = threading.Lock()
+
+
+class _Partial:
+    """Enough of a turn for jobs() and days_resolved(): the words so far and the facts."""
+
+    def __init__(self, user, text: str, facts):
+        self.user, self.text, self.facts = user, text, facts
+        self.days: list = []
+        self.state = None
+
+
+def warm(user, text: str, include_private: bool = True) -> dict:
+    """Run what the words so far call for and keep it for the turn that follows. Returns what was done (for the log)."""
+    started = monotonic()
+    text = " ".join(text.split())
+    with _warm_lock:
+        entry = _warm.get(user.id)
+        fresh = entry if entry and monotonic() - entry["at"] < WARM_SECONDS and entry["private"] == include_private else None
+    facts = fresh["facts"] if fresh else ask._Facts(user, include_private)  # noqa: SLF001
+    results = dict(fresh["results"]) if fresh else {}
+    facts.dash  # noqa: B018 — the day's data, built now so the turn finds it ready
+    p = _Partial(user, text, facts)
+    try:
+        p.days = days_resolved(p)
+    except Exception:  # noqa: BLE001 — the day words are resolved again by the turn itself
+        p.days = []
+    work = [job for job in jobs(p) if job[0] not in results]
+    if work:
+        got, _fetched, _late = run_jobs(work)
+        results.update(got)
+    with _warm_lock:
+        _warm[user.id] = {"at": fresh["at"] if fresh else monotonic(), "private": include_private, "facts": facts, "results": results, "text": text}
+    done = {"keys": sorted(results), "ms": int((monotonic() - started) * 1000), "new": [k for k, *_r in work]}
+    log.info("act warm: %s in %d ms (new: %s)", ", ".join(done["keys"]) or "the day's facts", done["ms"], ", ".join(done["new"]) or "none")
+    return done
+
+
+def take_warm(user, include_private: bool) -> dict | None:
+    """The warm entry for this person, once: the turn that starts now owns it."""
+    with _warm_lock:
+        entry = _warm.pop(user.id, None)
+    if not entry or monotonic() - entry["at"] >= WARM_SECONDS or entry["private"] != include_private:
+        return None
+    return entry
+
+
+def forget(user) -> None:
+    """After a write: whatever was warmed describes the world before it."""
+    with _warm_lock:
+        _warm.pop(user.id, None)
+
+
 def run_jobs(work: list, threads: bool | None = None) -> tuple[dict, list[str], list[str]]:
     """Every lookup run, in threads with a deadline or in line: (results by key, the labels fetched, the labels that
     did not finish in time). A lookup that fails is a fact for the model ({"error": ...}), never the turn's end."""
@@ -320,7 +382,12 @@ def gather(t, thread: list | None = None) -> str:
     if not work:
         return days.strip()
     started = monotonic()
-    results, fetched, late = run_jobs(work)
+    ready = getattr(t, "warm_results", None) or {}
+    results = {k: ready[k] for k, _l, _f, _e in work if k in ready}
+    fetched = [label for k, label, _f, _e in work if k in ready]
+    got, more, late = run_jobs([job for job in work if job[0] not in ready])
+    results.update(got)
+    fetched += more
     marks = {k: _mark(v) for k, v in results.items()}
     earlier = given_earlier(thread)
     same = [k for k in results if earlier.get(k) == marks[k]]
@@ -330,7 +397,8 @@ def gather(t, thread: list | None = None) -> str:
     status = "complete" if not late else "incomplete: " + ", ".join(late) + " did not finish in time (call the tool)"
     unchanged = f' unchanged="{", ".join(same)}: exactly as given earlier in this thread, ids included"' if same else ""
     t.evidence = f"{', '.join(fetched)}{' | late: ' + ', '.join(late) if late else ''}"
-    log.info("act evidence: %s in %.2f s%s%s", ", ".join(k for k, _l, _f, _e in work), monotonic() - started,
-             "" if not late else f" (late: {', '.join(late)})", f" (unchanged: {', '.join(same)})" if same else "")
+    log.info("act evidence: %s in %.2f s%s%s%s", ", ".join(k for k, _l, _f, _e in work), monotonic() - started,
+             "" if not late else f" (late: {', '.join(late)})", f" (unchanged: {', '.join(same)})" if same else "",
+             f" (ready while he spoke: {', '.join(k for k in results if k in ready)})" if ready else "")
     return (f'{days}<evidence fetched_for="{", ".join(fetched + late)}" status="{status}" '
             f'marks="{", ".join(f"{k}={h}" for k, h in marks.items())}"{unchanged}>\n{body}\n</evidence>')

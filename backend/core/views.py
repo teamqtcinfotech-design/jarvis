@@ -794,7 +794,8 @@ class LiveSessionView(APIView):
     def get(self, request):
         private_ok = request.query_params.get("private_ok", "1") != "0"
         try:
-            config = livevoice.session_config(request.user, include_private=private_ok)
+            # The phone's own sign-in token opens JARVIS's relay (the GPT-Live line, 30 Nov 2026); the OpenAI key never leaves here.
+            config = livevoice.session_config(request.user, include_private=private_ok, phone_token=str(request.auth or ""))
         except xai.XaiError as err:
             log.warning("live voice token failed: %s", err.message)
             return error("live_unavailable", "The live voice could not be reached. The usual way still works.", 503)

@@ -28,6 +28,7 @@ log = logging.getLogger("jarvis.ask")
 
 MAX_ROUNDS = 6            # lookups the model may chain for one question (several per round)
 TOOL_RESULT_CHARS = 12000  # one lookup's facts, cut (the model asks again, narrower, if it needs more)
+LATE_SHOWN = 12            # late items listed with today's diary; the rest are a count (the overdue lookup has them all)
 # "Dikhao", "list", "table": he wants the card, which the fixed templates draw; the answer path is for questions.
 LIST_WORDS = re.compile(r"\b(dikhao|dikha do|dikhaao|dikhana|list|table|chart|graph|sab batao|sabhi batao|show me (?:the |all )?(?:list|table))\b"
                         r"|दिखाओ|लिस्ट|टेबल", re.IGNORECASE)
@@ -198,13 +199,19 @@ def _diary(f: _Facts, a: dict) -> dict:
     out = {"now": f.now.strftime("%Y-%m-%d %H:%M"), "days": []}
     for n in range(days):
         d = day + timedelta(days=n)
-        items = []
+        items, late = [], []
         for i in f.own():
             start = _local(i.get("scheduled_start") or i.get("due_at"))
             on = start.date() if start else (date.fromisoformat(i["due_date"]) if i.get("due_date") else None)
-            if on == d or (d == f.today and i.get("overdue")):
+            if on == d:
                 items.append(f.brief(i))
+            elif d == f.today and i.get("overdue"):
+                late.append(f.brief(i))
         items.sort(key=lambda b: (b.get("start") or "9999", b["title"]))
+        # The late items ride along with today, the newest first, but only so many: with 76 of them the block hit its
+        # 12,000-character cap on every turn and every reply waited on it (30 Nov 2026); the rest are a count and a tool away.
+        late.sort(key=lambda b: (str(b.get("start") or b.get("due") or b.get("date") or ""), b["title"]), reverse=True)
+        items += late[:LATE_SHOWN]
         office_start, office_end = scheduling.office_hours(prefs, d)
         free = []
         if not scheduling.is_off_day(prefs, d):
@@ -220,6 +227,9 @@ def _diary(f: _Facts, a: dict) -> dict:
         meeting_minutes = sum(b["minutes"] for b in items if b["kind"] in ("MEETING", "CALL"))
         task_minutes = sum(b["minutes"] for b in items if b["kind"] not in ("MEETING", "CALL"))
         out["days"].append({"day": d.isoformat(), "weekday": d.strftime("%A"), "items": items, "count": len(items),
+                            **({"overdue_count": len(late), "overdue_shown": min(len(late), LATE_SHOWN),
+                                "overdue_note": f"{len(late) - LATE_SHOWN} more late items are not listed here (the overdue lookup has them all)"
+                                if len(late) > LATE_SHOWN else ""} if late else {}),
                             "meetings": sum(1 for b in items if b["kind"] in ("MEETING", "CALL")),
                             "tasks": sum(1 for b in items if b["kind"] not in ("MEETING", "CALL")),
                             "timed": sum(1 for b in items if b.get("start")), "untimed": sum(1 for b in items if not b.get("start")),
