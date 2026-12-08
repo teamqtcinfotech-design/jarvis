@@ -263,6 +263,10 @@ JARVIS_AI_ACT_MODEL = _model("JARVIS_AI_ACT_MODEL", "claude-sonnet-5-5", "gpt-6.
 JARVIS_AI_ACT_READ_MODEL = _model("JARVIS_AI_ACT_READ_MODEL", "claude-sonnet-5-5", "gpt-6.2-astra")
 JARVIS_AI_ACT_STRONG_MODEL = _model("JARVIS_AI_ACT_STRONG_MODEL", "claude-opus-5-5", "gpt-6.2-astra")
 JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "low")  # 29 Nov 2026: low 4.05/4.12 s vs medium 4.51/4.76 s a round, same 6/6 twice over
+# The lanes (core/lanes.py, 8 Dec 2026): the clock and the lookups, an order, a task-management shape, done by the server in
+# a millisecond before any model reads the sentence. Off = every sentence goes to the brain as before. Under the test runner
+# they are off by default (the engine's and the brain's own suites read their sentences themselves); tests_lanes switches them on.
+JARVIS_LANES = env_bool("JARVIS_LANES", not (len(sys.argv) > 1 and sys.argv[1] == "test"))
 JARVIS_AI_ANSWER_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_ANSWER_TIMEOUT_SECONDS", "50"))
 JARVIS_AI_MAX_SEARCHES = int(os.environ.get("JARVIS_AI_MAX_SEARCHES", "3"))  # web searches per question
 JARVIS_AI_DAILY_ANSWER_LIMIT = int(os.environ.get("JARVIS_AI_DAILY_ANSWER_LIMIT", "150"))  # per user per day

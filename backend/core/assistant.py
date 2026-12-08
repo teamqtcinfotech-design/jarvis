@@ -2348,7 +2348,7 @@ def _clean_screen(screen) -> dict | None:
 def build_draft(user: User, text: str, previous: str = "", history: list | None = None,
                 awaiting: str = "", choices: dict | None = None, include_private: bool = True,
                 pending: dict | None = None, screen: dict | None = None, cmd: dict | None = None,
-                engine_only: bool = False, asked: dict | None = None, utterance: str = "") -> dict:
+                engine_only: bool = False, asked: dict | None = None, utterance: str = "", lanes: bool = True) -> dict:
     """awaiting: short description of a draft JARVIS has just read back and is waiting to have confirmed.
     choices: {"intent": ..., "items": [{"id", "title"}]} when JARVIS just asked "which one?" — the text is the answer.
     include_private=False: phone locked; the MD's private items are kept out of the model's view.
@@ -2361,7 +2361,17 @@ def build_draft(user: User, text: str, previous: str = "", history: list | None 
     # The act path (core/act.py, 25 Nov 2026): a sentence with no card waiting on the phone is read and done by the
     # model with the day's thread, and so is the answer to what JARVIS asked when the phone says what that was
     # (`asked`); this engine reads it only when the model cannot be reached (or a card is open and nothing says so).
-    from . import act  # noqa: PLC0415 — act builds on this module
+    from . import act
+    from . import lanes as lanes_mod  # noqa: PLC0415 — act and the lanes build on this module
+    plain = (lanes and getattr(settings, "JARVIS_LANES", True) and cmd is None and not engine_only and (text or "").strip()
+             and not awaiting and not (choices or {}).get("items") and not asked and not pending)
+    if plain:
+        # The lanes first (core/lanes.py, 8 Dec 2026): the clock and the lookups, an order, a task-management shape, done
+        # by the server in a millisecond with no model; the model reads only a sentence no lane takes. (Until today these
+        # ran only on the live line's hand-over; the phone's own text path never had them.) `lanes=False` = they ran already.
+        fast = lanes_mod.try_lanes(user, text, include_private)
+        if fast is not None:
+            return fast
     if cmd is None and not engine_only and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items"))):
         done = act.run(user, text, previous=previous, history=history, include_private=include_private, screen=screen,
                        asked=asked, pending=pending if asked else None, utterance=utterance)

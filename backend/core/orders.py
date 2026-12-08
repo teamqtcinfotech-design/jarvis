@@ -23,8 +23,8 @@ from . import services
 log = logging.getLogger("jarvis.orders")
 
 _LEAD = re.compile(r"^(?:(?:hey|hi|hello|ok|okay|ji|sir|jarvis|billy|toh|to|accha|achha|aur|and|please|theek hai|thik hai|thik h|haan|haan ji|"
-                   r"zara|जी|सर|तो|अच्छा|ठीक है|हाँ|हां|ज़रा|जरा)\s*[,]?\s*)+", re.IGNORECASE)
-_TAIL = re.compile(r"(?:[\s,]+(?:please|na|zara|sir|bhai|yaar|जरा|ज़रा|सर|भाई))+[\s.!।]*$", re.IGNORECASE)  # a whole word: "jana" keeps its "na"
+                   r"zara|ab|जी|सर|तो|अच्छा|ठीक है|हाँ|हां|ज़रा|जरा|अब)\s*[,]?\s*)+", re.IGNORECASE)
+_TAIL = re.compile(r"(?:[\s,]+(?:please|na|zara|sir|bhai|yaar|ab|जरा|ज़रा|सर|भाई|अब))+[\s.!।]*$", re.IGNORECASE)  # a whole word: "jana" keeps its "na"
 
 _NAME = r"[A-Za-zऀ-ॿ][A-Za-zऀ-ॿ.'-]*"
 _PERSON = rf"{_NAME}(?:\s+{_NAME}){{0,2}}"

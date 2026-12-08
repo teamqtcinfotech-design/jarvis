@@ -62,7 +62,7 @@ class _Down:
 
 
 @override_settings(JARVIS_AI_ACT_ENABLED=True, JARVIS_AI_ACT_MODEL="claude-sonnet-5-5", JARVIS_AI_ACT_STRONG_MODEL="claude-opus-5-5")
-class ActPathTests(BaseCase):
+class ActPathTests(BaseCase):  # the model's own reading: the lanes (core/lanes.py) are off under the test runner, tests_lanes has them
     def setUp(self):
         super().setUp()
         self.nikki = services.team_add(self.md, {"name": "Nikki", "title": "Accountant", "username": "nikki", "password": "nikki1"})

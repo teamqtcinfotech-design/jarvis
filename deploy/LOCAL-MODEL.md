@@ -62,6 +62,33 @@ cd /srv/jarvis/backend && .venv/bin/python manage.py warm_brain
 
 Expected per sentence once warm: 8–20 s before the first word (its own few hundred tokens), then 12 words a second.
 
+## The lanes: task management without the model (8 Dec 2026, evening)
+
+The first real test on the phone gave 57 s for a plain question and 96 s for a yes-and-a-lookup turn. The model is
+not the right tool for "Demat wala 9 baje rakh do": that is a fixed shape. core/lanes.py reads the shapes of running a
+day by pattern and does them through the brain's own tools (the same clash check, versions and undo as the model's
+tool calls), with a templated line, in a millisecond:
+
+| Lane | Examples | Answered by |
+|---|---|---|
+| clock, counts, day lists, free time, a number, a person's work, the latest | "aaj kya hai", "kal kitni meetings", "Friday kya hai", "kal main free hoon", "Mehta ji ka number" | core/quick.py |
+| orders | "Nikki ko kal subah office aane ka task do", "kal 10 baje Sharma ji ke saath meeting rakh do", "mujhe 5 baje … yaad dilana", "X ko WhatsApp karo ki …", "X ka number 98765 43210 hai" | core/orders.py |
+| done, cancel, undo | "Appointment letters ho gaye", "Verma ji wali cancel kar do", "undo" | core/lanes.py |
+| move, longer, urgent | "Demat wala 9 baje rakh do", "Electrician wala kal kar do", "use aaj 12 se 1 kar do", "Board meeting ko 2 ghante ka kar do", "ye kaam urgent hai" | core/lanes.py |
+| about one item | "kiske saath rakhi hai ye meeting jo tumne abhi rakhi", "Verma ji wali kab hai", "Mehta ji wali meeting kis baare mein hai" | core/lanes.py |
+| pending, cards, the end | "purane kitne pending hain", "late kya kya hai", "aaj ka plan dikhao", "meri team dikhao", "bas / thank you" | core/lanes.py |
+
+The item meant is the one in focus (a pronoun, "jo abhi rakhi") from the brain's own references, or the one open item
+whose title holds every real word said. Two matches become the fixed engine's which-one question (its candidates ride
+on the phone, "dono" / "pehli" next is read by the engine, no model). A move onto another meeting becomes the brain's
+own clash question with its plan ("haan" next turn runs it). Nothing is written when a lane is not sure: the sentence
+goes to the model untouched. `JARVIS_LANES=false` switches every lane off.
+
+Measured on the client demo's 100 questions (deploy/DEMO-QA.md, `tests_lanes.DemoCoverageTests` prints the table): 52
+of 99 answered by a lane with no model, in their order, on the seeded demo data. What still goes to the model: the
+week and the month, "aaj kya kya ho gaya", amounts, "pehli meeting", "uske baad", panel staff questions, repeating
+items, a sentence with two clauses. Those take the local model's 30–50 s (or GPT's 4–5 s).
+
 ## Switch back to GPT
 
 Remove (or comment out) `JARVIS_AI_PROVIDER=ollama` and reload PM2. The model stays installed and idle; it costs

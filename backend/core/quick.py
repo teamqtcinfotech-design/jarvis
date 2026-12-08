@@ -18,9 +18,9 @@ from . import timeutils as tu
 log = logging.getLogger("jarvis.quick")
 
 _LEAD = re.compile(r"^(?:(?:hey|hi|hello|ok|okay|ji|sir|jarvis|billy|toh|to|accha|achha|aur|and|batao|bataiye|bata do|bata|tell me|mujhe|give me|"
-                   r"zara|please|theek hai|thik hai|thik h|haan|haan ji|meri|mere|mera|my|मुझे|बताओ|बताइए|जी|सर|तो|अच्छा|ज़रा|जरा|ठीक है|हाँ|हां|"
-                   r"मेरी|मेरे|मेरा)\s*[,]?\s*)+")
-_TAIL = re.compile(r"(?:\s*(?:batao|bataiye|bata do|bolo|please|na|zara|sir|ji|जरा|ज़रा|बताओ|बताइए|बोलो|सर|जी))+$")
+                   r"zara|please|theek hai|thik hai|thik h|haan|haan ji|meri|mere|mera|my|main|mai|ab|मुझे|बताओ|बताइए|जी|सर|तो|अच्छा|ज़रा|जरा|ठीक है|हाँ|हां|"
+                   r"मेरी|मेरे|मेरा|मैं|अब)\s*[,]?\s*)+")
+_TAIL = re.compile(r"(?:\s*(?:batao|bataiye|bata do|bolo|please|na|zara|sir|ji|ab|जरा|ज़रा|बताओ|बताइए|बोलो|सर|जी|अब))+$")
 
 _DATE = [
     re.compile(r"^(?:aaj|today|आज)?\s*(?:ki|ka|की|का)?\s*(?:kya|what|konsi|kaun ?si|kon ?si|क्या|कौन ?सी)?\s*(?:tarikh|tareekh|tarik|date|तारीख़|तारीख|डेट)"
@@ -61,7 +61,9 @@ _STAFF = [
     re.compile(r"^(?:staff|team) (?:count|strength|size)$"),
 ]
 _WHAT = r"(?P<what>meetings?|मीटिंग्स|मीटिंग|tasks?|kaam|काम|टास्क्स|टास्क|calls?|कॉल्स|कॉल)"
-_DAYWORD = r"(?P<day>aaj|kal|today|tomorrow|आज|कल)"
+_DAYWORD = (r"(?P<day>aaj|kal|today|tomorrow|आज|कल|parso|parson|परसों|(?:(?:is|agle|agla|next|this|aane wale|coming)\s+)?"
+            r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|somvar|mangalvar|budhvar|guruvar|shukravar|shanivar|ravivar|"
+            r"सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार))")
 _COUNT = [
     re.compile(rf"^{_DAYWORD}\s*(?:ki|ke|की|के|meri|mere|मेरी|मेरे)?\s*(?:kitni|kitne|कितनी|कितने)\s*{_WHAT}{_HAI}$"),
     re.compile(rf"^{_DAYWORD}\s*(?:ki|ke|की|के|meri|mere)?\s*{_WHAT}\s*(?:kitni|kitne|कितनी|कितने){_HAI}$"),
@@ -76,9 +78,11 @@ _FREE_NOW = [
     re.compile(r"^(?:kya|क्या)?\s*(?:main|mai|mein|मैं)?\s*(?:abhi|ab|अभी|अब)\s*(?:main|मैं)?\s*(?:free|khali|फ्री|खाली)\s*(?:hoon|hun|hu|hain|hai|हूँ|हूं|हैं|है)?\s*(?:kya|क्या)?$"),
     re.compile(r"^(?:kya|क्या)?\s*(?:main|मैं)\s*(?:free|फ्री)\s*(?:hoon|hun|हूँ|हूं)\s*(?:kya|क्या)?\s*(?:abhi|अभी)$"),
     re.compile(r"^am i free(?: right)?(?: now)?$"),
+    re.compile(r"^(?:free|khali|फ्री|खाली)\s*(?:hoon|hun|hu|हूँ|हूं)\s*(?:kya|क्या)?\s*(?:abhi|अभी)?$"),  # "main free hoon kya abhi" (the lead strips "main")
 ]
 _FREE_DAY = [
     re.compile(rf"^{_DAYWORD}\s*(?:main|mai|मैं)?\s*(?:kab|कब)\s*(?:kab)?\s*(?:free|khali|फ्री|खाली)\s*(?:hoon|hun|hu|हूँ|हूं)?$"),
+    re.compile(rf"^{_DAYWORD}\s*(?:main|mai|मैं)?\s*(?:free|khali|फ्री|खाली)\s*(?:hoon|hun|hu|हूँ|हूं)\s*(?:kya|क्या)?$"),  # "kal main free hoon?"
     re.compile(rf"^{_DAYWORD}\s*(?:ka|mera|का|मेरा)?\s*(?:free|फ्री)\s*(?:time|टाइम)\s*(?:kya|kab|kitna|क्या|कब|कितना)?\s*(?:hai|है)?$"),
     re.compile(rf"^when am i free {_DAYWORD}$"),
 ]
@@ -185,7 +189,18 @@ def _name_of(m) -> str:
 
 # ---- the answers ---------------------------------------------------------------------------------------------------------
 def _day_for(word: str, today):
-    return today + timedelta(days=1) if word in ("kal", "tomorrow", "कल") else today
+    """The date a day word names: today, tomorrow, the day after, or the coming weekday (8 Dec 2026: parso and the
+    weekdays, by the server's own rules in core/dayresolve.py; ahead, since the lists are of what is to come)."""
+    low = " ".join((word or "").lower().split())
+    if low in ("kal", "tomorrow", "कल"):
+        return today + timedelta(days=1)
+    if low in ("parso", "parson", "परसों"):
+        return today + timedelta(days=2)
+    if low in ("aaj", "today", "आज", ""):
+        return today
+    from . import dayresolve  # noqa: PLC0415 — dayresolve builds on this module's neighbours
+    found = dayresolve.resolve_day(low, tu.now_local(), is_write=True)  # ahead, the way "Friday" is meant in a plan
+    return found[0].date if found else today
 
 
 def _day_words(day, today) -> tuple[str, str]:

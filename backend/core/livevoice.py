@@ -17,7 +17,7 @@ import re
 
 from django.conf import settings
 
-from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, orders, quick, services, xai
+from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, lanes, services, xai
 from . import timeutils as tu
 from .models import User
 
@@ -868,18 +868,19 @@ def run_tool(user: User, name: str, arguments, *, previous: str = "", history: l
     said = " ".join(str(arguments.get("said") or "").split())[:1000]
     # Nothing open on the phone: the sentence stands alone. (A `show` form asked for a card: the lanes' spoken line is
     # not that, 4 Dec 2026.)
+    # Nothing open on the phone: the sentence stands alone. (A `show` form asked for a card: the lanes' spoken line is
+    # not that, 4 Dec 2026.) The lanes (core/lanes.py: the clock, a lookup, an order, a task-management shape) answer
+    # here in a millisecond with no model; a sentence they do not take goes on to the brain.
     plain = said and name != "show" and not awaiting and not (choices or {}).get("items") and not asked
-    clock = quick.answer(user, said, include_private) if plain else None
-    if clock is None and plain:
-        clock = orders.try_order(user, said, include_private)  # a common order, done by the engine's own form (3 Dec 2026): no brain round
-    if clock:
-        draft = clock  # the date, the day, the time, a number, a count, the next meeting, free time: answered here, never a brain round
+    fast = lanes.try_lanes(user, said, include_private) if plain and getattr(settings, "JARVIS_LANES", True) else None
+    if fast:
+        draft = fast
     elif name == "talk" or (name in BRAIN_TOOL_NAMES and said and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items")))):
         # The sentence itself goes to the brain (core/act.py through build_draft), the answer to what JARVIS asked
         # too when the phone says what that was; a card waiting on the phone with nothing said about it keeps the
         # fixed engine, which owns that card.
         draft = assistant.build_draft(user, said or name, previous, history, awaiting, choices, include_private=include_private,
-                                      pending=pending, screen=screen, asked=asked, utterance=utterance)
+                                      pending=pending, screen=screen, asked=asked, utterance=utterance, lanes=False)  # the lanes ran above
     else:
         cmd = cmd_for(user, name, arguments)
         text = cmd.pop("_said") or name
