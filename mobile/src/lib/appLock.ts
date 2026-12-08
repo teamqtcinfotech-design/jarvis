@@ -1,6 +1,7 @@
 /**
- * The fingerprint lock (Nov 2026): JARVIS asks for the phone's fingerprint / face / PIN when it comes back to the
- * front after more than LOCK_AFTER_MS away, and always before the Personal list and the Devices page. Per phone
+ * The fingerprint lock (Nov 2026): JARVIS asks for the phone's fingerprint / face / PIN when it starts after being
+ * closed (the cover, components/AppLock.tsx), and before the Personal list and the Devices page unless the last
+ * unlock is fresher than LOCK_AFTER_MS. Coming back from the background never asks (his rule, 3 Dec 2026). Per phone
  * (kept here, not on the server), on by default where the phone has a fingerprint or face enrolled.
  */
 import * as LocalAuthentication from 'expo-local-authentication';
@@ -9,7 +10,7 @@ import * as SecureStore from 'expo-secure-store';
 import { noteHere } from './presence';
 
 const K_LOCK = 'jarvis.lock';            // "on" | "off"
-export const LOCK_AFTER_MS = 5 * 60_000;  // away this long -> ask again
+export const LOCK_AFTER_MS = 5 * 60_000;  // the Personal list and the Devices page ask again after this long since the last unlock
 
 let lastUnlockAt = 0;
 

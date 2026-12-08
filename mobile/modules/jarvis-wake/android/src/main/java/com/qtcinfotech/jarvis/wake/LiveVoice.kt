@@ -687,44 +687,83 @@ object LiveVoice {
     }
 
     // ---------------------------------------------------------------- the voice
+    // The first sound of a line waits until PREBUFFER_MS of it are in hand (or PREBUFFER_MAX_MS have passed), and a line
+    // that ran dry mid-way resumes with RESUME_MS in hand (3 Dec 2026): the sound travels OpenAI -> the relay -> the phone,
+    // and any hiccup longer than what the track held was a hole in the middle of a Hindi word. The first word comes
+    // 0.4 s later; the words after it never break.
+    private const val PREBUFFER_MS = 400L
+    private const val PREBUFFER_MAX_MS = 700L
+    private const val RESUME_MS = 200L
+
     private fun startPlayback(gen: Int) {
         playThread = Thread({
             var player: AudioTrack? = null
             try {
                 val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                player = AudioTrack.Builder()
+                val out: AudioTrack = AudioTrack.Builder()
                     .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                     .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
-                    .setBufferSizeInBytes(maxOf(minBuf, rate))  // half a second
+                    .setBufferSizeInBytes(maxOf(minBuf, rate * 2))  // a second of room in the track itself
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .apply { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY) }
                     .build()
-                track = player
+                player = out
+                track = out
                 var started = false
+                val waiting = ArrayList<ByteArray>()   // the first chunks of a line (or of a resume), held until enough are in hand
+                var waitingBytes = 0
+                var waitingSince = 0L
+                var waitingFor = PREBUFFER_MS
+                val bytesPerMs = rate * 2 / 1000
+                fun write(chunk: ByteArray) {
+                    val even = chunk.size - (chunk.size % 2)
+                    if (even <= 0) return
+                    out.write(chunk, 0, even)
+                    // The sound just handed over plays after whatever is still in the track: a clock of when it
+                    // will have been heard (the head position is unreliable across a flush).
+                    val ms = even * 1000L / (rate * 2)
+                    playedUntil = maxOf(playedUntil, SystemClock.elapsedRealtime()) + ms
+                }
+                fun release() {
+                    for (c in waiting) write(c)
+                    waiting.clear()
+                    waitingBytes = 0
+                    waitingSince = 0L
+                }
                 while (gen == generation) {
                     val chunk = queue.poll()
                     if (chunk != null) {
+                        val now = SystemClock.elapsedRealtime()
                         if (!speaking) {
                             speaking = true
                             emit("speaking", JSONObject().put("on", true))
                         }
                         if (!started) {
-                            player.play()
+                            out.play()
                             started = true
                         }
-                        val even = chunk.size - (chunk.size % 2)
-                        if (even > 0) {
-                            player.write(chunk, 0, even)
-                            // The sound just handed over plays after whatever is still in the track: a clock of when it
-                            // will have been heard (the head position is unreliable across a flush).
-                            val ms = even * 1000L / (rate * 2)
-                            playedUntil = maxOf(playedUntil, SystemClock.elapsedRealtime()) + ms
+                        if (waitingSince == 0L && now >= playedUntil && waiting.isEmpty()) {
+                            // The track is idle: a line is starting (or resuming after a dry spell). Hold its first
+                            // chunks a moment so a late one never leaves a hole.
+                            waitingSince = now
+                            waitingFor = if (now >= playedUntil + 300) PREBUFFER_MS else RESUME_MS
                         }
+                        if (waitingSince != 0L) {
+                            waiting.add(chunk)
+                            waitingBytes += chunk.size
+                            if (waitingBytes >= waitingFor * bytesPerMs || now - waitingSince >= PREBUFFER_MAX_MS) release()
+                            continue
+                        }
+                        write(chunk)
                         continue
                     }
-                    if (speaking && !responseOpen && SystemClock.elapsedRealtime() >= playedUntil + 120) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (waitingSince != 0L && (now - waitingSince >= PREBUFFER_MAX_MS || !responseOpen)) {
+                        release()  // a short line ("Ji."), or the line is over: what is in hand plays now
+                    }
+                    if (speaking && !responseOpen && waiting.isEmpty() && now >= playedUntil + 120) {
                         speaking = false
                         emit("speaking", JSONObject().put("on", false))
                     }

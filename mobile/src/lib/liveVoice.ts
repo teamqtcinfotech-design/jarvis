@@ -41,6 +41,9 @@ export interface LineHooks {
   onSaid: (text: string) => void;
   /** A card the relay sends for the app to show (GPT-Live line, 30 Nov 2026): the brain's view for a lookup. */
   onCard?: (view: unknown, label: string) => void;
+  /** A note from the relay for the app (1 Dec 2026): `superseded` with the call id of a sentence he went on with
+   *  (the brain run for it is taken back; the whole sentence follows as a new tool call). */
+  onNote?: (note: Record<string, unknown>) => void;
   /** The model filled a form: run it on the server and resolve to the tool output (JSON text with "say"). `utterance`
    *  is the id of the sentence the line committed for it (one per sentence; the server reads a repeat as one turn). */
   onTool: (callId: string, name: string, args: Record<string, unknown>, utterance: string) => Promise<string>;
@@ -160,6 +163,9 @@ function handle(e: LiveEvent) {
     }
     case 'card':
       if (d.view) h.onCard?.(d.view, String(d.label || ''));
+      break;
+    case 'note':
+      h.onNote?.(d);
       break;
     case 'listening':
       h.onListening(!!d.on);

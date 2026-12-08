@@ -82,6 +82,7 @@ urlpatterns = [
     path("assistant/turn/", views.ConversationTurnView.as_view()),
     path("assistant/live/session/", views.LiveSessionView.as_view()),
     path("assistant/live/tool/", views.LiveToolView.as_view()),
+    path("assistant/live/cancel/", views.LiveCancelView.as_view()),
     path("assistant/focus/", views.FocusView.as_view()),
     path("assistant/live/usage/", views.LiveUsageView.as_view()),
     path("assistant/briefing/", views.BriefingView.as_view()),

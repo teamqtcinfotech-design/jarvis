@@ -39,6 +39,9 @@ export interface SessionUser {
   phone?: string;
   /** This phone's sign-in (session) on the server: the one row "Devices" marks as this phone. */
   session_id?: string | null;
+  /** What this server offers: live = a live voice line (false on a server without one: the phone's own recogniser
+   *  hears then, with no retries of the line first). */
+  features?: { ai?: boolean; live?: boolean };
 }
 
 export interface TaskItem {

@@ -25,6 +25,29 @@ def _text(text: str, annotations: list | None = None) -> dict:
 
 @override_settings(OPENAI_API_KEY="sk-test", JARVIS_AI_PROVIDER="openai", JARVIS_AI_ENABLED=True, OPENAI_BASE_URL="https://api.openai.com/v1")
 class GptBrainTests(SimpleTestCase):
+    def test_the_cache_key_of_the_context_and_the_service_tier_ride_on_the_call(self):
+        # 3 Dec 2026: one prompt cache key per person for the act brain (every turn of the day to the cached prefix),
+        # and OpenAI's Fast mode when the server asks for it; neither when not.
+        bodies: list[dict] = []
+
+        def send(url, body, timeout):
+            bodies.append(body)
+            return _reply(url, [_text("ji")])
+
+        with mock.patch("core.gpt._send", side_effect=send):
+            gpt.client(5).messages.create(model="gpt-6.2-sol", messages=[{"role": "user", "content": "hi"}])
+            token = gpt.CACHE_KEY.set("jarvis-act-7")
+            try:
+                with override_settings(OPENAI_SERVICE_TIER="fast"):
+                    gpt.client(5).messages.create(model="gpt-6.2-sol", messages=[{"role": "user", "content": "hi"}])
+            finally:
+                gpt.CACHE_KEY.reset(token)
+            gpt.client(5).messages.create(model="gpt-6.2-sol", messages=[{"role": "user", "content": "hi"}])
+        self.assertNotIn("prompt_cache_key", bodies[0])
+        self.assertNotIn("service_tier", bodies[0])
+        self.assertEqual((bodies[1]["prompt_cache_key"], bodies[1]["service_tier"], bodies[1]["prompt_cache_retention"]), ("jarvis-act-7", "fast", "24h"))
+        self.assertNotIn("prompt_cache_key", bodies[2])  # the context was reset: the next call carries none
+
     def test_the_brain_call_is_carried_in_openais_shape_and_comes_back_in_anthropics(self):
         sent: dict = {}
 

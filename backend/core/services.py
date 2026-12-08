@@ -3836,10 +3836,13 @@ def resolve_person(user: User, name: str) -> dict:
     if len(matches) > 1:
         return {"status": "ambiguous", "who": "", "suggestions": [],
                 "options": [f"{m.name} from {m.department}" for m in matches[:3]]}
+    from . import evidence  # noqa: PLC0415 — evidence builds on this module
+
     contacts = list(Contact.objects.filter(owner=user)[:CONTACT_LIMIT])
     for c in contacts:
         cn = norm_person(c.name)
-        if cn and (cn == key or key in cn.split() or cn in key.split() or cn in key):
+        # By the letters, or by how the name sounds in either script (1 Dec 2026: "आकाश" is the contact "Aakash").
+        if cn and (cn == key or key in cn.split() or cn in key.split() or cn in key or evidence.names_match(name, c.name)):
             return {**known, "who": f"{c.name}{' – ' + c.note if c.note else ''}"}
     # Already in his own diary ("Meeting with Sharma ji" exists): he clearly knows who that is.
     dash = dashboard(user)

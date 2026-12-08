@@ -12,7 +12,12 @@ module.exports = {
       name: 'jarvis-api',
       cwd: APP,
       script: `${APP}/.venv/bin/gunicorn`,
-      args: `jarvis.wsgi:application --bind 127.0.0.1:${PORT} --workers 3 --timeout 90 --access-logfile - --error-logfile -`,
+      // One worker process with threads (3 Dec 2026), not three processes: the act brain keeps per-process state that
+      // every request of a phone must see (the sentence being read, its cancel, the dedupe of a repeated sentence, the
+      // evidence warmed while he talks, the one-turn-at-a-time lock); split over three processes, the same sentence
+      // could run twice and a cancel could miss. Eight threads carry the few phones; a brain turn waits on OpenAI, not
+      // on the CPU.
+      args: `jarvis.wsgi:application --bind 127.0.0.1:${PORT} --workers 1 --threads 8 --worker-class gthread --timeout 90 --access-logfile - --error-logfile -`,
       interpreter: 'none',
       uid: 'jarvis', // runs as an unprivileged user, not root
       gid: 'jarvis',

@@ -175,6 +175,27 @@ class AnswerPathTests(BaseCase):
         one = ask.run_lookup(f, "item", {"id": str(self.sharma.id)})
         self.assertEqual((one["title"], one["scope"]), ("Meeting with Sharma ji", "private"))
 
+    def test_a_saved_contact_is_found_in_either_script_with_the_number(self):
+        # 1 Dec 2026: "Aakash ka number" on live came back with no number. Contact names are encrypted at rest, so the
+        # old database filter (name contains "Aakash") compared against scrambled text and never matched; and the
+        # transcript writes names in Devanagari ("आकाश") while the contact is saved in Latin letters.
+        services.add_contact(self.md, "Aakash", "designer", "70561 23456")
+        services.add_contact(self.md, "Mehta ji", "Tour & Travels")
+        f = ask._Facts(self.md, True)
+        for said in ("आकाश", "Aakash", "akash", "Aakash ji"):
+            person = ask.run_lookup(f, "person", {"name": said})
+            self.assertEqual([(c["name"], c["number"]) for c in person["contacts"]], [("Aakash", "+91 70561 23456")], said)
+            self.assertNotIn("note", person, said)
+        self.assertEqual(f.person_named, "Aakash")
+        mehta = ask.run_lookup(f, "person", {"name": "मेहता जी"})["contacts"]
+        self.assertEqual((mehta[0]["name"], mehta[0]["number"]), ("Mehta ji", ""))
+        self.assertIn("no number saved", mehta[0]["note"])
+        found = ask.run_lookup(f, "search", {"words": "आकाश"})
+        self.assertEqual([c["number"] for c in found["contacts"]], ["+91 70561 23456"])
+        # Nobody else's contact, and a stranger is still a stranger.
+        self.assertEqual(ask.run_lookup(ask._Facts(self.pa, True), "person", {"name": "Aakash"})["contacts"], [])
+        self.assertIn("nobody by that name", ask.run_lookup(f, "person", {"name": "Zubin"})["note"])
+
     def test_the_locked_phone_keeps_personal_items_out_of_the_facts(self):
         f = ask._Facts(self.md, False)
         nxt = ask.run_lookup(f, "next_up", {"count": 5})

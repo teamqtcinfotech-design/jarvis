@@ -80,6 +80,51 @@ class ActPathTests(BaseCase):
         self.assertEqual(r.status_code, 200, r.content)
         return r.json()
 
+    def test_a_line_that_claims_a_change_no_tool_made_is_replaced_by_the_honest_one(self):
+        # 3 Dec 2026: "मैंने गलती से आकाश वाला 'हाय' अमन को भी भेज दिया" with no send in the turn. The order asked for a change,
+        # nothing changed: the line says so, and never the claim.
+        model = _FakeModel({"say": "ठीक है, Aman को WhatsApp भेज दिया।", "about": []})
+        d = self.say("Aman ko WhatsApp bhej do ki aa jao", model)
+        self.assertEqual(d["reply_hi"], f"{services.address_hi_of(self.md)}, यह नहीं हो पाया, कुछ बदला नहीं है। फिर से बोलिए।")
+        self.assertFalse(d["booked"])
+        # A question's answer with the same words is not touched: nothing was asked to change.
+        model = _FakeModel({"say": "हाँ, 11 बजे भेज दिया था।", "about": []})
+        d = self.say("kya Aman ko message bhej diya tha?", model)
+        self.assertEqual(d["reply_hi"], "हाँ, 11 बजे भेज दिया था।")
+        # A change that was made keeps its line.
+        sid = str(self.sharma.id)
+        model = _FakeModel([("edit_item", {"id": sid, "title": "GST review", "said_if_done": "कर दिया: GST review।"})])
+        d = self.say("Sharma ji wali meeting ka naam GST review kar do", model)
+        self.assertEqual(d["reply_hi"], "कर दिया: GST review।")
+        # A yes in other words to what was asked may restate what the last turn did: not a claim (3 Dec 2026, 15:04).
+        model = _FakeModel({"say": "निक्की, गौरी, मानसी और काजल को एक-एक टास्क भेज दिया है।", "about": []})
+        d = self.say("haan, theek hai, bhej do", model)
+        self.assertEqual(d["reply_hi"], "निक्की, गौरी, मानसी और काजल को एक-एक टास्क भेज दिया है।")
+
+    def test_a_question_asked_again_in_other_words_is_answered_at_once(self):
+        # 3 Dec 2026: the same answer within ten minutes, no model round; a write empties the memory.
+        act._answers.clear()  # noqa: SLF001
+        model = _FakeModel({"say": "आपके कुल 7,026 पार्टनर्स हैं।", "about": []})
+        d = self.say("mere total partners kitne hain", model)
+        self.assertEqual((d["reply_hi"], len(model.requests)), ("आपके कुल 7,026 पार्टनर्स हैं।", 1))
+        never = mock.Mock(side_effect=AssertionError("the model must not be asked again"))
+        never.messages = never
+        d = self.say("कितने पार्टनर्स हैं", never)
+        self.assertEqual((d["reply_hi"], d.get("repeat"), d["transcript"]), ("आपके कुल 7,026 पार्टनर्स हैं।", True, "कितने पार्टनर्स हैं"))
+        d = self.say("partners kitne hai bhai", never)
+        self.assertTrue(d.get("repeat"))
+        row = BrainThread.objects.get(user=self.md, day=tu.today_local())
+        self.assertIn("<said>कितने पार्टनर्स हैं</said>", row.messages_json)  # the thread knows it was asked again
+        # a different question is not a repeat; a change forgets the answers
+        model = _FakeModel({"say": "789 फ्रेंचाइज़ी हैं।", "about": []})
+        d = self.say("kitni franchise hain", model)
+        self.assertEqual((d["reply_hi"], d.get("repeat")), ("789 फ्रेंचाइज़ी हैं।", None))
+        sid = str(self.sharma.id)
+        self.say("Sharma ji wali meeting ka naam GST review kar do", _FakeModel([("edit_item", {"id": sid, "title": "GST review", "said_if_done": "कर दिया।"})]))
+        model = _FakeModel({"say": "आपके कुल 7,026 पार्टनर्स हैं।", "about": []})
+        d = self.say("kitne partners hain", model)
+        self.assertEqual((d.get("repeat"), len(model.requests)), (None, 1))
+
     def test_a_rename_is_done_at_once_and_the_thread_carries_it_to_the_next_turn(self):
         sid = str(self.sharma.id)
         model = _FakeModel([("edit_item", {"id": sid, "title": "Test GST review"})],
@@ -128,6 +173,77 @@ class ActPathTests(BaseCase):
         self.assertIn('fetched_for="kal, sharma"', turn)
         self.assertIn("Meeting with Sharma ji", turn)
         self.assertEqual(len(model2.requests), 1)
+
+    def test_a_plain_question_goes_to_the_everyday_model_and_a_change_to_the_strong_one(self):
+        # 1 Dec 2026, his go: Sol for read-only questions, Astra kept for actions; a doubt goes the strong way.
+        with override_settings(JARVIS_AI_ACT_READ_MODEL="claude-haiku-5-5"):
+            model = _FakeModel({"say": "Do.", "about": []})
+            d = self.say("kal kitni meetings hain", model)
+            self.assertEqual((d["model"], model.requests[0]["model"]), ("claude-haiku-5-5", "claude-haiku-5-5"))
+            self.assertIn('{"escalate": true}', model.requests[0]["system"][0]["text"])  # unsure, it hands the turn to the strong model
+            for said in ("Sharma ji wali meeting 11 baje kar do", "kal 4 baje Sharma ji ke saath meeting", "Nikki ko bolo kal kitne kaam hain", "haan"):
+                model = _FakeModel({"say": "Ji.", "about": []})
+                self.say(said, model)
+                self.assertEqual(model.requests[0]["model"], "claude-sonnet-5-5", said)
+        for said, want in (("Nikki ke paas kitne kaam hain", True), ("aaj kya hai?", True), ("आकाश का नंबर क्या है", True), ("Sharma ji wali kab hai", True),
+                           ("main kab free hoon", True), ("what do I have today", True), ("mere staff mein kitne log hain", True),
+                           ("Sharma ji wali 4 baje kar do", False), ("kal 4 baje meeting", False), ("Nikki ko bolo kitne kaam hain", False),
+                           ("nahi", False), ("Mehta ji ka number 98765 43210 hai", False), ("मेहता जी वाली हटा दो", False), ("", False)):
+            self.assertEqual(act.reads_only(said), want, said)
+
+    def test_a_question_gets_one_lookup_round_and_then_answers_from_what_it_has(self):
+        model = _FakeModel([("diary", {"day": "today"})], lambda r: {"say": "Aaj do meetings hain.", "about": []})
+        d = self.say("aaj kitni meetings hain", model)
+        self.assertEqual((d["spoken_reply"], len(model.requests)), ("Aaj do meetings hain.", 2))
+        self.assertEqual(model.requests[1]["tool_choice"], {"type": "none"})            # the second round answers, no more lookups
+        self.assertIn("No more lookups this turn", json.dumps(model.requests[1]["messages"][-1], ensure_ascii=False))
+        # A change keeps its rounds.
+        sid = str(self.sharma.id)
+        model = _FakeModel([("diary", {"day": "tomorrow"})], [("move_item", {"id": sid, "time": "11:00"})], lambda r: {"say": "Done.", "about": [sid]})
+        d = self.say("Sharma ji wali meeting ko kal 11 baje kar do", model)
+        self.assertEqual((d["spoken_reply"], len(model.requests)), ("Done.", 3))
+        self.assertNotIn("tool_choice", model.requests[1])
+
+    def test_a_sentence_the_phone_takes_back_stops_before_its_tools_run(self):
+        # 1 Dec 2026: he went on talking after the pause that sent the sentence; the relay withdraws it (the phone posts
+        # /live/cancel/) and sends the whole sentence as the next turn.
+        sid = str(self.sharma.id)
+
+        def thinking(_results):
+            r = self.md_client.post("/api/v1/assistant/live/cancel/", {}, format="json")  # lands while the model is still thinking
+            self.assertEqual((r.status_code, r.json()["stopped"]), (200, True))
+            return [("edit_item", {"id": sid, "title": "Half a sentence"})]
+
+        model = _FakeModel(thinking, {"say": "Done.", "about": [sid]})
+        d = self.say("Sharma ji wali meeting ka naam", model)
+        self.sharma.refresh_from_db()
+        self.assertEqual(self.sharma.title, "Meeting with Sharma ji")                      # nothing was changed
+        self.assertEqual((d["silent"], d["cancelled"], d["spoken_reply"], len(model.requests)), (True, True, "", 1))
+        self.assertFalse(BrainThread.objects.filter(user=self.md, turns__gt=0).exists())  # and no trace in the thread
+        # The whole sentence follows as a turn of its own (never the withdrawn one's answer, though it starts the same).
+        model2 = _FakeModel([("edit_item", {"id": sid, "title": "Budget review", "said_if_done": "Done: Budget review."})])
+        d = self.say("Sharma ji wali meeting ka naam Budget review rakh do", model2)
+        self.sharma.refresh_from_db()
+        self.assertEqual((self.sharma.title, d["spoken_reply"], d.get("cancelled")), ("Budget review", "Done: Budget review.", None))
+        # A cancel after a change was made is refused: the change stands and its line is said.
+        def late(_results):
+            act.cancel(self.md)
+            return {"say": "Renamed to GST.", "about": [sid]}
+
+        model3 = _FakeModel([("edit_item", {"id": sid, "title": "GST"})], late)
+        d = self.say("isko GST naam do", model3)
+        self.sharma.refresh_from_db()
+        self.assertEqual((self.sharma.title, d["spoken_reply"]), ("GST", "Renamed to GST."))
+
+    def test_a_saved_contacts_number_rides_with_the_sentence(self):
+        # 1 Dec 2026: "Aakash ka number" (a saved contact, named in Devanagari by the transcript) found nothing on live.
+        services.add_contact(self.md, "Aakash", "designer", "70561 23456")
+        model = _FakeModel({"say": "आकाश का नंबर +91 70561 23456 है।", "about": []})
+        d = self.say("आकाश का नंबर क्या है", model)
+        self.assertEqual((d["speak_text"], len(model.requests)), ("आकाश का नंबर +91 70561 23456 है।", 1))
+        turn = model.requests[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn('fetched_for="Aakash"', turn)
+        self.assertIn("+91 70561 23456", turn)
         # Nothing named: nothing fetched, nothing added.
         model3 = _FakeModel({"say_en": "Ji.", "say_hi": "जी।", "about": []})
         self.say("theek hai", model3)
@@ -362,7 +478,8 @@ class ActPathTests(BaseCase):
         from core.models import BrainRefs  # noqa: PLC0415
         today = tu.today_local()
         yesterday, tomorrow = (today - timedelta(days=1)).isoformat(), (today + timedelta(days=1)).isoformat()
-        model = _FakeModel({"say_en": "Kal 3 meetings hui thi.", "say_hi": "", "about": []})
+        # (40, never 3: on the 4th of a month "3" is yesterday's date number and the line would count as naming the day)
+        model = _FakeModel({"say_en": "Kal 40 meetings hui thi.", "say_hi": "", "about": []})
         with self.assertLogs("jarvis.act", level="WARNING") as logs:
             self.say("kal ki meetings kaisi rahi", model)
         turn = model.requests[0]["messages"][0]["content"][0]["text"]
@@ -621,12 +738,17 @@ class ActPathTests(BaseCase):
         self.say("how are you", model)
         self.assertIn('{"escalate": true}', model.requests[0]["system"][0]["text"])
         model2 = _FakeModel({"say_en": "Ji Sir, boliye.", "say_hi": "जी सर, बोलिए।", "about": []})
-        with override_settings(JARVIS_AI_ACT_STRONG_MODEL="claude-sonnet-5-5"):
+        with override_settings(JARVIS_AI_ACT_STRONG_MODEL="claude-sonnet-5-5", JARVIS_AI_ACT_READ_MODEL="claude-sonnet-5-5"):
             d = self.say("kaise ho", model2)  # other words: the same sentence a moment later would be taken as the line's repeat
         text = model2.requests[0]["system"][0]["text"]
         self.assertNotIn("escalate", text)
         self.assertIn("never hand over", text)
         self.assertEqual(d["spoken_reply"], "Ji Sir, boliye.")
+        # A question read by its own everyday model (1 Dec 2026) keeps the hand-over to the strong one.
+        model3 = _FakeModel({"say": "Ji.", "about": []})
+        with override_settings(JARVIS_AI_ACT_STRONG_MODEL="claude-sonnet-5-5", JARVIS_AI_ACT_READ_MODEL="claude-haiku-5-5"):
+            self.say("aaj kitni meetings hain", model3)
+        self.assertIn('{"escalate": true}', model3.requests[0]["system"][0]["text"])
 
     def test_past_the_time_budget_the_model_answers_from_what_it_has(self):
         # His test, 28 Nov 2026: "Ankur Sir ke tasks kab diye gaye the" ran six rounds and 45-68 s through panel report

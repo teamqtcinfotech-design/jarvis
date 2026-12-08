@@ -14,6 +14,7 @@ way forward for text-to-speech (its plain speech models retire on 6 January 2027
 Only this module talks to api.openai.com. The key never leaves the server.
 """
 import base64
+import contextvars
 import json
 import logging
 import struct
@@ -27,6 +28,10 @@ from django.conf import settings
 log = logging.getLogger("jarvis.gpt")
 
 LAST = {"at": None, "latency_ms": None, "model": "", "cached_tokens": 0, "error": ""}
+# The prompt cache key for the calls made in this context (3 Dec 2026): one per person for the act brain, so OpenAI
+# routes every turn of a day's thread to the machine that already holds its prefix (the prompt, the tools, the
+# memory, the thread so far). Set by the caller (core/act.py), "" = none.
+CACHE_KEY: contextvars.ContextVar[str] = contextvars.ContextVar("gpt_cache_key", default="")
 
 # How much room the model gets for its own thinking on top of the words asked for: OpenAI counts both against
 # max_output_tokens, the brain modules ask for the words alone (Anthropic's max_tokens).
@@ -338,7 +343,10 @@ class _Messages:
         body: dict = {"model": model, "input": _input_items(messages), "store": False, "prompt_cache_retention": "24h",
                       "max_output_tokens": int(max_tokens or 1024) + REASONING_ROOM}
         if getattr(settings, "OPENAI_SERVICE_TIER", ""):
-            body["service_tier"] = settings.OPENAI_SERVICE_TIER  # "priority": faster, steadier processing at a higher price
+            body["service_tier"] = settings.OPENAI_SERVICE_TIER  # "fast" (was "priority"): quicker, steadier processing at twice the price
+        cache_key = CACHE_KEY.get()
+        if cache_key:
+            body["prompt_cache_key"] = cache_key[:64]
         instructions = _instructions(system)
         if instructions:
             body["instructions"] = instructions

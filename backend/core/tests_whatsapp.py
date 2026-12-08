@@ -84,6 +84,10 @@ class WhatsAppTests(BaseCase):
         # A saved contact is a name and a note, no number.
         services.add_contact(self.md, "Sharma ji", "the CA")
         self.assertEqual(whatsapp.number_for(self.md, "Sharma ji"), ("", "Sharma ji (contact)"))
+        # A contact with a number, named in Devanagari by the transcript (1 Dec 2026: "आकाश" never met "Aakash").
+        services.add_contact(self.md, "Aakash", "designer", "70561 23456")
+        self.assertEqual(whatsapp.number_for(self.md, "आकाश"), ("917056123456", "Aakash (contact)"))
+        self.assertEqual(whatsapp.number_for(self.md, "Akash ji"), ("917056123456", "Aakash (contact)"))
         # A stranger.
         self.assertEqual(whatsapp.number_for(self.md, "Zubin"), ("", ""))
         # Two Nikkis: asked, never guessed.
@@ -153,6 +157,23 @@ class WhatsAppTests(BaseCase):
         with mock.patch("core.whatsapp._request", return_value=SENT_OK):
             past = whatsapp.schedule(NIKKI, "Abhi", timezone.now() - timedelta(minutes=5), user=self.md)
         self.assertEqual(past.status, "SENT")
+
+    def test_two_senders_never_send_one_message_twice(self):
+        # 3 Dec 2026: the worker and the server's own sender thread may both find a due row; the claim decides.
+        at = timezone.now() + timedelta(minutes=5)
+        row = whatsapp.schedule(NIKKI, "Report bhej do", at, user=self.md, about="Nikki")
+        stale = WhatsAppMessage.objects.get(id=row.id)  # the other sender's copy, read before the first try
+        with mock.patch("core.whatsapp._request", return_value=SENT_OK) as req:
+            whatsapp._attempt(row, at)  # noqa: SLF001
+            whatsapp._attempt(stale, at)  # noqa: SLF001
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual((row.status, row.attempts), ("SENT", 1))
+        self.assertEqual((stale.status, stale.attempts), ("SENT", 1))  # refreshed, not sent again
+        # The server's sender thread is off in tests (settings), and a held text asks for it.
+        self.assertFalse(whatsapp.ensure_sender())
+        with mock.patch("core.whatsapp.ensure_sender") as up:
+            whatsapp.schedule(NIKKI, "Later", timezone.now() + timedelta(hours=1), user=self.md)
+        up.assert_called_once()
 
     def test_a_503_is_tried_again_a_minute_later_and_three_slips_fail_for_good(self):
         down = whatsapp.WhatsAppError(503, "Engine temporarily unavailable", retryable=True)
@@ -256,7 +277,8 @@ class WhatsAppTests(BaseCase):
             ("reminderpush.run", 0), ("ringing.run", {"rung": 0, "stopped": 0, "given_up": 0}), ("recurrence.run", 0),
             ("followups.run", 0), ("followups.free_time", 0), ("dispatcher.dispatch_due", 0), ("sync.pull_all", 0),
             ("sync.ensure_directory", None), ("services.settle_pending_requests", 0), ("services.cleanup_alerts", 0),
-            ("memory.enabled", False))]
+            ("memory.enabled", False),
+            ("close_old_connections", None))]  # inside the test's transaction the real one closes the connection for the next test
         for p in quiet:
             p.start()
             self.addCleanup(p.stop)
@@ -322,7 +344,9 @@ class WhatsAppToolTests(BaseCase):
         model = _FakeModel([("send_whatsapp", {"to": "Nikki", "text": "Kal 10 baje aa jana"})], line)
         with mock.patch("core.whatsapp._request", return_value=SENT_OK) as req:
             d = self.say("Nikki ko WhatsApp karo ki kal 10 baje aa jaye", model)
-        self.assertEqual((d["spoken_reply"], d["booked"], d["engine"]), ("Nikki ko WhatsApp kar diya.", True, "act"))
+        # The line is the server's, said in the same round (3 Dec 2026): the model is not asked again to word it.
+        self.assertEqual((d["spoken_reply"], d["reply_hi"], d["booked"], d["engine"]), ("Sent to Nikki on WhatsApp.", "Nikki को WhatsApp भेज दिया।", True, "act"))
+        self.assertEqual(len(model.requests), 1)
         self.assertFalse(d["undo"])  # sent: nothing to take back
         row = WhatsAppMessage.objects.get()
         self.assertEqual((row.to_number, row.text, row.status, row.created_by, row.to_name), (NIKKI, "Kal 10 baje aa jana", "SENT", self.md, "Nikki"))
@@ -346,6 +370,9 @@ class WhatsAppToolTests(BaseCase):
         row = WhatsAppMessage.objects.get()
         self.assertEqual((row.status, tu.to_local(row.send_at).strftime("%Y-%m-%d %H:%M")), ("QUEUED", f"{day} 09:00"))
         self.assertTrue(d["booked"] and d["undo"])
+        # The held text's line is the server's, with the moment in it (3 Dec 2026): one round, no "pushti" from the model.
+        self.assertEqual((d["spoken_reply"], d["reply_hi"]), ("I'll WhatsApp Nikki tomorrow at 9 AM.", "Nikki को कल 9 बजे WhatsApp भेज दूँगा।"))
+        self.assertEqual(len(model.requests), 1)
         d = self.say("undo", _FakeModel([("undo", {})], lambda r: {"say_en": r["t1_0"]["said"], "say_hi": "", "about": []}))
         row.refresh_from_db()
         self.assertEqual(row.status, "CANCELLED")
@@ -365,7 +392,7 @@ class WhatsAppToolTests(BaseCase):
                            lambda r: {"say_en": "Bhej diya.", "say_hi": "", "about": []} if r["t1_0"]["status"] == "sent" else {"say_en": "?", "say_hi": "", "about": []})
         with mock.patch("core.whatsapp._request", return_value=SENT_OK):
             d = self.say("Nikki ko WhatsApp karo hello", model)
-        self.assertEqual((d["spoken_reply"], WhatsAppMessage.objects.get().status), ("Bhej diya.", "SENT"))
+        self.assertEqual((d["spoken_reply"], WhatsAppMessage.objects.get().status), ("Sent to Nikki on WhatsApp.", "SENT"))
 
     def test_no_number_is_a_plain_fact_and_a_number_said_outright_works(self):
         def line(results):
@@ -385,7 +412,7 @@ class WhatsAppToolTests(BaseCase):
                            lambda r: {"say_en": f"{r['t1_0']['to']} pe bhej diya.", "say_hi": "", "about": []})
         with mock.patch("core.whatsapp._request", return_value=SENT_OK):
             d = self.say("98765 43211 pe WhatsApp bhejo hello", model)
-        self.assertEqual((d["spoken_reply"], WhatsAppMessage.objects.get().to_number), ("+91 98765 43211 pe bhej diya.", "919876543211"))
+        self.assertEqual((d["spoken_reply"], WhatsAppMessage.objects.get().to_number), ("Sent to +91 98765 43211 on WhatsApp.", "919876543211"))
 
     def test_the_apis_refusal_reaches_the_brain_as_the_fact_it_is(self):
         def line(results):

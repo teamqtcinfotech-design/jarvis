@@ -73,9 +73,14 @@ async function storeTokens(access: string, refresh?: string) {
   }
 }
 
-async function rawFetch(path: string, init: RequestInit & { timeoutMs?: number }) {
+async function rawFetch(path: string, init: RequestInit & { timeoutMs?: number; cancel?: AbortSignal }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), init.timeoutMs ?? 20000);
+  // The caller may take the request back (a sentence withdrawn while the brain reads it, 1 Dec 2026).
+  if (init.cancel) {
+    if (init.cancel.aborted) controller.abort();
+    else init.cancel.addEventListener('abort', () => controller.abort(), { once: true });
+  }
   try {
     return await fetch(`${serverUrl}/api/v1${path}`, { ...init, signal: controller.signal });
   } catch (e: any) {
@@ -205,6 +210,8 @@ export interface ApiOptions {
   body?: unknown;
   idempotencyKey?: string;
   timeoutMs?: number;
+  /** Aborting this takes the request back (the caller no longer wants the answer). */
+  cancel?: AbortSignal;
 }
 
 export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise<{ status: number; data: T }> {
@@ -217,6 +224,7 @@ export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       timeoutMs: opts.timeoutMs,
+      cancel: opts.cancel,
     });
   };
   let res = await doFetch();

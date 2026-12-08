@@ -2,6 +2,7 @@
 import json
 from datetime import datetime, time, timedelta
 
+from django.core.cache import cache
 from django.db import IntegrityError, connection
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
@@ -29,6 +30,8 @@ class BaseCase(TestCase):
     at the live panel must never make the suite read, or write, real records)."""
     def setUp(self):
         act._recent.clear()  # noqa: SLF001 — the brain's "same sentence again" memory must not cross tests (user ids repeat)
+        act._answers.clear()  # noqa: SLF001 — nor its "asked again in other words" memory (3 Dec 2026)
+        cache.clear()  # the request throttles count per user id across tests (1 Dec 2026: a fast run hit 40/min with a 429)
         self.md = User.objects.create_user("md", password="md-pass-12345", role=User.Role.MD, display_name="Sir")
         self.pa = User.objects.create_user("pa", password="pa-pass-12345", role=User.Role.PA, display_name="Priya")
         TaskPanelLink.objects.create(user=self.md, actor_key="staff_001", grant="mock-grant-md-0123456789abcdef")

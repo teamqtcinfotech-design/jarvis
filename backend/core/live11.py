@@ -18,6 +18,33 @@ WORK over to a backend (client delegation). This relay is that backend's door:
   the same way; the phone's own spoke-as-given check sees the usual response events around it.
 - Live sends no turn events, so the relay makes the phone's turns itself: a quiet after the model's words ends one.
 
+The conversation's phases (3 Dec 2026, his rules: no interruption of any kind, a colleague's words never taken, send
+when I stop, say "rakh deta hoon" at once and tell me when it is done):
+
+    idle ──his words──> hearing ──quiet (adaptive)──> committed ──the line──> speaking ──its sound ends──> idle
+                                                      │ mic open for a short window (his own continuation merges)
+                                                      │ then CLOSED: silence goes up until JARVIS has finished speaking
+                                                      └ a clear order gets a two-word ack at once; the brain works meanwhile
+
+- The quiet that ends his sentence depends on how it ends: a question or an order goes quickly; a sentence cut on a
+  connector ("…aur", "…ko") or a thinking filler ("…soch raha hoon") waits longer (settle_ms).
+- While his sentence is with the brain and while JARVIS speaks, the microphone is closed at the relay: the phone's
+  audio is replaced by digital silence of the same length (the line's clock keeps running, the model hears nothing),
+  so nobody in the room can change or cut the conversation. His own continuation within the window after a hand-over
+  still merges (going_on), and a tap on the orb (response.cancel) cuts the voice and opens the microphone for him.
+- A clear order (a do-word with a time, a day, a person or a thing) gets a two-word ack built from his own verb
+  ("ठीक है, रख देता हूँ।") the moment it goes to the brain; the phone is told (jarvis.note acked) and, when the
+  brain comes back with it done, shows it as a notification with a chime instead of a second spoken line. A clash, a
+  question or a failure is still spoken.
+
+The session's own forms (3 Dec 2026, JARVIS_LIVE11_DELEGATION=responses): OpenAI runs a small backend model inside the
+session (gpt-6.2-sol) with JARVIS's forms, give_work / set_meeting / remind_me / send_whatsapp / save_contact, and a
+hand_over form for everything else. A clear order is then a form filled as the sentence ends, done by the engine here
+(core/orders.run_form), and spoken 2–3 s after he stops; no brain round. The backend's function calls arrive wrapped in
+response.event; the relay runs them and answers with response.item.create + response.create. hand_over (and any form a
+check refuses) goes to the full brain through the phone as before, and the brain's line comes back as the form's answer
+for the voice to say. The microphone rule, the ack and the phases work the same in both modes.
+
 Run: `manage.py live11_server --port 8012`. The phone reaches the laptop's relay over `adb reverse tcp:8012 tcp:8012`.
 """
 import asyncio
@@ -32,7 +59,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import close_old_connections
 
-from . import evidence, gpt, services
+from . import evidence, gpt, lang, services
 
 try:  # Python 3.11 here; audioop goes in 3.13, when the pure loop below stands in
     import audioop
@@ -44,12 +71,34 @@ log = logging.getLogger("jarvis.live11")
 LIVE_URL = "wss://api.openai.com/v1/live/sessions"
 ANSWER_QUIET_MS = 700        # no output transcript for this long: the model's sentence ended, the phone's turn closes…
 AUDIO_QUIET_MS = 400         # …once its sound has stopped too (the transcript runs 2–3 s ahead of the audio)
-HEARD_QUIET_MS = 6000        # his words with no hand-over and no answer from the model for this long are let go (the transcript
-                             # comes in bursts: a 1.5 s gap once split "कल मेरी पहली meeting | कौन सी है" and the brain got the tail)
-SELF_HANDOVER_MS = 1800      # …but before that: a finished sentence the model neither handed over nor answered within this is
-                             # handed to the brain by the relay itself (three long sentences in a row got nothing, 30 Nov 2026;
-                             # his rule: when he stops for a standard moment, the words go, no waiting on the model)
-FINISHED_HANDOVER_MS = 1000  # …and one that sounds finished (a question, an order) goes after this much quiet
+HEARD_QUIET_MS = 30000       # his words are let go only when nothing has happened to them for this long (the relay hands them over
+                             # itself long before that; 6 s once threw away words said while an answer was being read, 1 Dec 2026)
+SELF_HANDOVER_MS = 1700      # a sentence the model neither handed over nor answered within this quiet is handed to the brain by the
+                             # relay itself (three long sentences in a row got nothing, 30 Nov 2026; his rule: when he stops for a
+                             # standard moment, the words go, no waiting on the model)
+FINISHED_HANDOVER_MS = 900   # …one that sounds finished (a question, an order) goes after this much quiet…
+DANGLING_HANDOVER_MS = 2600  # …one cut on a connector ("…aur", "…ko", "…ke baad") waits this long for the rest (3 Dec 2026)…
+THINKING_HANDOVER_MS = 3200  # …and one ending in a thinking filler ("…soch raha hoon", "…ek minute") waits this long
+SOUND_QUIET_MAX_MS = 3500    # the quiet is counted from his last word AND from the last sound in the room (1 Dec 2026: the transcript
+                             # lagged, the sentence went while he could still be heard); sound alone (a fan, the street) never holds a
+                             # sentence longer than this after its last word
+CONTINUE_MS = 3000           # words within this of a hand-over are the same sentence (his rule, 1 Dec 2026: "it starts thinking, then
+                             # also take those words"): that brain run is taken back and the whole sentence goes again. This is the
+                             # window after a sentence that sounded unfinished; a finished one gets CONTINUE_FINISHED_MS. Past the
+                             # window the microphone is closed until JARVIS has spoken (3 Dec 2026: a colleague's words changed the
+                             # conversation while he waited; 6 s let too much in)
+CONTINUE_FINISHED_MS = 2000
+SPEAK_TAIL_MS = 600          # the microphone stays closed this long after the last sound of JARVIS's voice
+CUT_MUTE_MS = 2500           # after a tap cut the line, the rest of that line's sound (still streaming) is dropped for this long
+TAP_WINDOW_MS = 3000         # a tap opens the microphone for him for this long even while the brain works: his words then take
+                             # the running sentence back and go with it (a correction mid-way)
+MIC_CLOSED_MAX_MS = 15000    # the brain taking longer than this: the microphone opens again (his next words wait their turn as a
+                             # new sentence; 3 Dec 2026: a 34 s brain run left him talking to a closed line)
+RESCUE_EXTRA_MS = 2000       # responses mode: the session's backend takes a sentence by itself; the relay's own rescue hand-over waits
+                             # this much longer, so the two never race (3 Dec 2026, 23:11: both took "Aakash ka number" and it was said twice)
+SAME_SENTENCE_S = 25         # a hand_over from the backend for words the relay handed over this recently is the same sentence
+HOLD_LINE_MAX_MS = 25000     # a line of the app's own (a reminder, the count of what came) waits while he talks or his sentence is with
+                             # the brain (his rule, 1 Dec 2026: no interruption of any kind mid-conversation), at most this long
 WARM_EVERY_S = 1.0           # while he talks, the words so far go to the server this often (core/evidence.warm): the day's
                              # facts and the lookups they name are ready when the sentence ends
 JOB_SILENT_MS = 8000         # a line the model was told to read but never started: its turn closes so the phone's queue moves on
@@ -79,6 +128,43 @@ Delegate first, and say NOTHING while you do: not "देखता हूँ", n
 You yourself cannot open, show, send, save, remind or do anything: only the backend can. Never say that you are doing or will do something.
 Anything you are given to read exactly, read exactly, in the script it is written in."""
 
+# The backend model's own brief (JARVIS_LIVE11_DELEGATION=responses): the forms, when to hand over, how to word a reply.
+BACKEND_PROMPT = """You are the backend of JARVIS, the personal assistant of {reader}, on his live voice line. You read the transcript of what he just said; the voice says whatever you reply, so reply only with words meant for him. He is addressed as "{address}" ("{address_hi}" in Hindi), at most once, only in a question.
+
+Decide fast, one of three:
+(a) A clear order that is one of the forms: fill the form. Forms: give_work (work for people on the team or the staff), set_meeting (his meeting or call with someone at a time), remind_me (a reminder at a moment), send_whatsapp (a WhatsApp text to one known person, now or at a time), save_contact (a person and their number). Put his time words in when_words exactly as said; never turn them into a date yourself. Fill a form only when every needed field was said or is obvious.
+(b) A simple question the facts below answer (what is today, tomorrow, who is who): answer it yourself in one short sentence.
+(c) hand_over, with the whole sentence: anything that refers back ("usko", "wo wali", "pehle wala", "jo maine kaha tha"), a correction ("nahi, 12 baje"), a yes/no/later to something JARVIS asked, a clash, two things in one breath, work for several people with different timings, anything about earlier today that the facts below do not hold, anything you are not sure of.
+
+Every form and hand_over answers with JSON. When it carries "say": your whole reply is that line, exactly, in full, nothing before or after it. When it carries "ask": your reply is that question. Never say that something was done, sent or saved unless a form's answer says so.
+Your own wording: one short sentence. Hindi in Devanagari when he spoke Hindi or Hinglish (names and app words as they are), Indian English when he spoke English. No "ji" or "okay" openers, no exclamation, never read a list unless asked.
+
+{facts}"""
+
+BACKEND_TOOLS_EXTRA = [
+    {"type": "function", "name": "send_whatsapp", "description": "A WhatsApp text to ONE person JARVIS knows (the team, the staff, his contacts), now, or at the moment said.",
+     "parameters": {"type": "object", "properties": {
+         "to": {"type": "string", "description": "the name as said"},
+         "text": {"type": "string", "description": "the message itself, exactly as he meant it, in the script he would type; nothing added"},
+         "when_words": {"type": "string", "description": "his time words exactly as said ('kal subah 9 baje'), when it is for later; '' when it goes now"}},
+         "required": ["to", "text", "when_words"]}},
+    {"type": "function", "name": "save_contact", "description": "A person for his contact list, with their number when said ('Sharma ji ka number 98765 43210 hai').",
+     "parameters": {"type": "object", "properties": {
+         "name": {"type": "string"}, "phone": {"type": "string", "description": "the number as said; '' when none"},
+         "note": {"type": "string", "description": "who they are, a few words; '' when not said"}},
+         "required": ["name", "phone", "note"]}},
+    {"type": "function", "name": "hand_over", "description": "Everything that is not a clear form or a simple fact: JARVIS's full brain reads the sentence with the whole day in front of it and returns the line to say.",
+     "parameters": {"type": "object", "properties": {"said": {"type": "string", "description": "his whole sentence as heard"}}, "required": ["said"]}},
+]
+
+
+def backend_tools() -> list:
+    """The forms the backend model may fill: the brain's own give_work / set_meeting / remind_me, the two above, hand_over."""
+    from . import livevoice  # noqa: PLC0415
+
+    base = [t for t in livevoice.TOOLS if t.get("type") == "function" and t.get("name") in ("give_work", "set_meeting", "remind_me")]
+    return [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in base] + BACKEND_TOOLS_EXTRA
+
 
 # ----------------------------------------------------------------------------------------------------- pure helpers
 def rms(pcm: bytes) -> float:
@@ -99,19 +185,205 @@ def rms(pcm: bytes) -> float:
 
 def verbatim(text: str) -> str:
     """Have GPT-Live say a line as it is. No tags around the line: wrapped in <say>…</say> (the documented pattern) the
-    voice read the tag itself and a phone number lost its first digit (his test, 30 Nov 2026)."""
-    return ("Read the following line aloud exactly, word for word and digit by digit, in the script it is written in, "
-            f"with nothing before it and nothing after it:\n\n{text}")
+    voice read the tag itself and a phone number lost its first digit (his test, 30 Nov 2026). The cadence is named
+    (3 Dec 2026: Hindi lines came out read, with a gap between words): spoken, flowing, no pause inside a phrase."""
+    return ("Read the following line aloud exactly, word for word, in the script and language it is written in, "
+            "with nothing before it and nothing after it. Say it the way a composed assistant talks, not the way text is "
+            "read: everyday spoken rhythm, the words of a phrase flowing into each other with no gap between them, a short "
+            "breath only at a comma. Numbers and times the way people say them in that language; a phone number digit by "
+            f"digit, in that same language (a Hindi line gets Hindi digits: सात चार शून्य), never switching to English:\n\n{text}")
+
+
+_SILENCE: dict[int, str] = {}
+
+
+def silence_like(audio_b64: str) -> str:
+    """Digital silence of the same length as a microphone chunk (base64), for the moments the microphone is closed."""
+    try:
+        n = len(base64.b64decode(audio_b64))
+    except ValueError:
+        n = 0
+    cached = _SILENCE.get(n)
+    if cached is None:
+        cached = _SILENCE[n] = base64.b64encode(bytes(n)).decode()
+    return cached
+
+
+# ------------------------------------------------------------------------------------- how a sentence ends
+# A sentence cut on a connector: the rest is on its way ("kal subah… meeting laga do").
+_DANGLING = re.compile(
+    r"\b(?:aur|ki|ke|ka|ko|se|me|mein|par|pe|jo|phir|fir|toh|to|ya|mere|meri|mera|uska|uski|usko|isko|iska|iski|wo|woh|ye|yeh|"
+    r"baad|pehle|then|and|or|the|for|with|at|on|in|my|our|to|from)\s*$|"
+    r"(?:और|की|के|का|को|से|में|पर|जो|फिर|तो|या|मेरे|मेरी|मेरा|उसका|उसकी|उसको|इसको|इसका|इसकी|वो|ये|बाद|पहले)\s*$", re.IGNORECASE)
+# A thinking filler at the end: he is still working it out ("…soch raha hoon", "…ek minute", "…umm").
+_THINKING = re.compile(
+    r"(?:\b(?:soch raha hoon|soch raha hu|sochne do|ek minute|ek min|ek second|ek sec|ruko|rukiye|matlab|kya naam|kya bolte hain|"
+    r"wait|hold on|one sec|one second|one minute|let me think|hmm+|umm+|uh+|aa+h|er+m|kya hai)\s*|"
+    r"(?:सोच रहा हूँ|सोच रहा हूं|सोचने दो|एक मिनट|एक सेकंड|रुको|रुकिए|मतलब|क्या नाम|क्या बोलते हैं|क्या है)\s*)$", re.IGNORECASE)
+
+
+# Small talk and fillers never reach the brain (3 Dec 2026: "Hello JARVIS" cost a 5.7 s brain round that said nothing,
+# "बढ़िया" an 8.5 s one, with the microphone closed meanwhile). A greeting the model stays quiet on gets "जी सर?" from
+# the relay itself; a filler is simply settled. A yes/no is never a filler: it may answer a question JARVIS asked.
+_SMALL_TALK = re.compile(
+    r"^(?:(?:hi+|hii+|hello+|hey+|helo|namaste|namaskar|namastey|good\s*(?:morning|afternoon|evening|night)|kaise ho|kaise hain|kaisa hai|"
+    r"how are you|how r u|नमस्ते|नमस्कार|हेलो|हैलो|हाय|कैसे हो|कैसे हैं|गुड मॉर्निंग|गुड इवनिंग)[\s,!.?।]*(?:sir|jarvis|ji|bhai|सर|जार्विस|जी)?[\s,!.?।]*){1,3}$",
+    re.IGNORECASE)
+_FILLER = re.compile(
+    r"^(?:(?:badhiya|badiya|theek hai|thik hai|thik h|ok|okay|okey|thank you|thanks|thanku|thank u|shukriya|dhanyavad|dhanyawad|hmm+|hm+|achha|accha|"
+    r"acha|great|good|nice|perfect|bas|chalo|sahi hai|sahi|बढ़िया|ठीक है|ठीक|धन्यवाद|शुक्रिया|थैंक यू|अच्छा|सही है|सही|बस|चलो|हम्म)"
+    r"[\s,!.।]*(?:sir|jarvis|ji|सर|जार्विस|जी)?[\s,!.।]*){1,3}$", re.IGNORECASE)
+BARGE_ECHO_S = 2.0  # a response.cancel this soon after the relay's own speech_started is the phone's barge-in, not a tap
+
+
+def small_talk(text: str) -> bool:
+    return bool(_SMALL_TALK.match(" ".join((text or "").split())))
+
+
+def filler(text: str) -> bool:
+    return bool(_FILLER.match(" ".join((text or "").split())))
+
+
+def settle_ms(text: str) -> int:
+    """How long a quiet must last before these words go to the brain, by how the sentence ends (3 Dec 2026): a
+    question or an order goes quickly, a connector or a thinking filler at the end means more is coming."""
+    t = text.strip()
+    if not t:
+        return SELF_HANDOVER_MS
+    if _THINKING.search(t):
+        return THINKING_HANDOVER_MS
+    if looks_finished(t):
+        return FINISHED_HANDOVER_MS
+    if _DANGLING.search(t):
+        return DANGLING_HANDOVER_MS
+    return SELF_HANDOVER_MS
+
+
+# ------------------------------------------------------------------------------------------- the ack
+# An order: his own verb decides the ack's verb (the specific ones first, then any do-word: "कर रहा हूँ"). Questions,
+# corrections and answers to JARVIS's questions get no ack: their line is the point. His rule (3 Dec 2026): anything
+# that takes a while (a message, a scheduled message, a contact saved, work given) gets its ack at once, the work goes
+# on in the background, and the result comes as a notification, done or not.
+_WHEN = re.compile(r"\d\s*(?:baje|bje|am|pm|o'?clock)|\b(?:kal|parso|parson|subah|sham|shaam|dopahar|raat|tomorrow|tonight|morning|"
+                   r"evening|afternoon|baad\s+mein?|later|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|"
+                   r"बजे|कल|परसों|सुबह|शाम|दोपहर|रात|बाद\s+में", re.IGNORECASE)
+_SEND = re.compile(r"\b(?:bhej\w*|send|whatsapp|message|msg|text|mail)\b|भेज|व्हाट्सऐप|मैसेज|मेल", re.IGNORECASE)
+_ACK_VERBS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\b(?:yaad\s+dila\w*|remind)\b|याद\s+दिला", re.IGNORECASE), "याद दिला दूँगा"),  # dilana, dila do; remind, not reminder
+    (re.compile(r"\b(?:yaad\s+rakh\w*|remember|note\s+kar\w*|likh\s+(?:lo|do|lena))\b|याद\s+रख|नोट\s+कर|लिख\s+(?:लो|दो)", re.IGNORECASE), "याद रख लूँगा"),
+    (re.compile(r"\b(?:save|add|bacha\w*)\b.*\b(?:number|contact|naam|name|nambar)\b|\b(?:number|contact|nambar)\b.*\b(?:save|add|rakh\w*|daal\w*|likh\w*)\b|"
+                r"(?:नंबर|कॉन्टैक्ट).*(?:सेव|रख|डाल|लिख)|(?:सेव|एड).*(?:नंबर|कॉन्टैक्ट|नाम)", re.IGNORECASE), "save कर रहा हूँ"),
+    (re.compile(r"\bschedule\w*\b|शेड्यूल", re.IGNORECASE), "schedule कर रहा हूँ"),
+    (re.compile(r"\b(?:hata|hatao|cancel|delete|remove|nikal)|हटा|निकाल", re.IGNORECASE), "हटा देता हूँ"),
+    (re.compile(r"\b(?:rakh|rakho|rakhna|rakhdo)|रख", re.IGNORECASE), "रख देता हूँ"),
+    (re.compile(r"\b(?:laga|lagao|lagana|lagado)|लगा", re.IGNORECASE), "लगा देता हूँ"),
+    (re.compile(r"\b(?:daal|daalo|dalo|daalna)|डाल", re.IGNORECASE), "डाल देता हूँ"),
+    (re.compile(r"\b(?:bana|banao|banana|banado)|बना", re.IGNORECASE), "बना देता हूँ"),
+    (re.compile(r"\b(?:bol\s+do|bol\s+dena|bolo|bata\s+do|bata\s+dena|keh\s+do|keh\s+dena|kaho)|बोल\s+दो|बोलो|बता\s+दो|कह\s+दो|कहो", re.IGNORECASE), "बोल देता हूँ"),
+    (re.compile(r"\b(?:de\s+do|de\s+dena|dedo|assign|give|task\s+do|kaam\s+do|task\s+dena|kaam\s+dena|task\s+bhej\w*|kaam\s+bhej\w*)|"
+                r"दे\s+दो|टास्क\s+दो|काम\s+दो|टास्क\s+भेज|काम\s+भेज", re.IGNORECASE), "दे देता हूँ"),
+    (re.compile(r"\b(?:move|shift|reschedule|aage|peeche|badal|change|kar\s+do|kar\s+de|kardo|karde|kar\s+dena|set|add|book|fix|"
+                r"update|complete|done\s+kar|mark)|आगे|पीछे|बदल|कर\s+दो|कर\s+दे|कर\s+देना", re.IGNORECASE), "कर देता हूँ"),
+]
+# Any other do-word: the plain "on it".
+_DO_ANY = re.compile(r"\b(?:karo|kar\s+do|kardo|kar\s+dena|kijiye|karna|kar\s+lo|karlo|do|dena|dijiye|lagao|rakho|bhejo|likho|banao|hatao|dekh\s+lo|"
+                     r"note|save|add|update|cancel|delete|remove|send|set|book|move|shift|assign|remind|remember|complete|mark|create|"
+                     r"make|open|call|message|whatsapp|mail|email|text|forward|share|order|pay|transfer|post|upload|download|print)\b|"
+                     r"करो|कर\s+दो|कर\s+लो|कीजिए|करना|दो|दीजिए|लगाओ|रखो|भेजो|लिखो|बनाओ|हटाओ|देख\s+लो|कॉल|मेल|पोस्ट", re.IGNORECASE)
+_NO_ACK = re.compile(r"\?|\b(?:kya|kab|kaun|kaunsa|kaun\s+sa|kitne|kitna|kahan|kaise|kyun|kyon|batao|bataiye|bata\s+do\s+mujhe|dikhao|sunao|"
+                     r"padho|nahi|nahin|galat|wrong|not|don'?t|mat|haan|yes|no|ok|okay|theek|thik|who|what|when|where|which|how|why|"
+                     r"tell|show|read|list|check|dekho|dekh)\b|क्या|कब|कौन|कितने|कितना|कहाँ|कैसे|क्यों|बताओ|बताइए|दिखाओ|सुनाओ|पढ़ो|नहीं|गलत|मत|हाँ|ठीक",
+                     re.IGNORECASE)
+# "Theek hai, Mansi ko task bhejo…": a lead-in before an order (his habit, seen 3 Dec 2026), not an answer by itself.
+_LEAD = re.compile(r"^(?:(?:ठीक है|theek hai|thik hai|thik h|ok|okay|haan|haan ji|ji|achha|accha|acha|अच्छा|जी|हाँ|हां)[,.\s]+)+", re.IGNORECASE)
+
+
+def ack_for(text: str) -> str:
+    """The short ack for an order, in his own verb ("ठीक है, रख देता हूँ।", "ठीक है, schedule कर रहा हूँ।"), or ""
+    when the sentence is a question, a correction, an answer, or too short to be an order of its own."""
+    t = _LEAD.sub("", " ".join((text or "").split()))
+    if len(t.split()) < 3 or _NO_ACK.search(t):
+        return ""
+    english = not DEVANAGARI.search(t) and lang.detect(t) == "en"
+    verb = ""
+    for pattern, this in _ACK_VERBS:
+        if pattern.search(t):
+            verb = this
+            break
+    if _SEND.search(t) and not verb.startswith(("schedule", "save", "याद")):
+        # A message with a time or a day in it is a scheduled one (his wording: "okay, schedule kar raha hoon")
+        verb = "schedule कर रहा हूँ" if _WHEN.search(t) else "भेज देता हूँ"
+    if not verb and _DO_ANY.search(t):
+        verb = "कर रहा हूँ"
+    if not verb:
+        return ""
+    if english:
+        return "Sure, on it."
+    return f"ठीक है, {verb}।"
+
+
+def backend_facts(user, include_private: bool) -> str:
+    """The facts the backend model answers simple questions from: today and tomorrow in one line each (the lanes'
+    own lines, core/quick.py). Database reads: called off the event loop."""
+    from . import ask, quick  # noqa: PLC0415
+
+    try:
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        today = quick._day_list(f, "aaj", "")[0]  # noqa: SLF001
+        tomorrow = quick._day_list(f, "kal", "")[0]  # noqa: SLF001
+        return f"Facts (as of {f.now:%A %d %B %Y, %H:%M}, India): {today} {tomorrow}"
+    except Exception:  # noqa: BLE001 — the facts are a help, never a reason for the line not to open
+        log.exception("live11: the backend's facts could not be read")
+        return ""
+
+
+def _run_form(user, text: str, name: str, form: dict, include_private: bool):
+    """orders.run_form in a worker thread, the connection closed after."""
+    from . import orders  # noqa: PLC0415
+
+    try:
+        return orders.run_form(user, text, name, form, include_private)
+    except Exception:  # noqa: BLE001 — a form that breaks is a form the brain reads instead
+        log.exception("live11 backend form %s failed", name)
+        return None
+    finally:
+        close_old_connections()
+
+
+def names_line(names: list[str]) -> str:
+    """The people he names, for the model's ears (3 Dec 2026: a name the transcript spells wrong is the biggest single
+    cause of a wrong answer): one line for the session's instructions, at most NAMES_MAX names."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for n in names:
+        n = " ".join(str(n or "").split())[:40]
+        if n and n.casefold() not in seen:
+            seen.add(n.casefold())
+            out.append(n)
+        if len(out) >= NAMES_MAX:
+            break
+    if not out:
+        return ""
+    return "\n\nNames he uses (people around him; hear and transcribe them exactly as spelt here): " + ", ".join(out) + "."
+
+
+NAMES_MAX = 80
+DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 
 
 SAY_PREFIX = "Say this to the user now, exactly as written and nothing else, in the script it is written in: "
 
 
 _FINISHED = re.compile(
-    r"(?:\?|।|\b(?:hai|hain|h|hoga|hogi|honge|tha|the|thi|batao|bataiye|bata do|bolo|boliye|sunao|dikhao|karo|kar do|kar dena|kardo|"
+    r"(?:\?|।|\b(?:hai|hain|hoga|hogi|honge|tha|thi|batao|bataiye|bata do|bolo|boliye|sunao|dikhao|karo|kar do|kar dena|kardo|"
     r"rakh do|rakhdo|bhej do|bhejdo|daal do|lagao|laga do|hata do|likh do|yaad dilana|yaad rakhna|chahiye|kya|kab|kaun|kaunsa|kaun sa|kitne|kitna|"
-    r"please|now|today|tomorrow|है|हैं|हूँ|हो|था|थे|थी|होगा|होगी|बताओ|बताइए|बोलो|दिखाओ|करो|कर दो|रख दो|भेज दो|डाल दो|हटा दो|चाहिए|क्या|कब|कौन|कितने|कितना)\s*(?:na|sir|ji|सर|जी)?)\s*$",
+    # a bare imperative ends a sentence too (3 Dec 2026: "…office aane ka task do" read as unfinished, so no ack came)
+    r"do|dena|dijiye|dedo|de do|karna|kar|"
+    r"please|है|हैं|हूँ|हो|था|थे|थी|होगा|होगी|बताओ|बताइए|बोलो|दिखाओ|करो|कर दो|रख दो|भेज दो|डाल दो|हटा दो|चाहिए|क्या|कब|कौन|कितने|कितना|"
+    r"दो|देना|दीजिए|दे दो|करना|कर)\s*(?:na|sir|ji|सर|जी)?)\s*$",
     re.IGNORECASE)
+# ("the", "today", "now", "h" were sentence enders until 1 Dec 2026: in Hinglish they sit mid-sentence — "the" is the past
+# plural, "today ki meeting…" — and a thinking pause after one sent half a sentence to the brain.)
 
 
 def looks_finished(text: str) -> bool:
@@ -156,13 +428,61 @@ class Line:
         self.voice_at = 0.0         # the last chunk of the model's voice with sound in it, muted or not
         self.turns = 0
         self.handovers: dict[str, float] = {}   # hand-overs the phone has not closed yet: id -> when
+        self.handover_text: dict[str, str] = {} # the words each one carried (joined to what he says next when he goes on)
+        self.handover_window: dict[str, float] = {}  # id -> until when his next words still belong to that sentence
+        self.superseded: set[str] = set()       # hand-overs he went on talking after: taken back, their line is never read
+        self.acked: dict[str, str] = {}         # hand-overs given a two-word ack at once: id -> the ack
         self.handing = 0                        # hand-overs between the model's event and the phone's tool call (in flight)
         self.answering = ""                     # the hand-over the phone just closed: its line is the next speech job
         self.answering_at = 0.0
+        self.muted_until = 0.0                  # after a tap cut the line: its remaining sound is dropped until then
+        self.window_until = 0.0                 # after a tap: the microphone is his until then, brain or no brain
+        self.blocked = 0                        # microphone chunks with sound in them kept out while the microphone was closed
+        self.hearing_since = 0.0                # when his current words began (the relay's speech_started went then)
+        self.asked_question = False             # the last line read ended in a question: a short answer is the brain's
+        self.phase_sent = ""                    # the phase the phone was last told (jarvis.note phase), so its screen says the truth
+        self.mode = str(getattr(settings, "JARVIS_LIVE11_DELEGATION", "client") or "client")  # client | responses
+        self.backend: dict[str, dict] = {}      # responses mode: delegation id -> {"text", "calls", "line", "wait"} (the backend's work)
+        self.last_rescue: dict | None = None    # the relay's last own hand-over {"id", "text", "at"}, so the backend's copy of it is not answered twice
         self.events = 0
         self.started = time.monotonic()
         self.closed = False
         self.delegations = 0
+
+    # --- the phases
+    def mic_open(self) -> bool:
+        """Whether his microphone reaches the model now (3 Dec 2026). Closed while JARVIS speaks (and for a moment
+        after its last sound) and while his sentence is with the brain past the continuation window; a tap opens it."""
+        now = time.monotonic()
+        if now < self.window_until or self.handing:
+            return True  # a tap, or his words still on their way to the brain
+        waiting = [did for did in self.handovers if did not in self.superseded]
+        if any(now < self.handover_window.get(did, 0.0) for did in waiting):
+            return True  # his own continuation still belongs to the sentence, ack playing or not
+        if self.turn or (now - self.voice_at) * 1000 < SPEAK_TAIL_MS:
+            return False
+        if waiting and all((now - self.handovers[did]) * 1000 > MIC_CLOSED_MAX_MS for did in waiting):
+            return True  # the brain is taking long: he is not kept out for good; his words wait as a new sentence
+        return not (waiting or self.answering)
+
+    def phase(self) -> str:
+        """idle | hearing | committed | speaking: where the conversation stands (for the log)."""
+        if self.turn or (time.monotonic() - self.voice_at) * 1000 < SPEAK_TAIL_MS:
+            return "speaking"
+        if any(did not in self.superseded for did in self.handovers) or self.handing or self.answering:
+            return "committed"
+        return "hearing" if self.hearing else "idle"
+
+    async def cut(self, why: str) -> None:
+        """The line is cut where it is (he tapped the orb, or went on talking over the ack): the rest of its sound is
+        dropped, the phone's turn closes so its queue moves on, and for a tap the microphone is his for a moment."""
+        if self.turn or (time.monotonic() - self.voice_at) * 1000 < AUDIO_QUIET_MS:
+            log.info("live11 the line was cut (%s): %r", why, "".join(self.said)[:80])
+        self.muted_until = time.monotonic() + CUT_MUTE_MS / 1000
+        self.said = []
+        await self.close_turn()
+        if why == "tap":
+            self.window_until = time.monotonic() + TAP_WINDOW_MS / 1000
 
     # --- sending
     async def to_phone(self, event: dict) -> None:
@@ -235,9 +555,21 @@ class Line:
         return text
 
     # --- a line to read
-    async def read(self, text: str, job: str = "", prompt: str = "") -> None:
+    def busy_with_him(self) -> bool:
+        """He is talking, or his sentence is with the brain (or its line is on its way)."""
+        return bool(self.hearing or self.handovers or self.handing or self.answering or (time.monotonic() - self.sound_at) * 1000 < 1200)
+
+    async def read(self, text: str, job: str = "", prompt: str = "", now: bool = False) -> None:
         """Have the model say [text] exactly (or act on [prompt]); the phone sees a response around it. The line
-        answers the hand-over the phone just closed, when there is one."""
+        answers the hand-over the phone just closed, when there is one; any other line (a reminder, the count of what
+        came, "no new update") waits while he talks or his sentence is with the brain (his rule, 1 Dec 2026: nothing
+        cuts into a conversation), at most HOLD_LINE_MAX_MS. `now`: the ack of his own order, never held."""
+        if not self.answering and not now:
+            held = time.monotonic()
+            while self.busy_with_him() and (time.monotonic() - held) * 1000 < HOLD_LINE_MAX_MS and not self.closed:
+                await asyncio.sleep(0.1)
+            if time.monotonic() - held > 0.5:
+                log.info("live11 line held %.1f s while he talked or the brain worked: %s", time.monotonic() - held, text[:80])
         await self.close_turn()
         for _ in range(20):
             # The model's own voice still sounding (its muted "देखता हूँ"): let it end (up to 2 s) so the tail of that
@@ -245,10 +577,20 @@ class Line:
             if (time.monotonic() - self.voice_at) * 1000 > AUDIO_QUIET_MS:
                 break
             await asyncio.sleep(0.1)
+        self.muted_until = 0.0  # a cut line's leftover is over: this one is heard
+        self.asked_question = bool(text) and text.strip().endswith(("?", "？"))
         await self.open_turn(job)
         did, self.answering = self.answering, ""
-        if did.startswith("relay-"):
-            did = ""  # the relay's own hand-over: the model never opened it, so the line is read as a plain one
+        waiting = self.backend.get(did)
+        if waiting is not None and waiting.get("wait") is not None:
+            # Responses mode: the phone's line answers a hand_over the backend asked for. It is not read here: it goes
+            # back to the backend as the form's answer, and the voice says it from there (one voice, one order of lines).
+            waiting["line"] = text
+            waiting["wait"].set()
+            await self.close_turn()  # the phone's job turn closes at once so its queue moves on
+            return
+        if did.startswith("relay-") or did in self.backend:
+            did = ""  # the relay's own hand-over (or a backend one): the model never opened it as a client delegation
         await self.append("instructions", verbatim(text) if text else prompt, did)  # (a bare prompt is never sent now; kept for a caller that insists)
 
     async def hand_over(self, delegation_id: str, counted: bool = False) -> None:
@@ -266,17 +608,199 @@ class Line:
             if not delegation_id.startswith("relay-"):
                 await self.append("thinking", "", delegation_id)  # nothing heard: nothing to do
             return
-        log.info("live11 hand-over %s: %r", delegation_id, text[:160])
+        if small_talk(text) or (filler(text) and not self.asked_question):
+            # Not the brain's: a greeting the model answers itself (or the relay does, below); a filler needs nothing.
+            log.info("live11 %s, not handed over: %r", "small talk" if small_talk(text) else "a filler", text[:80])
+            if not delegation_id.startswith("relay-"):
+                await self.append("thinking", "", delegation_id)
+            if small_talk(text) and self.said_at < self.hearing_since:
+                hindi = DEVANAGARI.search(text) is not None or lang.detect(text) == "hi"
+                asyncio.create_task(self.read("जी सर?" if hindi else "Yes, Sir?", f"hi-{delegation_id}", now=True))
+            return
+        log.info("live11 hand-over %s (%s): %r", delegation_id, self.phase(), text[:160])
+        finished = looks_finished(text)
         self.handovers[delegation_id] = time.monotonic()
+        self.handover_text[delegation_id] = text
+        if delegation_id.startswith("relay-"):
+            self.last_rescue = {"id": delegation_id, "text": text, "at": time.monotonic()}
+        # His next words still belong to this sentence for a short window (shorter after one that sounded finished);
+        # past it the microphone is closed until JARVIS has spoken (3 Dec 2026).
+        self.handover_window[delegation_id] = time.monotonic() + (CONTINUE_FINISHED_MS if finished else CONTINUE_MS) / 1000
         # No input_audio_buffer.committed before it: that event makes the phone's line ask for a routed turn of its
         # own (its realtime habit), which has no place here.
         await self.to_phone({"type": "response.function_call_arguments.done", "call_id": delegation_id, "name": "talk",
                              "arguments": json.dumps({"said": text}, ensure_ascii=False)})
+        # The ack goes when the sentence is whole: it sounds finished, or the model itself found its end (a delegation).
+        ack = ack_for(text) if (finished or not delegation_id.startswith("relay-")) else ""
+        if ack and not self.acked:
+            # A clear order: "ठीक है, रख देता हूँ।" at once, in his own verb, while the brain works (his rule, 3 Dec 2026).
+            # The phone is told, so the brain's "done" comes back as a notification with a chime, not a second line.
+            self.acked[delegation_id] = ack
+            await self.to_phone({"type": "jarvis.note", "kind": "acked", "call_id": delegation_id, "text": ack})
+            asyncio.create_task(self.read(ack, f"ack-{delegation_id}", now=True))
+
+    # --- responses mode: the session's own forms
+    async def backend_started(self, did: str) -> None:
+        """The backend model took the sentence (session.delegation.created, target responses): his words settle, the
+        hand-over is kept like any other (microphone rule, ack, phase), and the calls it makes are run as they come."""
+        self.handing += 1
+        try:
+            if not self.heard or time.monotonic() - self.heard_at < TRAIL_S:
+                await asyncio.sleep(TRAIL_S)
+            text = await self.heard_done()
+        finally:
+            self.handing -= 1
+        self.delegations += 1
+        # The voice's own "..." while the backend works is not wanted: an empty thinking note (no delegation id, the
+        # only kind this mode takes) cancels the pending acknowledgement.
+        await self.append("thinking", "", "")
+        if text and (small_talk(text) or (filler(text) and not self.asked_question)):
+            text = ""  # the backend answers a greeting by itself; a filler needs nothing from anyone
+        taken = self.relay_took(text)
+        # Merged, never replaced: the backend's first call can arrive while the words above settle (4 Dec 2026: a
+        # hand_over call landed in between, the fresh dict had no calls, and the backend was never answered).
+        work = self.backend.setdefault(did, {"text": "", "calls": [], "line": "", "wait": None, "at": time.monotonic()})
+        work.update(text=text or (self.handover_text.get(taken, "") if taken else ""), taken=taken, at=time.monotonic())
+        if not text or taken:
+            return
+        log.info("live11 backend %s (%s): %r", did, self.phase(), text[:160])
+        finished = looks_finished(text)
+        self.handovers[did] = time.monotonic()
+        self.handover_text[did] = text
+        self.handover_window[did] = time.monotonic() + (CONTINUE_FINISHED_MS if finished else CONTINUE_MS) / 1000
+        ack = ack_for(text)
+        if ack and not self.acked:
+            self.acked[did] = ack
+            await self.to_phone({"type": "jarvis.note", "kind": "acked", "call_id": did, "text": ack})
+            asyncio.create_task(self.read(ack, f"ack-{did}", now=True))
+
+    def relay_took(self, text: str = "") -> str:
+        """The relay's own hand-over (relay-N) that already carries these words, or the latest one still open or just
+        answered: the backend's hand_over for them is the same sentence, answered once."""
+        now = time.monotonic()
+        words = " ".join((text or "").split()).casefold()
+        for did, opened in self.handovers.items():
+            if did.startswith("relay-") and now - opened < SAME_SENTENCE_S:
+                if not words or " ".join(self.handover_text.get(did, "").split()).casefold() == words:
+                    return did
+        last = self.last_rescue
+        if last and now - last["at"] < SAME_SENTENCE_S and (not words or last["text"].casefold() == words):
+            return last["id"]
+        return ""
+
+    async def backend_event(self, did: str, event: dict) -> None:
+        """One of the backend's own events (the response.event envelope): a function call to run, or its final answer."""
+        work = self.backend.get(did)
+        if work is None:
+            work = self.backend[did] = {"text": " ".join("".join(self.heard).split()), "calls": [], "line": "", "wait": None, "at": time.monotonic()}
+        kind = str(event.get("type") or "")
+        if kind == "response.output_item.done":
+            item = event.get("item") or {}
+            if item.get("type") == "function_call":
+                work["calls"].append({"call_id": str(item.get("call_id") or ""), "name": str(item.get("name") or ""),
+                                      "arguments": item.get("arguments") or "{}"})
+                log.info("live11 backend %s calls %s", did, item.get("name"))
+        elif kind == "response.completed":
+            if work["calls"]:
+                calls, work["calls"] = work["calls"], []
+                asyncio.create_task(self.run_backend_calls(did, calls))
+            else:
+                # The backend answered in words: the voice says them now, so the hand-over is over (the mute lifts).
+                self.backend_done(did)
+        elif kind in ("response.failed", "response.incomplete", "error"):
+            log.warning("live11 backend %s %s: %s", did, kind, json.dumps(event, ensure_ascii=False)[:200])
+            self.backend_done(did)
+
+    def backend_done(self, did: str) -> None:
+        if did in self.handovers:
+            opened = self.handovers.pop(did)
+            log.info("live11 backend %s answered in %.1f s", did, time.monotonic() - opened)
+        self.handover_text.pop(did, None)
+        self.handover_window.pop(did, None)
+        self.acked.pop(did, None)
+        self.superseded.discard(did)
+
+    async def run_backend_calls(self, did: str, calls: list[dict]) -> None:
+        """The forms the backend filled, done here; hand_over (and a form a check refused) through the full brain. Each
+        answer goes back as the form's output, then response.create resumes the backend, which words the reply."""
+        from . import orders  # noqa: PLC0415
+
+        work = self.backend.get(did) or {}
+        text = work.get("text") or ""
+        for call in calls:
+            name, call_id = call["name"], call["call_id"]
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            args = args if isinstance(args, dict) else {}
+            output: dict
+            if name in orders.FORM_NAMES:
+                draft = await sync_to_async(_run_form, thread_sensitive=False)(self.user, text, name, args, self.include_private)
+                if draft is not None:
+                    say = draft.get("speak_text") or draft.get("spoken_reply") or ""
+                    output = {"done": True, "say": say}
+                    await self.to_phone({"type": "jarvis.note", "kind": "done", "call_id": did, "text": say, "ok": True,
+                                         "booked": bool(draft.get("booked") or draft.get("saved_now") or draft.get("reminder_saved"))})
+                    log.info("live11 backend %s form %s done: %r", did, name, say[:100])
+                else:
+                    # A check refused it (a name that is not one person, a clash, a missing piece): the full brain reads
+                    # the sentence as it would have, and its line is the answer.
+                    line = await self.brain_line(did, text)
+                    output = {"done": False, "handed_over": True, "say": line} if line else {"done": False, "say": ""}
+            elif name == "hand_over":
+                said = str(args.get("said") or text)
+                if work.get("taken") or self.relay_took(said):
+                    # The relay's own hand-over already carries this sentence; its line is read when the phone answers.
+                    log.info("live11 backend %s hand_over is the relay's sentence: answered once", did)
+                    output = {"say": "", "note": "this sentence is already being answered; reply with nothing"}
+                else:
+                    line = await self.brain_line(did, said)
+                    output = {"say": line} if line else {"say": ""}
+            else:
+                output = {"error": f"unknown form {name}"}
+            await self.to_live({"type": "response.item.create", "event_id": self.event_id("o"),
+                                "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(output, ensure_ascii=False)}})
+        await self.to_live({"type": "response.create", "event_id": self.event_id("r")})
+
+    async def brain_line(self, did: str, text: str) -> str:
+        """The full brain through the phone (its context: cards, offers, the day's thread): the phone gets the talk tool
+        call as always and its line comes back here instead of being read, within HANDOVER_MAX_MS."""
+        work = self.backend.setdefault(did, {"text": text, "calls": [], "line": "", "wait": None, "at": time.monotonic()})
+        work["line"], work["wait"] = "", asyncio.Event()
+        if did not in self.handovers:
+            self.handovers[did] = time.monotonic()
+            self.handover_text[did] = text
+        await self.to_phone({"type": "response.function_call_arguments.done", "call_id": did, "name": "talk",
+                             "arguments": json.dumps({"said": text}, ensure_ascii=False)})
+        try:
+            await asyncio.wait_for(work["wait"].wait(), HANDOVER_MAX_MS / 1000)
+        except asyncio.TimeoutError:
+            log.warning("live11 backend %s: the phone gave no line in time", did)
+        finally:
+            work["wait"] = None
+        return work.get("line") or ""
 
     async def handover_closed(self, call_id: str) -> None:
         """The phone's brain run ended (its function_call_output): the line, if any, is the next speech job."""
+        if call_id in self.backend and self.backend[call_id].get("wait") is not None:
+            # Responses mode, a hand_over through the phone: its line comes as the next speech job (read() takes it). A
+            # closing with no line to follow is settled by the tick's answer window.
+            self.answering, self.answering_at = call_id, time.monotonic()
+            return
         if call_id in self.handovers:
             opened = self.handovers.pop(call_id)
+            self.handover_text.pop(call_id, None)
+            self.handover_window.pop(call_id, None)
+            self.acked.pop(call_id, None)
+            if call_id in self.superseded:
+                # He went on talking after this one went: its line (if the phone had one) is never read; the whole
+                # sentence is on its way as a new hand-over.
+                self.superseded.discard(call_id)
+                log.info("live11 hand-over %s closed by the phone %.1f s after it was taken back", call_id, time.monotonic() - opened)
+                if not call_id.startswith("relay-"):
+                    await self.append("thinking", "", call_id)
+                return
             log.info("live11 hand-over %s answered by the phone in %.1f s", call_id, time.monotonic() - opened)
             if self.answering and not self.answering.startswith("relay-"):
                 await self.append("thinking", "", self.answering)  # an earlier one still waiting: nothing came for it
@@ -295,11 +819,30 @@ class Line:
             if kind == "input_audio_buffer.append":
                 audio = msg.get("audio") or ""
                 try:
-                    if rms(base64.b64decode(audio)) >= SOUND_RMS:
-                        self.sound_at = time.monotonic()
+                    loud = rms(base64.b64decode(audio)) >= SOUND_RMS
                 except ValueError:
-                    pass
-                await self.to_live({"type": "session.input_audio.append", "audio": audio})
+                    loud = False
+                if self.mic_open():
+                    if loud:
+                        self.sound_at = time.monotonic()
+                    if self.blocked:
+                        log.info("live11 microphone open again: %d chunks of sound were kept out (%s)", self.blocked, self.phase())
+                        self.blocked = 0
+                    await self.to_live({"type": "session.input_audio.append", "audio": audio})
+                else:
+                    # The microphone is closed (JARVIS is speaking, or his sentence is with the brain): silence of the
+                    # same length goes up, so the line's clock keeps running and nobody in the room is heard.
+                    if loud:
+                        self.blocked += 1
+                    await self.to_live({"type": "session.input_audio.append", "audio": silence_like(audio)})
+            elif kind == "response.cancel":
+                if self.hearing and time.monotonic() - self.hearing_since < BARGE_ECHO_S:
+                    # The phone's own barge-in: it cancels when his words arrive over JARVIS's voice (the relay's
+                    # speech_started just went). The model may answer over him; nothing is cut (3 Dec 2026: this cut
+                    # the model's own "Yes, Sir." to his "Hello JARVIS", and he heard nothing).
+                    log.info("live11 cancel from the phone ignored: its barge-in, not a tap")
+                else:
+                    await self.cut("tap")  # he tapped the orb: the voice stops here and the microphone is his
             elif kind == "session.update":
                 # The phone's first message carries its microphone rate; the OpenAI session is opened with it.
                 try:
@@ -327,7 +870,7 @@ class Line:
                 item = msg.get("item") or {}
                 if item.get("type") == "function_call_output":
                     await self.handover_closed(str(item.get("call_id") or ""))
-            # response.cancel, input_audio_buffer.commit: the model finds the turns and stops for him by itself
+            # input_audio_buffer.commit: the model finds the turns by itself
         self.closed = True
 
     async def pump_live(self) -> None:
@@ -348,7 +891,7 @@ class Line:
                 loud = rms(pcm) >= SILENCE_RMS
                 if loud:
                     self.voice_at = time.monotonic()
-                if self.muted():
+                if self.muted() or time.monotonic() < self.muted_until:
                     continue
                 speaking_now = self.turn or (time.monotonic() - self.said_at) * 1000 < ANSWER_QUIET_MS
                 if not speaking_now and not loud:
@@ -358,8 +901,10 @@ class Line:
                 rid = await self.open_turn()
                 await self.to_phone({"type": "response.output_audio.delta", "response_id": rid, "delta": delta})
             elif kind == "session.output_transcript.delta":
-                if self.muted():
+                if self.muted() or time.monotonic() < self.muted_until:
                     continue
+                if not self.turn and not re.search(r"[\wऀ-ॿ]", "".join(self.said) + str(msg.get("delta") or "")):
+                    continue  # "..." while it thinks (3 Dec 2026): not an answer, never settles his words, never opens a turn
                 if not self.turn:
                     if self.heard and not self.handing:
                         await self.heard_done("the model answered it itself")
@@ -373,7 +918,9 @@ class Line:
                     log.info("live11 words out of silence dropped: %r", msg.get("delta"))
                     continue
                 if not self.hearing:
+                    await self.going_on()
                     self.hearing = True
+                    self.hearing_since = time.monotonic()
                     await self.to_phone({"type": "input_audio_buffer.speech_started"})
                 self.heard.append(msg.get("delta") or "")
                 self.heard_at = time.monotonic()
@@ -381,10 +928,16 @@ class Line:
                 await self.to_phone({"type": "conversation.item.input_audio_transcription.updated", "transcript": so_far})
                 self.warm_up(so_far)
             elif kind == "session.delegation.created":
-                did = str((msg.get("delegation") or {}).get("id") or "")
-                log.info("live11 <- delegation %s", did)
-                self.handing += 1  # counted from this moment: the model's own words from here on are muted
-                asyncio.create_task(self.hand_over(did, counted=True))
+                delegation = msg.get("delegation") or {}
+                did = str(delegation.get("id") or "")
+                log.info("live11 <- delegation %s (%s)", did, delegation.get("target") or "client")
+                if str(delegation.get("target") or "") == "responses":
+                    asyncio.create_task(self.backend_started(did))
+                else:
+                    self.handing += 1  # counted from this moment: the model's own words from here on are muted
+                    asyncio.create_task(self.hand_over(did, counted=True))
+            elif kind == "response.event":
+                await self.backend_event(str(msg.get("delegation_id") or ""), msg.get("event") or {})
             elif kind == "session.instructions.appended":
                 pass  # Live took a line it was given (it arrives after the model has often already begun reading it)
             elif kind == "session.started":
@@ -407,6 +960,28 @@ class Line:
 
     def heard_sound(self) -> bool:
         return time.monotonic() - self.sound_at < SOUND_WINDOW_S
+
+    async def going_on(self) -> None:
+        """New words right after a hand-over went (within CONTINUE_MS, the phone not yet back with its line): he was
+        not finished. That hand-over is taken back — the phone is told (jarvis.note superseded: it withdraws the brain
+        run), its line is never read — and the words it carried come first in what he says now, so the whole sentence
+        reaches the brain as one (his rule, 1 Dec 2026)."""
+        now = time.monotonic()
+        tapped = now < self.window_until  # a tap mid-way: whatever is with the brain is his to change
+        earlier = [did for did, opened in self.handovers.items() if did not in self.superseded
+                   and (tapped or now < self.handover_window.get(did, opened + CONTINUE_MS / 1000))]
+        if not earlier:
+            return
+        words = " ".join(self.handover_text.get(did, "") for did in earlier).strip()
+        if any(did in self.acked for did in earlier):
+            await self.cut("he went on")  # the ack of the half is not finished for a sentence that is not
+        for did in earlier:
+            self.superseded.add(did)
+            self.acked.pop(did, None)
+            log.info("live11 hand-over %s taken back: he went on talking", did)
+            await self.to_phone({"type": "jarvis.note", "kind": "superseded", "call_id": did})
+        if words:
+            self.heard = [words, " "]
 
     def warm_up(self, so_far: str) -> None:
         """The words so far go to the server (off the event loop) so the day's facts and the lookups they name are
@@ -437,6 +1012,11 @@ class Line:
         """The boundaries Live does not send: a quiet after the model's words ends its turn; a quiet after his words
         with no hand-over means the model answered by itself; a hand-over closed with no line gets nothing to say."""
         now = time.monotonic()
+        phase = self.phase()
+        if phase != self.phase_sent:
+            # The phone's screen follows the relay's own state (3 Dec 2026: it said "Listening" through a 34 s brain run).
+            self.phase_sent = phase
+            await self.to_phone({"type": "jarvis.note", "kind": "phase", "phase": phase, "mic": self.mic_open()})
         if self.turn and self.said and (now - self.said_at) * 1000 > ANSWER_QUIET_MS and (now - self.audio_at) * 1000 > AUDIO_QUIET_MS:
             await self.close_turn()
         elif self.turn and not self.said and (now - self.turn_at) * 1000 > (JOB_SILENT_MS if self.turn_job else NOISE_TURN_MS):
@@ -444,25 +1024,39 @@ class Line:
                 log.warning("live11 turn %s: nothing was said for it", self.turn)
             await self.close_turn()
         so_far = " ".join("".join(self.heard).split()) if self.hearing else ""
-        quiet_for = FINISHED_HANDOVER_MS if so_far and looks_finished(so_far) else SELF_HANDOVER_MS
-        if self.hearing and (now - self.heard_at) * 1000 > quiet_for and not self.turn and not self.handovers and not self.handing \
-                and not self.answering and len(so_far) >= 8:
+        quiet_for = settle_ms(so_far) + (RESCUE_EXTRA_MS if self.mode == "responses" else 0)
+        quiet_words, quiet_sound = (now - self.heard_at) * 1000, (now - self.sound_at) * 1000
+        # He has stopped: no new words for the quiet, and no sound from him either (the transcript can lag the voice);
+        # sound alone never holds the sentence past SOUND_QUIET_MAX_MS.
+        stopped = quiet_words > quiet_for and (quiet_sound > quiet_for or quiet_words > SOUND_QUIET_MAX_MS)
+        waiting_on = [did for did in self.handovers if did not in self.superseded]
+        if self.hearing and stopped and not self.turn and not waiting_on and not self.handing and not self.answering and len(so_far) >= 2:
             # The model sat on a finished sentence: the relay hands it over itself (the brain's line is then read with
             # no delegation attached, as a greeting is); a late hand-over from the model finds nothing left to send.
             self.delegations += 1
             await self.hand_over(f"relay-{self.delegations}", counted=False)
-        elif self.hearing and (now - self.heard_at) * 1000 > HEARD_QUIET_MS:
+        elif self.hearing and quiet_words > HEARD_QUIET_MS:
             await self.heard_done("no hand-over and no answer from the model")
         if self.answering and (now - self.answering_at) * 1000 > ANSWER_WINDOW_MS:
             did, self.answering = self.answering, ""
-            if not did.startswith("relay-"):
+            waiting = self.backend.get(did)
+            if waiting is not None and waiting.get("wait") is not None:
+                waiting["wait"].set()  # the phone closed the hand_over with no line: the backend is told so
+            elif not did.startswith("relay-"):
                 await self.append("thinking", "", did)  # the phone had nothing to say for it
         for did, opened in list(self.handovers.items()):
             if (now - opened) * 1000 > HANDOVER_MAX_MS:
                 log.warning("live11 hand-over %s was never closed by the phone", did)
                 self.handovers.pop(did, None)
-                if not did.startswith("relay-"):
+                self.handover_text.pop(did, None)
+                self.handover_window.pop(did, None)
+                self.acked.pop(did, None)
+                self.superseded.discard(did)
+                if not did.startswith("relay-") and did not in self.backend:
                     await self.append("thinking", "", did)
+        for did, work in list(self.backend.items()):
+            if (now - work.get("at", now)) * 1000 > 2 * HANDOVER_MAX_MS and work.get("wait") is None:
+                self.backend.pop(did, None)  # long done: nothing more comes for it
         if now - self.started > MAX_SECONDS:
             await self.to_live({"type": "session.close"})
             self.closed = True
@@ -473,25 +1067,43 @@ class Line:
             await self.tick()
 
     # --- the OpenAI side
-    def brief(self) -> tuple[str, str]:
-        """The voice and the persona (database reads: called off the event loop)."""
+    def brief(self) -> tuple[str, str, dict | None]:
+        """The voice, the persona and (responses mode) the backend's own config (database reads: called off the event loop)."""
+        from . import livevoice  # noqa: PLC0415 — the line's briefing (the people around him), cached there for a short while
+
         voice = services.voice_of(self.user)
         voice = voice if voice in ("cedar", "marin", "nira") else settings.OPENAI_LIVE11_VOICE
-        prompt = PROMPT.format(reader=services.role_label(self.user), address=services.address_of(self.user),
-                               address_hi=services.address_hi_of(self.user))
-        return voice, prompt
+        reader, address, address_hi = services.role_label(self.user), services.address_of(self.user), services.address_hi_of(self.user)
+        prompt = PROMPT.format(reader=reader, address=address, address_hi=address_hi)
+        names = ""
+        try:
+            names = names_line(livevoice.people_for_ears(self.user, self.include_private))
+            prompt += names
+        except Exception:  # noqa: BLE001 — the names are a help to the ears, never a reason for the line not to open
+            log.exception("live11: the names for the ears could not be read")
+        if self.mode != "responses":
+            return voice, prompt, None
+        facts = backend_facts(self.user, self.include_private) + names
+        backend = {"model": settings.JARVIS_LIVE11_BACKEND_MODEL,
+                   "instructions": BACKEND_PROMPT.format(reader=reader, address=address, address_hi=address_hi, facts=facts),
+                   "tools": backend_tools(), "tool_choice": "auto", "reasoning": {"effort": "low"}, "text": {"verbosity": "low"},
+                   "max_output_tokens": 400}
+        if getattr(settings, "OPENAI_SERVICE_TIER", "") in ("fast", "priority"):
+            backend["service_tier"] = "priority"
+        return voice, prompt, backend
 
     async def open_live(self) -> None:
         from websockets.asyncio.client import connect  # noqa: PLC0415
 
-        voice, prompt = await sync_to_async(self.brief)()
+        voice, prompt, backend = await sync_to_async(self.brief)()
         self.live = await connect(LIVE_URL, additional_headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
                                   open_timeout=15, max_size=None, ping_interval=20, ping_timeout=20)
         session = {"model": settings.OPENAI_LIVE11_MODEL, "instructions": prompt,
                    "audio": {"format": {"type": "audio/pcm", "rate": self.rate}, "output": {"voice": voice}},
-                   "delegation": {"type": "client"}}
+                   "delegation": {"type": "responses", "responses": backend} if backend else {"type": "client"}}
         await self.live.send(json.dumps({"type": "session.start", "event_id": "start", "session": session}, ensure_ascii=False))
-        log.info("live11 opening for %s: voice %s, rate %s", self.user.username, voice, self.rate)
+        log.info("live11 opening for %s: voice %s, rate %s, %s delegation%s", self.user.username, voice, self.rate, self.mode,
+                 f" ({backend['model']}, {len(backend['tools'])} forms)" if backend else "")
 
     async def run(self) -> None:
         tasks = [asyncio.create_task(self.pump_phone()), asyncio.create_task(self.ticker())]

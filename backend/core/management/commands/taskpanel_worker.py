@@ -45,6 +45,8 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser):
         parser.add_argument("--once", action="store_true", help="Run one cycle and exit (for cron / testing).")
+        parser.add_argument("--no-night-reading", action="store_true",
+                            help="Skip the night's reading of finished days (a model call): for a laptop test that must not spend credits.")
 
     def handle(self, *args, **opts):
         stop = {"flag": False}
@@ -76,7 +78,7 @@ class Command(BaseCommand):
                         self.stdout.write(f"{local:%H:%M:%S}  alert cleanup: {gone} old entr{'y' if gone == 1 else 'ies'} deleted")
                 # The night's reading: every finished day's thread not yet read for lasting facts (people,
                 # preferences, habits, corrections), once a day from 2 AM (or on the first cycle after a day down).
-                if learned_on != local.date() and local.hour >= LEARN_FROM_HOUR and memory.enabled():
+                if learned_on != local.date() and local.hour >= LEARN_FROM_HOUR and memory.enabled() and not opts.get("no_night_reading"):
                     learned_on = local.date()
                     threading.Thread(target=_learn_in_background, name="jarvis-night-reading", daemon=True).start()
                 # Reminders at their exact moment: pushed to the phones as soon as they come due (every cycle).

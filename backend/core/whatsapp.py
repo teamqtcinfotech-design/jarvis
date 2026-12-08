@@ -13,10 +13,13 @@ token travels only inside the request; it is never logged, and numbers in the lo
 """
 import logging
 import re
+import threading
+import time
 from datetime import timedelta
 
 import requests
 from django.conf import settings
+from django.db import close_old_connections
 from django.db.models import Q
 from django.utils import timezone
 
@@ -30,6 +33,7 @@ MAX_ATTEMPTS = 3                    # tries for one message before it is marked 
 RETRY_AFTER = timedelta(seconds=60)  # after a slip the API calls temporary, the worker tries again this much later
 TEXT_MAX_CHARS = 4000
 DUE_BATCH = 20                      # messages one worker pass sends at most (it comes round again in seconds)
+SENDER_EVERY_S = 10                 # the server's own sender thread (below) looks for due messages this often
 
 
 class WhatsAppError(Exception):
@@ -91,11 +95,12 @@ def shown(number: str) -> str:
     return phone_label("+" + str(number or ""))
 
 
-def number_for(user: User, name: str) -> tuple[str, str]:
+def number_for(user: User, name: str, *, partners: bool = True) -> tuple[str, str]:
     """The number for a name, from JARVIS's own data: (number as digits, who it is). A number said outright is taken
     as it is ("" for who). A team member (by name or job, as the rest of JARVIS finds people) has the phone they sign
     in with; a staff member of the panel and a saved contact are known people with no number on record ("", who);
-    a stranger is ("", ""). Two people fitting the name raise a ServiceError naming the choices."""
+    a stranger is ("", ""). Two people fitting the name raise a ServiceError naming the choices. partners=False skips
+    the panel's partners report (a network call) for a name nobody here knows (the quick lane, 1 Dec 2026)."""
     said = normalise_number(name)
     if said:
         return said, ""
@@ -113,12 +118,15 @@ def number_for(user: User, name: str) -> tuple[str, str]:
         options = [f"{m.name} from {m.department}" if m.department else m.name for m in matches[:3]]
         raise ServiceError("ambiguous", f"which {name}: " + " or ".join(options) + "?", 422, options=options)
     key = services.norm_person(name)
+    from . import evidence  # noqa: PLC0415 — evidence builds on the modules this one imports
+
     for contact in Contact.objects.filter(owner=user)[:services.CONTACT_LIMIT]:
         cn = services.norm_person(contact.name)
-        if key and cn and (cn == key or key in cn.split() or cn in key.split() or cn in key):
+        # By the letters, or by how the name sounds in either script (1 Dec 2026: "आकाश" never met the contact "Aakash").
+        if key and cn and (cn == key or key in cn.split() or cn in key.split() or cn in key or evidence.names_match(name, contact.name)):
             # A saved contact carries the number he gave for them (29 Nov 2026), or none yet.
             return normalise_number(contact.phone) or "", f"{contact.name} (contact)"
-    return partner_number(name)
+    return partner_number(name) if partners else ("", "")
 
 
 def partner_number(name: str) -> tuple[str, str]:
@@ -161,17 +169,22 @@ def send_now(to_number: str, text: str, *, user: User, about: str = "") -> Whats
 
 
 def schedule(to_number: str, text: str, send_at, *, user: User, about: str = "") -> WhatsAppMessage:
-    """Hold a text until `send_at`; the worker's send_due sends it then. A moment already past means now."""
+    """Hold a text until `send_at`; send_due sends it then (the worker's, or this server's own sender thread, whichever
+    comes first: 3 Dec 2026, a laptop with no worker held every scheduled text for good while the brain said
+    "schedule kar diya"). A moment already past means now."""
     if send_at is None or send_at <= timezone.now():
         return send_now(to_number, text, user=user, about=about)
     row = _row(user, to_number, text, about, send_at=send_at)
     log.info("whatsapp to %s held until %s", masked(row.to_number), send_at.isoformat(timespec="minutes"))
+    ensure_sender()
     return row
 
 
 def send_due(now=None) -> int:
-    """The worker's call every few seconds: every queued message whose moment has come is sent (a row meant for now
-    that is still queued a minute later was left mid-send by a crash: it goes too). Returns how many were sent."""
+    """Every queued message whose moment has come is sent (a row meant for now that is still queued a minute later
+    was left mid-send by a crash: it goes too). Called by the worker every few seconds and by this server's own
+    sender thread; a row is claimed before it is sent (_attempt), so two callers never send one message twice.
+    Returns how many were sent."""
     if not enabled():
         return 0
     now = now or timezone.now()
@@ -183,6 +196,42 @@ def send_due(now=None) -> int:
         _attempt(row, now)
         sent += row.status == WhatsAppMessage.Status.SENT
     return sent
+
+
+# ------------------------------------------------------------------------------------- the server's own sender
+# A held text must go at its moment even when the worker process is down or not running at all (the laptop, 3 Dec
+# 2026). The first held text starts a daemon thread in this process that runs send_due every SENDER_EVERY_S; the
+# worker keeps doing the same, and the claim in _attempt makes the two safe together.
+_sender = {"thread": None}
+_sender_lock = threading.Lock()
+
+
+def ensure_sender() -> bool:
+    """Start the sender thread once per process (off in tests and where JARVIS_WHATSAPP_SENDER_THREAD says so)."""
+    if not getattr(settings, "JARVIS_WHATSAPP_SENDER_THREAD", True):
+        return False
+    with _sender_lock:
+        t = _sender["thread"]
+        if t is not None and t.is_alive():
+            return True
+        t = threading.Thread(target=_sender_loop, name="jarvis-whatsapp-sender", daemon=True)
+        _sender["thread"] = t
+        t.start()
+        log.info("whatsapp: the server's own sender thread is up (every %d s)", SENDER_EVERY_S)
+        return True
+
+
+def _sender_loop() -> None:
+    while True:
+        time.sleep(SENDER_EVERY_S)
+        try:
+            went = send_due()
+            if went:
+                log.info("whatsapp: the server's sender sent %d held message(s)", went)
+        except Exception:  # noqa: BLE001 — the loop goes on; the worker is the other sender
+            log.exception("whatsapp: the server's sender failed this pass")
+        finally:
+            close_old_connections()
 
 
 def cancel(row_id, user: User) -> bool:
@@ -214,7 +263,13 @@ def _row(user: User, to_number: str, text: str, about: str, send_at) -> WhatsApp
 
 
 def _attempt(row: WhatsAppMessage, now) -> None:
-    """One try at the API for this row, and the row's state after it."""
+    """One try at the API for this row, and the row's state after it. The try is claimed first with one atomic
+    update (status still queued, attempts still what this caller saw): the worker and the server's sender thread
+    may both find the same due row, and only the one whose claim lands sends it."""
+    claimed = WhatsAppMessage.objects.filter(id=row.id, status=WhatsAppMessage.Status.QUEUED, attempts=row.attempts).update(attempts=row.attempts + 1)
+    if not claimed:
+        row.refresh_from_db()
+        return  # another sender has it (or it was cancelled meanwhile)
     row.attempts += 1
     try:
         data = _request("/send", {"number": row.to_number, "type": "text", "message": row.text,

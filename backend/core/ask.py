@@ -313,11 +313,44 @@ def _person(f: _Facts, a: dict) -> dict:
                 entry["panel_tasks_error"] = f"the panel could not be read: {type(exc).__name__}"
         out["found"].append(entry)
         f.person_named = f.person_named or s.name
-    out["contacts"] = [{"name": c.name, "who": c.note} for c in Contact.objects.filter(owner=f.user, name__icontains=name.split()[0])[:3]]
-    out["memories"] = [m.text for m in Memory.objects.filter(owner=f.user, text__icontains=name.split()[0])[:5]]
+    out["contacts"] = _contacts_named(f, name)
+    out["memories"] = _memories_about(f, name)
     if not out["found"] and not out["contacts"] and not out["memories"]:
         out["note"] = "nobody by that name on the team, in the staff directory, in contacts or in memories"
     return out
+
+
+def _contact_fact(c: Contact) -> dict:
+    """A saved contact as a fact for the model: who they are and the number he gave for them (1 Dec 2026: the lookups
+    named the contact but never carried the number, so "Aakash ka number" had nothing to say)."""
+    fact = {"name": c.name, "who": c.note, "number": services.contact_item(c)["phone_shown"] or ""}
+    if not fact["number"]:
+        fact["note"] = "no number saved for this contact ('Aakash ka number 98765 43210 hai' saves one)"
+    return fact
+
+
+def _contacts_named(f: _Facts, name: str) -> list[dict]:
+    """The speaker's saved contacts this name means. Names are encrypted at rest: matched here, in Python, by how
+    they sound in either script (evidence.names_match), never with a database filter (which can match nothing)."""
+    from . import evidence  # noqa: PLC0415 — evidence builds on this module
+
+    found = []
+    for c in Contact.objects.filter(owner=f.user)[:services.CONTACT_LIMIT]:
+        if evidence.names_match(name, c.name):
+            found.append(_contact_fact(c))
+            f.person_named = f.person_named or c.name
+    return found[:3]
+
+
+def _memories_about(f: _Facts, name: str) -> list[str]:
+    """What the speaker told JARVIS to remember about this name (memories are encrypted too: matched in Python)."""
+    from . import evidence  # noqa: PLC0415
+
+    words = {w for w in (evidence.latin(p) for p in re.findall(r"[\wऀ-ॿ]+", name.lower())) if len(w) >= 3}
+    words |= {p for p in re.findall(r"[\wऀ-ॿ]+", name.lower()) if len(p) >= 3}
+    if not words:
+        return []
+    return [m.text for m in Memory.objects.filter(owner=f.user)[:300] if any(w in m.text.lower() for w in words)][:5]
 
 
 def _waiting(f: _Facts, a: dict) -> dict:
@@ -392,7 +425,7 @@ def _search(f: _Facts, a: dict) -> dict:
               if hit(al.title) or hit(al.body)][:10]
     people = [{"name": u.spoken_name, "title": u.title_label, "department": u.department or ""} for u in services.team() if near(u.spoken_name) or hit(u.title_label or "")]
     staff = [{"name": s.name, "department": s.department, "designation": s.designation} for s in StaffMember.objects.filter(active=True) if near(s.name) or hit(s.department) or hit(s.designation)][:10]
-    contacts = [{"name": c.name, "who": c.note} for c in Contact.objects.filter(owner=f.user) if near(c.name) or hit(c.note)][:5]
+    contacts = [_contact_fact(c) for c in Contact.objects.filter(owner=f.user)[:services.CONTACT_LIMIT] if near(c.name) or hit(c.note)][:5]
     memories = [m.text for m in Memory.objects.filter(owner=f.user) if hit(m.text)][:5]
     return {"items": items, "alerts_and_messages": alerts, "team": people, "staff": staff, "contacts": contacts, "memories": memories}
 

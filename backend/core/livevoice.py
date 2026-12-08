@@ -17,7 +17,7 @@ import re
 
 from django.conf import settings
 
-from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, quick, services, xai
+from . import act, ai_brain, assistant, datacards, gpt, hinglish_parser, orders, quick, services, xai
 from . import timeutils as tu
 from .models import User
 
@@ -671,6 +671,17 @@ def keyterms_for(user: User, ctx: dict) -> list[str]:
     return out[:100]
 
 
+def people_for_ears(user: User, include_private: bool = True) -> list[str]:
+    """The people around him, for the GPT-Live line's ears (core/live11.py, 3 Dec 2026: a name the transcript spells
+    wrong is the biggest single cause of a wrong answer): his team, the staff and, for himself, his contacts. From
+    the line's cached briefing, so the line opens at once."""
+    ctx = _context(user, include_private)
+    names = [m.get("name") for m in ctx.get("team", [])]
+    names += [s.get("name") for s in ctx.get("staff", [])[:40]]
+    names += [c.get("name") for c in ctx.get("contacts", [])[:40]]
+    return [str(n) for n in names if n]
+
+
 def available() -> bool:
     return bool(xai.configured() and getattr(settings, "JARVIS_LIVE_VOICE", True))
 
@@ -855,9 +866,14 @@ def run_tool(user: User, name: str, arguments, *, previous: str = "", history: l
             arguments = {}
     arguments = arguments if isinstance(arguments, dict) else {}
     said = " ".join(str(arguments.get("said") or "").split())[:1000]
-    clock = quick.answer(user, said) if said and not awaiting and not (choices or {}).get("items") and not asked else None
+    # Nothing open on the phone: the sentence stands alone. (A `show` form asked for a card: the lanes' spoken line is
+    # not that, 4 Dec 2026.)
+    plain = said and name != "show" and not awaiting and not (choices or {}).get("items") and not asked
+    clock = quick.answer(user, said, include_private) if plain else None
+    if clock is None and plain:
+        clock = orders.try_order(user, said, include_private)  # a common order, done by the engine's own form (3 Dec 2026): no brain round
     if clock:
-        draft = clock  # the date, the day, the time: answered here, never a brain round (30 Nov 2026)
+        draft = clock  # the date, the day, the time, a number, a count, the next meeting, free time: answered here, never a brain round
     elif name == "talk" or (name in BRAIN_TOOL_NAMES and said and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items")))):
         # The sentence itself goes to the brain (core/act.py through build_draft), the answer to what JARVIS asked
         # too when the phone says what that was; a card waiting on the phone with nothing said about it keeps the

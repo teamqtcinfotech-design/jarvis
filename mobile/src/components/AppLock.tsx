@@ -1,11 +1,13 @@
 /**
- * The locked screen: shown over everything when JARVIS comes back after more than five minutes away (and at a cold
- * start), until the fingerprint / face / PIN is given. The person's data never shows behind it.
+ * The locked screen: shown over everything when JARVIS starts after being closed, until the fingerprint / face / PIN
+ * is given. The person's data never shows behind it. Coming back from the background or recents never asks again,
+ * however long it was (his rule, 3 Dec 2026: only a closed app asks); the Personal list and the Devices page keep
+ * their own ask.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, type AppStateStatus, Pressable, StyleSheet, View } from 'react-native';
 
-import { lockEnabled, markLocked, recentlyUnlocked, setCovered, unlock } from '@/lib/appLock';
+import { lockEnabled, recentlyUnlocked, setCovered, unlock } from '@/lib/appLock';
 import { useSession } from '@/lib/session';
 import { colors, fonts } from '@/lib/theme';
 
@@ -38,7 +40,7 @@ export function AppLock() {
     if (ok) setLocked(false);
   }, []);
 
-  // A cold start, and every return to the front after a long enough time away.
+  // A cold start only: the app was closed (swiped away, or the phone restarted) and starts fresh.
   useEffect(() => {
     if (!user) return undefined; // signed out: nothing to lock (the cover is not drawn without a user)
     let alive = true;
@@ -49,22 +51,14 @@ export function AppLock() {
         ask().catch(() => undefined);
       }
     })();
-    const sub = AppState.addEventListener('change', async (s: AppStateStatus) => {
+    const sub = AppState.addEventListener('change', (s: AppStateStatus) => {
       if (s === 'background' || s === 'inactive') {
         if (!wentBackAt.current) wentBackAt.current = Date.now();
         return;
       }
-      if (s === 'active') {
-        if (!wentBackAt.current) return; // the launch itself (Android reports "active" then too): the cold start above asks once
-        const away = Date.now() - wentBackAt.current;
-        wentBackAt.current = 0;
-        if (!(await lockEnabled())) return;
-        if (away >= 5 * 60_000 || !recentlyUnlocked()) {
-          markLocked();
-          setLocked(true);
-          ask().catch(() => undefined);
-        }
-      }
+      // Back in front from the background or recents: no ask, however long it was (his rule, 3 Dec 2026). Only a
+      // closed app, starting again, asks (the cold start above).
+      if (s === 'active') wentBackAt.current = 0;
     });
     return () => {
       alive = false;
