@@ -12,7 +12,7 @@ import logging
 
 from django.conf import settings
 
-from . import ai_usage, xai
+from . import ai_usage, ollama, xai
 from .models import AiUsage
 
 log = logging.getLogger("jarvis.compose")
@@ -47,7 +47,9 @@ def compose(kind: str, sender: str, recipient: str, facts: dict, fallback: str, 
             user=None) -> tuple[str, str]:
     """kind: task_for_pa | meeting_with_pa | request_to_md | change_request.
     Returns (message, message in Devanagari), or the fallbacks when the AI is unavailable."""
-    if not (settings.JARVIS_AI_ENABLED and xai.configured()):
+    if not (settings.JARVIS_AI_ENABLED and xai.configured()) or ollama.brain():
+        # The local model (8 Dec 2026) reads too slowly for a nicety with a 4 s budget, and a note queued behind it would
+        # hold up the brain's own turn (one request at a time): the plain template goes out.
         return fallback, fallback_hi
     from . import services  # local import: services imports compose inside its functions
 

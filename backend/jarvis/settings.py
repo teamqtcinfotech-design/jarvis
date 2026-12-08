@@ -167,8 +167,20 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 JARVIS_AI_PROVIDER = os.environ.get("JARVIS_AI_PROVIDER", "openai" if OPENAI_API_KEY else "anthropic").lower()
-JARVIS_AI_KEY = OPENAI_API_KEY if JARVIS_AI_PROVIDER == "openai" else ANTHROPIC_API_KEY
+# The local model (8 Dec 2026): JARVIS_AI_PROVIDER=ollama sends every brain call to Ollama on this server (core/ollama.py),
+# one model for every job (the brain's own copy of Qwen3.5 4B, "jarvis-brain"), thinking off, no key, nothing leaves the
+# box. Measured on the VPS: ~43 prompt tokens read a second, so the brain uses its compact prompt (JARVIS_AI_COMPACT, below).
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "jarvis-brain")
+OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "8192"))            # the window the model reads (the compact prompt is ~5k before the day's turns); its cache sits in the fenced memory
+OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "24h")             # the model stays in memory: no 6 s load before a reply
+OLLAMA_TIMEOUT_SECONDS = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "150"))  # a cold first turn of the day reads the whole prompt
+JARVIS_AI_KEY = OPENAI_API_KEY if JARVIS_AI_PROVIDER == "openai" else "local" if JARVIS_AI_PROVIDER == "ollama" else ANTHROPIC_API_KEY
 JARVIS_AI_ENABLED = env_bool("JARVIS_AI_ENABLED", bool(JARVIS_AI_KEY))
+# The compact brain (core/act.py): the short prompt, the slim tools, fewer open items, less evidence, a shorter window
+# of the day. On by itself for the local model; JARVIS_AI_COMPACT=true tries it on GPT or Claude too.
+JARVIS_AI_COMPACT = env_bool("JARVIS_AI_COMPACT", JARVIS_AI_PROVIDER == "ollama")
+JARVIS_AI_EVIDENCE_CHARS = int(os.environ.get("JARVIS_AI_EVIDENCE_CHARS", "2500" if JARVIS_AI_COMPACT else "0"))  # 0 = evidence.MAX_CHARS
 # A test run on a machine whose .env holds real keys must not ask the real models (money, and answers that change
 # from run to run): the suites that want the real brain say so with JARVIS_REAL_BRAIN_TESTS=1 (core/tests_realbrain.py).
 if len(sys.argv) > 1 and sys.argv[1] == "test" and os.environ.get("JARVIS_REAL_BRAIN_TESTS") != "1":
@@ -183,6 +195,8 @@ JARVIS_NOTE_THREADS = env_bool("JARVIS_NOTE_THREADS", not (len(sys.argv) > 1 and
 
 
 def _model(name: str, claude: str, gpt: str) -> str:
+    if JARVIS_AI_PROVIDER == "ollama":
+        return os.environ.get(name) or OLLAMA_MODEL  # one local model does every job
     return os.environ.get(name) or (gpt if JARVIS_AI_PROVIDER == "openai" else claude)
 
 
@@ -195,7 +209,11 @@ OPENAI_TTS_VOICE = os.environ.get("OPENAI_TTS_VOICE", "cedar")                  
 OPENAI_TRANSCRIBE_MODEL = os.environ.get("OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe")  # what the line heard, for the screen
 OPENAI_LIVE_VAD = os.environ.get("OPENAI_LIVE_VAD", "semantic_vad")        # when the speaker's turn ends: semantic_vad | server_vad
 OPENAI_TRANSCRIBE_LANGUAGE = os.environ.get("OPENAI_TRANSCRIBE_LANGUAGE", "hi")  # the speaker's language for the transcript ("" = guessed)
-OPENAI_SERVICE_TIER = os.environ.get("OPENAI_SERVICE_TIER", "")            # "priority" = faster, steadier brain calls at a higher price; "" = default
+# A WhatsApp text held for a moment is sent by the worker, and (3 Dec 2026) by a sender thread inside this server too,
+# so it goes even where no worker runs; off in tests.
+JARVIS_WHATSAPP_SENDER_THREAD = os.environ.get("JARVIS_WHATSAPP_SENDER_THREAD", "true").lower() == "true" and "test" not in sys.argv
+OPENAI_SERVICE_TIER = os.environ.get("OPENAI_SERVICE_TIER", "")            # "fast" = OpenAI's Fast mode: up to 2.5x quicker, steadier brain calls at twice
+                                                                           # the price (gpt-6.2-sol and -astra, 3 Dec 2026); "" = standard
 OPENAI_LIVE_EAGERNESS = os.environ.get("OPENAI_LIVE_EAGERNESS", "low")  # semantic_vad: low | medium | high | auto; low waits for the whole thought (30 Nov 2026: pieces of one sentence confused the brain)
 # GPT-Live-1.1 (30 Nov 2026): a full-duplex speech-to-speech line through JARVIS's own relay (core/live11.py, `manage.py
 # live11_server`), which holds the OpenAI session (the key never reaches a phone), runs the brain when the model hands
@@ -206,6 +224,11 @@ JARVIS_LIVE_LINE = os.environ.get("JARVIS_LIVE_LINE", "realtime")
 JARVIS_LIVE11_PORT = int(os.environ.get("JARVIS_LIVE11_PORT", "8012"))
 JARVIS_LIVE11_URL = os.environ.get("JARVIS_LIVE11_URL", f"ws://localhost:{JARVIS_LIVE11_PORT}/live")
 OPENAI_LIVE11_MODEL = os.environ.get("OPENAI_LIVE11_MODEL", "gpt-live-1.1")
+# How the Live session hands work over (3 Dec 2026): "client" = every sentence to the phone and the full brain (as since
+# 30 Nov); "responses" = OpenAI runs a small backend model inside the session with JARVIS's forms (work, meeting,
+# reminder, WhatsApp, contact) and a hand_over form for the rest, so a clear order is done in 2–3 s without the brain.
+JARVIS_LIVE11_DELEGATION = os.environ.get("JARVIS_LIVE11_DELEGATION", "client")
+JARVIS_LIVE11_BACKEND_MODEL = os.environ.get("JARVIS_LIVE11_BACKEND_MODEL", "gpt-6.2-sol")
 OPENAI_LIVE11_VOICE = os.environ.get("OPENAI_LIVE11_VOICE", "cedar")                   # a male voice (his rule); nira is the feminine Hindi one, marin the other
 # TaskPanel connector. "mock" = built-in contract double; "live" = the 3 Nov integration door; "gateway" = the real
 # TaskPanel's api.php (contract v1, 23 Nov 2026, core/taskpanel/gateway.py), one token acting as the MD's account.
@@ -233,6 +256,11 @@ JARVIS_AI_ASK_EFFORT = os.environ.get("JARVIS_AI_ASK_EFFORT", "medium")
 # Sol, and his test found Sol's reading "too bad"); the handoff is skipped when both names are the same. Off = the fixed engine.
 JARVIS_AI_ACT_ENABLED = env_bool("JARVIS_AI_ACT_ENABLED", bool(JARVIS_AI_KEY))
 JARVIS_AI_ACT_MODEL = _model("JARVIS_AI_ACT_MODEL", "claude-sonnet-5-5", "gpt-6.2-astra")
+# A plain question (nothing to change, nothing asked of him open) may be read by a cheaper everyday model first (1 Dec 2026:
+# his ask, "Sol for read-only questions, Astra kept for actions"); unsure, it hands the turn to the strong model as before.
+# The default stays the strong model: the bank run of 1 Dec gave Sol problems in 7 of the 8 groups it finished (Astra had
+# passed all 14 on 29 Nov) before the credits ran out mid-run. JARVIS_AI_ACT_READ_MODEL=gpt-6.2-sol switches it on.
+JARVIS_AI_ACT_READ_MODEL = _model("JARVIS_AI_ACT_READ_MODEL", "claude-sonnet-5-5", "gpt-6.2-astra")
 JARVIS_AI_ACT_STRONG_MODEL = _model("JARVIS_AI_ACT_STRONG_MODEL", "claude-opus-5-5", "gpt-6.2-astra")
 JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "low")  # 29 Nov 2026: low 4.05/4.12 s vs medium 4.51/4.76 s a round, same 6/6 twice over
 JARVIS_AI_ANSWER_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_ANSWER_TIMEOUT_SECONDS", "50"))

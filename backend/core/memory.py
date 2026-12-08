@@ -20,7 +20,7 @@ from datetime import date
 import anthropic
 from django.conf import settings
 
-from . import ai_brain, ai_usage, gpt
+from . import ai_brain, ai_usage, brains
 from . import timeutils as tu
 from .models import AiUsage, BankCase, BrainThread, Memory, User
 
@@ -200,10 +200,8 @@ def transcript(messages: list) -> str:
 
 
 def _client():
-    # GPT (core/gpt.py) or Claude: the same calls, the same answer shape (JARVIS_AI_PROVIDER, 27 Nov 2026).
-    if gpt.brain():
-        return gpt.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS)
-    return anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY, timeout=settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS, max_retries=1)
+    # The local model, GPT or Claude: the same calls, the same answer shape (core/brains.py).
+    return brains.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS)
 
 
 def _ask_model(user: User, prompt: str, body: str) -> dict | None:

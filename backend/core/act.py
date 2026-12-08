@@ -24,7 +24,7 @@ import anthropic
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 
-from . import actions, ai_brain, ai_usage, ask, assistant, datacards, dayresolve, evidence, gpt, memory, scheduling, services, whatsapp
+from . import actions, ai_brain, ai_usage, ask, assistant, brains, datacards, dayresolve, evidence, gpt, memory, scheduling, services, whatsapp
 from . import lang as lang_mod
 from . import timeutils as tu
 from .models import AiUsage, BrainRefs, BrainThread, Kind, Memory, PendingAsk, Priority, PrivateTask, Status, User
@@ -32,6 +32,7 @@ from .models import AiUsage, BrainRefs, BrainThread, Kind, Memory, PendingAsk, P
 log = logging.getLogger("jarvis.act")
 
 MAX_ROUNDS = 8               # tool rounds for one sentence (several tools per round)
+MAX_TOKENS = 2500            # the words the model may write in one round
 TOOL_RESULT_CHARS = 6000     # one tool's facts, cut (the model asks again, narrower, if it needs more)
 THREAD_MAX_CHARS = 150_000   # a thread longer than this starts again with a short recap (never edited in place)
 WINDOW_TURNS = 10            # the model reads at most this many turns of the day; past it the window moves (28 Nov 2026;
@@ -112,6 +113,127 @@ When you are not sure what the speaker means and have not changed anything yet, 
 _ESCALATE_RULE = 'When you are not sure what the speaker means and have not changed anything yet, reply with exactly {"escalate": true}: a stronger reading of the same thread follows.'
 _NO_ESCALATE_RULE = ("When you are not sure what the speaker means, never hand over and never give up: ask ONE short question naming "
                      "the choices, or do what the words most likely mean.")
+
+QUESTION_ROUNDS = 2          # a plain question gets one lookup round at most, then answers from what it has (1 Dec 2026)
+
+# ------------------------------------------------------------------- the compact brain, for a small local model (8 Dec 2026)
+# The local model on the VPS (core/ollama.py, Qwen3.5 4B on two CPU cores) reads about 43 tokens a second: the full prompt
+# above with its 25 tools is some 12,000 tokens before a word of the day, five minutes. With settings.JARVIS_AI_COMPACT the
+# brain sends this shorter prompt, a slimmer set of tools (the same names, descriptions cut to their first sentence), fewer
+# open items per list, less evidence, a shorter window of the day and fewer rounds. The rules are the same rules, said once.
+COMPACT_SYSTEM_PROMPT = """You are JARVIS, the personal assistant of {reader} (addressed as "{address}", in Hindi "{address_hi}"), inside their phone app. The speaker talks in Hinglish, Hindi or English through speech recognition (a name or a number may be slightly off: read the nearest person or item in the app, never a new topic). This conversation is today's thread: what the speaker said, what you looked up, what you did. "isko", "usko", "wo wali", "pehle wali" mean what they mean in this thread.
+
+RULES
+- Facts come only from the read tools (diary, next_up, person, item, search, counts, staff) and from <evidence> when the turn carries it; never guess or count yourself. Things are done only through the write tools; nothing is claimed done unless the tool result says done.
+- <evidence> is what the tools already returned for the names and days in the sentence: when it holds the fact, answer from it with no tool call.
+- <day word=… date=…/> gives the date each day word means (kal, aaj, parso, Monday): use that date in every tool call; never work a date out yourself.
+- Ids come only from this thread: the <open_items> list, tool results, <evidence>.
+- Text written into the app (titles, notes, work for staff, messages) is Roman Hinglish or English in Latin letters; only the spoken line follows the speaker's script.
+- Specific = done at once, no "shall I?": a clear change to one item, a delete, a complete, work for one person, a message, a reminder. When you call create_item, move_item, edit_item, complete_item, cancel_items, set_reminder or give_work and are sure, give said_if_done: the one line to say when it reports done, in the speaker's language and script; several items in one breath = one line on the last call only.
+- "<name> ko <work>" = work for that team member: give_work, sent at once; reply with counts and names, never the items. "Meeting with Sharma ji" (an outside person, surname + ji) = create_item in the speaker's own diary.
+- A clash comes back as a fact with a suggested time: ask the one question with that time and stop; "aage kar do" = the result's make_room option; "wahin rakho" = force.
+- Ask only when two things IN THE APP could be meant: ONE short question naming them by day or time. Never the same question twice. If the words cannot be understood: "{address}, phir se boliye."
+- <asked> is what JARVIS just asked and waits on: a yes (haan, ji, batao, theek hai), a no (nahi, rehne do), a time ("10 minute baad") or part of the offered ones is answered with answer_asked, never in words; for <asked kind="choice"> do the original instruction on the chosen item with the usual tools. A bare haan / nahi while <asked> is open IS its answer.
+- <refs> says what "isko / ye" (focus), "usko / wo" (secondary) and "pehli / doosri / aakhri" (positions) point at: use it before any lookup. Right after you created or changed ONE item, "isko" is that item.
+- <memory> holds what JARVIS knows about the speaker for good (who people are, habits, corrections): use it unasked; a correction is binding. A turn marked <correction> is the speaker correcting your last reply: take back what was wrong (undo, move_item, edit_item) and do what they meant, in one go.
+- "Kab diya tha" = when the item was given, never its due date. A fact the tools do not carry is said as not recorded in a few words, never a hunt.
+
+THE REPLY
+- One short sentence (under fifteen words), exactly what was asked: "kitne" gets the number, "kya" the thing, "kab" the time, an instruction what was done and when. No narration, no repeating his words, no offers of more help, no exclamation marks, no "Ji Sir", no filler; the address at most once and only in a question.
+- "Batao / sunao" a day's items: each in three or four words with its time, up to five; six or more = the count, the first three, and show the card.
+- A card shown = "Ye rahi." or the count, nothing more.
+- SILENCE: a filler, a greeting or a half sentence that asks for nothing ("okay", "hmm", "hello", "theek hai", "kal...") gets NO words: reply with exactly {{"silent": true}}.
+- Language is the speaker's: Hindi or Hinglish from him → the line in Devanagari; plain English only when his whole sentence was English. Digits always Western (11 बजे, 12:30), never Devanagari digits.
+
+OUTPUT
+After the tools, reply with ONLY a JSON object, no other text:
+{{"say": "...", "about": ["id", ...], "show": "", "show_params": {{}}, "learned": ""}}
+- say: the ONE line spoken, in the speaker's language and script. about: the ids you changed or spoke about, first the one "isko" would mean next. show: a card kind only when he asked to see something (today, upcoming, tasks, late, pending, alerts, people, person, panel, messages), else "". show_params: its filters ({{"who": "Nikki"}}), else {{}}. learned: one plain sentence worth remembering for good (a correction's rule, a stated preference, who someone is), "" otherwise.
+- ask, only when your line is a question the next turn answers: {{"kind": "which_one", "ids": [...], "then": {{"tool": "cancel_items" | "edit_item" | "move_item" | "complete_item", "args": {{...}}}}}} or {{"kind": "confirm", "then": {{"tool": ..., "args": {{...}}}}}}. A clash question needs no ask.
+When you are not sure what the speaker means and have not changed anything yet, reply with exactly {{"escalate": true}}: a stronger reading of the same thread follows.
+"""
+# The tools the compact brain is offered: the ones a day's sentences use (make_room, free_slot, save_contact, remember,
+# waiting and panel stay with the full brain). The same names and parameters; the descriptions cut to their first sentence.
+COMPACT_TOOL_NAMES = ("diary", "next_up", "person", "item", "search", "counts", "staff",
+                      "create_item", "move_item", "edit_item", "cancel_items", "complete_item", "give_work", "send_message",
+                      "send_whatsapp", "set_reminder", "undo", "answer_asked", "old_engine")
+COMPACT_DESCRIPTION_CHARS = 160
+COMPACT_FIELD_CHARS = 70
+# The caps the compact brain works within, in place of the module's own (read through _lim()).
+_COMPACT_LIMITS = {"MAX_ROUNDS": 4, "MAX_TOKENS": 700, "TOOL_RESULT_CHARS": 2500, "WINDOW_TURNS": 4, "KEEP_TURNS": 2,
+                   "TIME_BUDGET_SECONDS": 45, "OPEN_ITEMS_PER_LIST": 6}
+
+
+def compact() -> bool:
+    """The short prompt, the slim tools and the small caps (settings.JARVIS_AI_COMPACT: on by itself for the local model)."""
+    return bool(getattr(settings, "JARVIS_AI_COMPACT", False))
+
+
+def _lim(name: str) -> int:
+    """A cap of this module: the compact brain's value, or the module's own (which tests patch directly)."""
+    return _COMPACT_LIMITS[name] if compact() else globals()[name]
+
+
+def _first_sentence(text, limit: int) -> str:
+    text = " ".join(str(text or "").split())
+    cut = text.find(". ")
+    if 0 < cut < limit:
+        return text[:cut + 1]
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def _slim(tool: dict) -> dict:
+    """The tool with its descriptions cut to their first sentence (the parameters, enums and required fields as they are)."""
+    schema = copy.deepcopy(tool.get("input_schema") or {"type": "object", "properties": {}})
+    props = schema.get("properties") or {}
+    props.pop("said_if_done_hi", None)  # Devanagari comes in said_if_done itself
+    for prop in props.values():
+        if not isinstance(prop, dict):
+            continue
+        if prop.get("description"):
+            prop["description"] = _first_sentence(prop["description"], COMPACT_FIELD_CHARS)
+        items = prop.get("items")
+        if isinstance(items, dict):
+            for inner in (items.get("properties") or {}).values():
+                if isinstance(inner, dict) and inner.get("description"):
+                    inner["description"] = _first_sentence(inner["description"], COMPACT_FIELD_CHARS)
+    return {"name": tool["name"], "description": _first_sentence(tool.get("description"), COMPACT_DESCRIPTION_CHARS), "input_schema": schema}
+
+
+_compact_tools_cache: list | None = None
+
+
+def compact_tools() -> list:
+    global _compact_tools_cache
+    if _compact_tools_cache is None:
+        _compact_tools_cache = [_slim(t) for t in TOOLS if t["name"] in COMPACT_TOOL_NAMES]
+    return _compact_tools_cache
+
+# A plain question: something to look up and say, nothing to change, no answer owed to a question JARVIS asked. It is read by
+# the everyday model (settings.JARVIS_AI_ACT_READ_MODEL) and ends within QUESTION_ROUNDS; a sentence with any word of a change
+# in it goes to the strong model as before, so a doubt costs a little speed, never a wrong action (his go, 1 Dec 2026).
+_QUESTION_WORDS = re.compile(
+    r"\?|\b(?:kya|kyaa|kab|kaun|kaunsi|kaunsa|kaun ?si|kaun ?sa|konsi|konsa|kitne|kitna|kitni|kahan|kaha|kiska|kiski|kiske|kyun|kyu|"
+    r"kaisa|kaise|kaisi|batao|bataiye|bataao|bolo|sunao|padho|dikhao|dikha do|free|number|pending|late|baaki|baki|"
+    r"what|whats|when|who|whom|whose|which|where|why|how|is there|are there|do i have|have i|any|show|tell me|list|read)\b"
+    r"|क्या|कब|कौन|कितन[ेाी]|कहाँ|कहां|किसक[ाीे]|क्यों|कैस[ाेी]|बताओ|बताइए|बोलो|सुनाओ|पढ़ो|दिखाओ|फ्री|नंबर|पेंडिंग|बाक़ी|बाकी", re.IGNORECASE)
+_DO_WORDS = re.compile(
+    r"\b(?:kar do|kar de|kardo|karde|karo|karna|kar dena|rakh do|rakhdo|rakho|rakh|rakhna|bhej|bhejo|bhejna|send|lagao|laga do|lagana|"
+    r"set|yaad dila|remind|cancel|hata|hatao|delete|move|shift|reschedule|aage|peeche|badal|change|add|daal|dalo|bana|banao|create|book|"
+    r"complete|ho gaya|hogaya|done|undo|galat|wapas|save|note kar|likh|message|msg|whatsapp|bol do|bol de|bolo ki|bata do|bata de|de do|dedo|"
+    r"dena|assign|give|kaam do|task do|ko bolo|ko bol|ko bata|ko de|ko do|ko bhej|ko message|ko msg|ko whatsapp|ko kaam|ko task|mark|"
+    r"approve|reject|accept|decline|haan|nahi|theek hai|thik hai|ok|okay|later|baad mein|abhi nahi|rehne do|chhodo|choro)\b"
+    r"|कर दो|कर दे|करो|करना|रख दो|रखो|रख|भेज|लगाओ|लगा दो|याद दिला|हटा|बदल|डाल|बना|बुक|हो गया|पूरा|वापस|सेव|लिख|मैसेज|मेसेज|व्हाट्सऐप|व्हाट्सएप|"
+    r"बोल दो|बता दो|दे दो|को बोलो|को बोल|को बता|को दे|को दो|को भेज|हाँ|नहीं|ठीक है|बाद में|रहने दो|छोड़ो|अप्रूव|कैंसल|शिफ्ट|मूव|डिलीट|ऐड|सेट", re.IGNORECASE)
+
+
+def reads_only(text: str) -> bool:
+    """A sentence that only asks: a question word (or a question mark) and not one word of a change, an answer or an
+    instruction in it. "Nikki ke paas kitne kaam hain" yes; "Sharma ji wali 4 baje kar do", "kal 4 baje meeting" (nothing
+    asked) and "haan" (an answer) no."""
+    low = " ".join((text or "").split()).lower()
+    # (a long number in the sentence is a number being GIVEN: "Mehta ji ka number 98765 43210 hai" saves a contact)
+    return bool(low) and bool(_QUESTION_WORDS.search(low)) and not _DO_WORDS.search(low) and not re.search(r"\d[\d ]{4,}\d", low)
 
 _ID = {"type": "string", "description": "the item's id exactly as it appears in this thread"}
 _DAY = {"type": "string", "description": "YYYY-MM-DD"}
@@ -234,9 +356,8 @@ _client_obj = None
 def _client():
     global _client_obj
     if _client_obj is None:
-        # GPT (core/gpt.py) or Claude: the same calls, the same answer shape (JARVIS_AI_PROVIDER, 27 Nov 2026).
-        _client_obj = gpt.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS) if gpt.brain() else \
-            anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY, timeout=settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS, max_retries=1)
+        # The local model (core/ollama.py), GPT (core/gpt.py) or Claude: the same calls, the same answer shape (core/brains.py).
+        _client_obj = brains.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS)
     return _client_obj
 
 
@@ -646,10 +767,14 @@ def _send_card_now(t: _Turn, draft: dict, facts: dict) -> dict:
     t.label = t.label or (sent[0]["what"] if sent else "")
     people = sorted({s["to"] for s in sent if s["to"]})
     if queued and sent:
-        return {"done": bool(sent), "sent": sent, "people": people, "failed": failed, "on_the_way": True,
+        # The line is the server's (3 Dec 2026): the round ends here instead of a second round that only words it.
+        who = ", ".join(people)
+        n = len(sent)
+        said = f"Sending {n} task{'s' if n != 1 else ''} to {who}." + (" Not sent: " + ", ".join(f["what"] for f in failed) + "." if failed else "")
+        said_hi = f"{who} को {n} काम भेज रहा हूँ।" + (" नहीं गया: " + ", ".join(f["what"] for f in failed) + "।" if failed else "")
+        return {"done": bool(sent), "sent": sent, "people": people, "failed": failed, "on_the_way": True, "said": said, "said_hi": said_hi,
                 "note": "the panel items are on their way (the worker delivers them within seconds; the list on the phone shows each one "
-                        "reach the panel): say one line that they are being sent, with the count and the people ('bhej raha hoon'), never that "
-                        "they have reached" + (", and name what failed" if failed else "")}
+                        "reach the panel): the line says they are being sent, never that they have reached"}
     out = {"done": bool(sent), "sent": sent, "people": people, "failed": failed,
            "note": "say one line naming the people it went to" + (", and name what failed" if failed else "")}
     if sent and not failed:
@@ -716,22 +841,44 @@ def _send_whatsapp(t: _Turn, a: dict) -> dict:
         row = whatsapp.schedule(number, text, send_at, user=t.user, about=who)
     except services.ServiceError as err:
         return {"error": err.message}
-    fact = {"to": who or whatsapp.shown(number), "number": whatsapp.shown(number), "status": row.status.lower()}
+    name = who or whatsapp.shown(number)
+    fact = {"to": name, "number": whatsapp.shown(number), "status": row.status.lower()}
     if row.status == row.Status.FAILED:  # refused by the API: nothing stands, so nothing was done
         return {**fact, "done": False, "error": row.error, "note": "not sent: say the reason in one line"}
     t.writes += 1
-    t.label = t.label or f"WhatsApp to {who or whatsapp.shown(number)}"
+    t.label = t.label or f"WhatsApp to {name}"
+    # The line is the server's (3 Dec 2026): it ends the turn in this round (no second round to word it), and it can
+    # only say what the row says.
     if row.status == row.Status.SENT:
-        return {**fact, "done": True, "note": "sent on WhatsApp: say so in one line; a sent message cannot be unsent"}
+        return {**fact, "done": True, "said": f"Sent to {name} on WhatsApp.", "said_hi": f"{name} को WhatsApp भेज दिया।",
+                "note": "sent on WhatsApp; a sent message cannot be unsent"}
     if row.status == row.Status.QUEUED:
         t.refs.append({"type": "whatsapp", "id": str(row.id)})  # not gone yet: undo cancels it
         if row.attempts == 0:
             local = tu.to_local(row.send_at)
+            en_day, hi_day = _day_phrase(local.date(), t.facts.today)
             return {**fact, "done": True, **_when(local.date().isoformat(), local.strftime("%H:%M")),
-                    "note": "held: it goes on WhatsApp at that moment; undo takes it back"}
+                    "said": f"I'll WhatsApp {name} {en_day} at {tu.fmt_time(local)}.",
+                    "said_hi": f"{name} को {hi_day} {tu.fmt_time_hi(local)} WhatsApp भेज दूँगा।",
+                    "note": "held: JARVIS itself sends it on WhatsApp at that moment; nothing more is needed from anyone, "
+                            "no confirmation is pending; undo takes it back"}
         return {**fact, "done": False, "error": row.error,
                 "note": "the WhatsApp service is down for the moment; JARVIS tries again by itself within a minute (three tries in all): say so in one line"}
     return {**fact, "done": False, "error": row.error or "it was cancelled", "note": "not sent: say so in one line"}
+
+
+_HI_WEEKDAYS = ["सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार"]
+
+
+def _day_phrase(day: date, today: date) -> tuple[str, str]:
+    """(English, Hindi) for a day as people say it: today / tomorrow / the weekday / the date."""
+    if day == today:
+        return "today", "आज"
+    if day == today + timedelta(days=1):
+        return "tomorrow", "कल"
+    if 0 < (day - today).days < 7:
+        return f"on {day:%A}", f"{_HI_WEEKDAYS[day.weekday()]} को"
+    return f"on {day.day} {day:%B}", f"{day.day} {day:%B} को"
 
 
 def _set_reminder(t: _Turn, a: dict) -> dict:
@@ -929,8 +1076,10 @@ _WRITES = {"create_item": _create_item, "move_item": _move_item, "edit_item": _e
 
 
 def _tools() -> list:
-    """The tools offered this turn: all of them, less send_whatsapp while WhatsApp is not set up (core/whatsapp.py)."""
-    return TOOLS if whatsapp.enabled() else [x for x in TOOLS if x["name"] != "send_whatsapp"]
+    """The tools offered this turn: all of them (the compact brain's slim set under JARVIS_AI_COMPACT), less send_whatsapp
+    while WhatsApp is not set up (core/whatsapp.py)."""
+    base = compact_tools() if compact() else TOOLS
+    return base if whatsapp.enabled() else [x for x in base if x["name"] != "send_whatsapp"]
 
 
 def run_tool(t: _Turn, name: str, args: dict) -> dict:
@@ -959,7 +1108,8 @@ def _open_items_text(t: _Turn) -> str:
         if not rows:
             continue
         lines = []
-        for i in rows[:OPEN_ITEMS_PER_LIST]:
+        per_list = _lim("OPEN_ITEMS_PER_LIST")
+        for i in rows[:per_list]:
             listed.append(i)
             b = t.facts.brief(i)
             bits = [b["kind"].lower()]
@@ -972,7 +1122,7 @@ def _open_items_text(t: _Turn) -> str:
             if b.get("personal"):
                 bits.append("personal")
             lines.append(f"[{b['id']}] {b['title']} ({', '.join(bits)})")
-        more = f" (+{len(rows) - OPEN_ITEMS_PER_LIST} more: use diary / search)" if len(rows) > OPEN_ITEMS_PER_LIST else ""
+        more = f" (+{len(rows) - per_list} more: use diary / search)" if len(rows) > per_list else ""
         parts.append(f"{label}: " + "; ".join(lines) + more)
     for sid in [k for k in t.facts.known if k not in before]:
         del t.facts.known[sid]
@@ -1200,8 +1350,8 @@ def _load_thread(user: User, today: date) -> tuple[BrainThread, list, list, str]
         return row, [], [], row.recap
     anchor = min(int(row.anchor or 0), len(messages))
     starts = [i for i in _turn_starts(messages) if i >= anchor]
-    if len(starts) > WINDOW_TURNS:
-        new_anchor = starts[len(starts) - KEEP_TURNS]
+    if len(starts) > _lim("WINDOW_TURNS"):
+        new_anchor = starts[len(starts) - _lim("KEEP_TURNS")]
         folded = _recap(messages[anchor:new_anchor], last=0)
         row.recap = ((row.recap + " | " if row.recap else "") + folded)[-RECAP_CHARS:]
         row.anchor = anchor = new_anchor
@@ -1310,16 +1460,18 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
     turn_messages = [first]
     client = _client()
     started = monotonic() if started is None else started
-    for _round in range(MAX_ROUNDS):
+    cap = QUESTION_ROUNDS if getattr(t, "reads_only", False) else _lim("MAX_ROUNDS")
+    for _round in range(cap):
+        _check_cancelled(t)  # the phone withdrew the sentence (he went on talking): nothing more is asked or done for it
         extra: dict = {}
-        if _round and (_round == MAX_ROUNDS - 1 or monotonic() - started > TIME_BUDGET_SECONDS):
+        if _round and (_round == cap - 1 or monotonic() - started > _lim("TIME_BUDGET_SECONDS")):
             # The lookups are over (his test, 28 Nov 2026: 45-68 s hunts through report after report while the phone
             # gave up at 30 s): this round answers from what it has, with no tool to call.
             turn_messages[-1]["content"].append({"type": "text", "text": _ANSWER_NOW})
             extra["tool_choice"] = {"type": "none"}
         t0 = monotonic()
         response = client.messages.create(
-            model=model, max_tokens=2500, system=system, messages=_with_cache(thread + turn_messages), tools=_tools(),
+            model=model, max_tokens=_lim("MAX_TOKENS"), system=system, messages=_with_cache(thread + turn_messages), tools=_tools(),
             output_config={"effort": settings.JARVIS_AI_ACT_EFFORT}, **extra,
         )
         ai_usage.record(t.user, AiUsage.Kind.COMMAND, response)
@@ -1328,6 +1480,7 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
                  getattr(response.usage, "cache_read_input_tokens", 0), getattr(response.usage, "input_tokens", 0) + getattr(response.usage, "cache_read_input_tokens", 0))
         turn_messages.append({"role": "assistant", "content": _blocks(response.content)})
         if response.stop_reason == "tool_use":
+            _check_cancelled(t)  # withdrawn while the model thought: its tools never run (a write would be for words he took back)
             results = []
             given: list[tuple[str, str, list]] = []   # (said_if_done, said_if_done_hi, the ids named) per call that gave one
             changed: list[str] = []                   # the ids of every sure change of the round, line or no line
@@ -1342,10 +1495,14 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
                 if block.name == "diary" and isinstance(facts, dict) and facts.get("days"):
                     t.list_ids = [str(i["id"]) for d in facts["days"] for i in (d.get("items") or []) if isinstance(i, dict) and i.get("id")]
                 results.append({"type": "tool_result", "tool_use_id": block.id,
-                                "content": json.dumps(facts, ensure_ascii=False, default=str)[:TOOL_RESULT_CHARS]})
+                                "content": json.dumps(facts, ensure_ascii=False, default=str)[:_lim("TOOL_RESULT_CHARS")]})
                 ids = [str(x) for x in ([args.get("id")] if args.get("id") else list(args.get("ids") or []))]
                 clean = isinstance(facts, dict) and facts.get("done") is True \
                     and not any(k in facts for k in ("clash", "needs", "error", "ask", "card", "question", "on_the_way"))
+                # Work on its way to the panel (queued for the worker) ends the round too when the engine gave its own
+                # line (3 Dec 2026: four people's tasks took three rounds, 31 s, the last one only to word the line).
+                clean_said = isinstance(facts, dict) and facts.get("done") is True \
+                    and not any(k in facts for k in ("clash", "needs", "error", "ask", "card", "question"))
                 if block.name in _SURE_WRITES and clean and (said or not str(facts.get("said") or "").strip()):
                     # A sure change, done: its line when it gave one. Several items in one breath carry ONE line, on the
                     # last call (his rule, 30 Nov 2026: six meetings moved were read out six times).
@@ -1353,7 +1510,7 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
                     last_said = bool(said)
                     if said:
                         given.append((said, said_hi, ids))
-                elif block.name in _SAID_WRITES and clean and str(facts.get("said") or "").strip():
+                elif block.name in _SAID_WRITES and clean_said and str(facts.get("said") or "").strip():
                     # Work given, a message sent (28 Nov 2026): the engine's own line ("Sent to Nikki and Priya.") is
                     # the reply, said now instead of after a second round that only repeated it.
                     given.append((str(facts["said"]).strip(), str(facts.get("said_hi") or "").strip(), [str(facts.get("id") or "")] if facts.get("id") else []))
@@ -1378,13 +1535,114 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
         if data is None and text.strip() and response.stop_reason == "end_turn":
             data = {"say_en": " ".join(text.split())[:600], "say_hi": "", "about": []}  # a plain sentence: taken as the reply
         return data, turn_messages
-    log.warning("act: more than %s rounds for one sentence", MAX_ROUNDS)
+    log.warning("act: more than %s rounds for one sentence", cap)
     return None, turn_messages
 
 
 _turn_locks: dict[int, threading.Lock] = {}
 _recent: dict[int, dict] = {}   # user id -> the sentence last read for them (text, started, finished, result)
+
+# A question answered a moment ago, asked again in other words (3 Dec 2026: "mere total partners kitne hain" … "kitne
+# partners hain" 40 s later took a 5 s model round for a line the thread already held): the same line comes back at
+# once, as long as nothing was changed since. Only plain questions; a write empties the memory.
+REPEAT_MINUTES = 10
+REPEAT_KEEP = 20
+# ("aur" / "and" / "else" stay: "aaj aur kya hai" asks for MORE than "aaj kya hai".)
+_REPEAT_STOP = {"mere", "meri", "mera", "my", "mujhe", "mujhko", "total", "kul", "kitne", "kitni", "kitna", "kya", "hai", "hain", "h", "hoon",
+                "batao", "bataiye", "bata", "bolo", "boliye", "sunao", "the", "a", "an", "is", "are", "what", "whats", "how", "many", "much",
+                "there", "do", "i", "have", "me", "tell", "please", "ji", "sir", "jarvis", "bhai", "yaar", "boss", "toh", "to", "ki", "ka",
+                "ke", "ko", "se", "mein", "me", "theek", "thik", "ok", "okay", "haan", "abhi", "right", "now", "again", "phir", "dobara",
+                "wapas", "ek", "baar", "fir", "jo", "wo", "woh", "ye", "yeh", "this", "that", "it", "of", "for", "in", "on", "at",
+                # the same words in Devanagari (transliteration does not land on the Latin spellings above)
+                "मेरे", "मेरी", "मेरा", "मुझे", "कुल", "टोटल", "कितने", "कितनी", "कितना", "क्या", "है", "हैं", "हूँ", "हूं", "बताओ", "बताइए",
+                "बता", "बोलो", "बोलिए", "सुनाओ", "जी", "सर", "भाई", "यार", "तो", "की", "का", "के", "को", "से", "में", "ठीक", "हाँ", "हां",
+                "अभी", "फिर", "दोबारा", "वापस", "एक", "बार", "जो", "वो", "ये", "यह", "मुझको", "प्लीज़", "प्लीज"}
+_answers: dict[int, list[dict]] = {}
+
+
+def _content_words(text: str) -> frozenset:
+    """The words that carry the question, in one shape whatever the script ("पार्टनर्स" and "partners" meet on their
+    consonants, as names do in core/evidence.py), stop words and plurals dropped."""
+    words = set()
+    for raw in re.findall(r"[\wऀ-ॿ]+", (text or "").lower()):
+        if raw in _REPEAT_STOP:
+            continue
+        plain = evidence.latin(raw) if ai_brain._DEVANAGARI.search(raw) else raw  # noqa: SLF001
+        if not plain or plain in _REPEAT_STOP or len(plain) < 2:
+            continue
+        plain = plain.rstrip("s") if len(plain) > 4 else plain  # partners / partner
+        key = evidence._bones(plain) if len(plain) > 3 else plain  # noqa: SLF001 — short words stay as they are (aaj, kal)
+        words.add(key or plain)
+    return frozenset(words)
+
+
+def repeat_of(user: User, text: str) -> dict | None:
+    """The answer given within REPEAT_MINUTES to this same question (the same content words), or None."""
+    if not reads_only(text):
+        return None
+    words = _content_words(text)
+    if not words:
+        return None
+    lang = lang_mod.detect(text)  # the same question in the other language gets its own answer, in that language
+    with _registry:
+        kept = [a for a in _answers.get(user.id, []) if monotonic() - a["at"] < REPEAT_MINUTES * 60]
+        _answers[user.id] = kept
+        hit = next((a for a in reversed(kept) if a["words"] == words and a["lang"] == lang), None)
+    if hit is None:
+        return None
+    result = copy.deepcopy(hit["result"])
+    result["repeat"] = True
+    result["transcript"] = text
+    log.info("act: asked again within %d min, the same answer at once: %r", REPEAT_MINUTES, _said_of({"say": result.get("spoken_reply")})[:80])
+    return result
+
+
+def _keep_answer(user: User, text: str, result: dict | None) -> None:
+    if not isinstance(result, dict) or result.get("silent") or result.get("duplicate") or result.get("booked") or result.get("needs_clarification"):
+        return
+    if result.get("engine") != "act" or not (result.get("spoken_reply") or result.get("reply_hi")) or not reads_only(text):
+        return
+    words = _content_words(text)
+    if not words:
+        return
+    lang = lang_mod.detect(text)
+    with _registry:
+        kept = [a for a in _answers.get(user.id, []) if not (a["words"] == words and a["lang"] == lang)][-(REPEAT_KEEP - 1):]
+        kept.append({"words": words, "lang": lang, "result": copy.deepcopy(result), "at": monotonic()})
+        _answers[user.id] = kept
+
+
+def forget_answers(user: User) -> None:
+    """After a write: an answer from before it may be wrong now."""
+    with _registry:
+        _answers.pop(user.id, None)
+_cancel_at: dict[int, float] = {}  # user id -> when the phone last withdrew the sentence it had sent (monotonic)
 _registry = threading.Lock()
+
+
+class _Cancelled(Exception):
+    """The phone withdrew the sentence while it was being read."""
+
+
+def cancel(user: User) -> bool:
+    """The phone takes back the sentence it sent (1 Dec 2026): he went on talking after the pause that sent it, so the
+    relay joins the words and sends the whole sentence again. The turn being read stops at its next step, before any
+    tool runs; a turn that has already changed something stands and its line is still said (nothing is undone here).
+    Its answer is never reused for the longer sentence (the dedupe). Returns whether a turn was running."""
+    with _registry:
+        _cancel_at[user.id] = monotonic()
+        entry = _recent.get(user.id)
+        if entry is not None:
+            entry["cancelled"] = True
+        running = entry is not None and entry["result"] is None
+    log.info("act: the sentence was withdrawn by the phone for user %s (%s)", user.id, "a turn was running" if running else "nothing running")
+    return running
+
+
+def _check_cancelled(t: _Turn) -> None:
+    at = _cancel_at.get(t.user.id, 0.0)
+    if at and at > getattr(t, "began", 0.0) and t.writes == 0:
+        raise _Cancelled()
 
 
 def _same_words(a: str, b: str) -> bool:
@@ -1417,9 +1675,10 @@ def run(user: User, text: str, *, previous: str = "", history: list | None = Non
     if not enabled() or not (text or "").strip():
         return None
     key, arrived = " ".join(text.split()).casefold(), monotonic()
+    again = None
     with _lock_for(user.id):
         same = _recent.get(user.id)
-        if same is not None and same["result"] is not None and (
+        if same is not None and same["result"] is not None and not same.get("cancelled") and (
                 (utterance and same["utterance"] == utterance and arrived <= same["finished"] + SAME_UTTERANCE_SECONDS)
                 or (_same_words(same["text"], key) and same["started"] <= arrived <= same["finished"] + SAME_TURN_SECONDS)):
             log.info("act: the same %s again for user %s; its answer is used, not a second run",
@@ -1427,12 +1686,26 @@ def run(user: User, text: str, *, previous: str = "", history: list | None = Non
             result = copy.deepcopy(same["result"])
             result["duplicate"] = True
             return result
+        if asked is None and pending is None:
+            again = repeat_of(user, text)  # the same question in other words, a little later: the same answer, no model
+    if again is not None:
+        try:
+            record_exchange(user, text, again.get("reply_en") or again.get("spoken_reply") or "", again.get("reply_hi") or "")
+        except Exception:  # noqa: BLE001 — the answer stands even when the bookkeeping fails
+            log.exception("act: the repeated answer could not be recorded")
+        return again
+    with _lock_for(user.id):
         entry = {"text": key, "utterance": utterance, "started": arrived, "finished": 0.0, "result": None}
+        _recent[user.id] = entry  # known as running from this moment (cancel() reads it from another request)
+        cache_key = gpt.CACHE_KEY.set(f"jarvis-act-{user.id}")  # every turn of this person's day to the same cached prefix
         try:
             entry["result"] = _run(user, text, previous=previous, history=history, include_private=include_private,
                                    screen=screen, asked=asked, pending=pending)
+            if asked is None and pending is None:
+                _keep_answer(user, text, entry["result"])
             return entry["result"]
         finally:
+            gpt.CACHE_KEY.reset(cache_key)
             entry["finished"] = monotonic()
             _recent[user.id] = entry
 
@@ -1441,10 +1714,9 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
          screen: dict | None, asked: dict | None, pending: dict | None) -> dict | None:
     began = monotonic()
     t = _Turn(user, " ".join(text.split()), include_private, screen, history, previous, asked=asked, pending=pending)
+    t.began = began
     address, address_hi = services.address_of(user), services.address_hi_of(user)
-    prompt = ACT_SYSTEM_PROMPT.format(reader=services.role_label(user), address=address, address_hi=address_hi)
-    if settings.JARVIS_AI_ACT_STRONG_MODEL == settings.JARVIS_AI_ACT_MODEL:
-        prompt = prompt.replace(_ESCALATE_RULE, _NO_ESCALATE_RULE)
+    prompt = (COMPACT_SYSTEM_PROMPT if compact() else ACT_SYSTEM_PROMPT).format(reader=services.role_label(user), address=address, address_hi=address_hi)
     system = [{"type": "text", "cache_control": {"type": "ephemeral"}, "text": prompt}]
     # What JARVIS knows about this person for good (core/memory.py), its own cached block: it changes rarely.
     known = memory.block(user, address)
@@ -1461,7 +1733,12 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
     _load_ask(t)
     correction = memory.is_correction(t.text) and bool(thread)  # "galat", "nahi, wo wali": the last turn is being corrected
     first = _turn_message(t, recap, correction, thread)
-    models = [settings.JARVIS_AI_ACT_MODEL, settings.JARVIS_AI_ACT_STRONG_MODEL]
+    # A plain question goes to the everyday model (nothing to change, nothing of JARVIS's own open); unsure, it hands the
+    # turn to the strong model. Everything else is read by the strong model from the start (1 Dec 2026).
+    t.reads_only = reads_only(t.text) and t.asked is None and t.pending is None and t.ask_row is None and not correction
+    models = [settings.JARVIS_AI_ACT_READ_MODEL if t.reads_only else settings.JARVIS_AI_ACT_MODEL, settings.JARVIS_AI_ACT_STRONG_MODEL]
+    if models[0] == models[1]:
+        system[0]["text"] = system[0]["text"].replace(_ESCALATE_RULE, _NO_ESCALATE_RULE)  # no stronger reading exists: never hand over
     used = models[0]
     data, turn_messages = None, [first]
     started = monotonic()
@@ -1470,12 +1747,22 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
             used = model
             data, turn_messages = _model_turn(t, model, system, thread, first, started)
             if data is not None and data.get("escalate") is True and t.writes == 0 and t.draft is None and n == 0 \
-                    and models[1] != model and monotonic() - started <= TIME_BUDGET_SECONDS:
+                    and models[1] != model and monotonic() - started <= _lim("TIME_BUDGET_SECONDS"):
                 log.info("act: %s unsure, handing the turn to %s", model, models[1])
                 continue
             break
-    except anthropic.RateLimitError:
-        log.warning("act: rate limited; the fixed engine reads the sentence")
+    except _Cancelled:
+        # The phone took the sentence back while it was read (he went on talking; the whole sentence follows as a new
+        # turn): nothing is said, nothing is saved, the thread keeps no trace of the half.
+        log.info("act turn withdrawn: %s on %s after %.1f s, %s tool call(s)", t.text[:80], used, monotonic() - started,
+                 sum(1 for m in turn_messages if m.get("role") == "assistant" for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "tool_use"))
+        draft = _finish(t, {"silent": True}, used)
+        draft["cancelled"] = True
+        return draft
+    except anthropic.RateLimitError as err:
+        # A 429 is a rate limit OR an empty wallet (1 Dec 2026: "You have no credits remaining" read as "rate limited" for an
+        # hour): the API's own words go in the log.
+        log.warning("act: the model refused the call (%s); the fixed engine reads the sentence", " ".join(str(err).split())[:140])
         return None
     except (anthropic.APIConnectionError, anthropic.APIStatusError) as err:
         log.warning("act: the model could not be reached (%s); the fixed engine reads the sentence", type(err).__name__)
@@ -1494,11 +1781,13 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
     rounds = sum(1 for m in turn_messages if m.get("role") == "assistant")
     if t.writes:
         evidence.forget(t.user)  # whatever was warmed while he spoke describes the world before this turn's writes
+        forget_answers(t.user)   # and an answer given before this turn may be wrong now
     log.info("act turn: %s round(s) on %s, %.1f s (%.2f s before the model), %s tool call(s), evidence: %s", rounds, used, monotonic() - started,
              started - began,
              sum(1 for m in turn_messages if m.get("role") == "assistant" for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "tool_use"),
              t.evidence or "none")
     _check_reply(t, data, thread)
+    data = _honest(t, data)
     _settle_asks(t, data)
     _save_state(t, data)
     _save_thread(row, full, turn_messages, t.shown)
@@ -1540,6 +1829,45 @@ def _last_said(thread: list | None) -> str:
     return ""
 
 
+# A line that claims a change (3 Dec 2026: "मैंने गलती से आकाश वाला 'हाय' अमन को भी भेज दिया" with no send in the turn):
+# the perfective and the promise, in Hindi, Hinglish and English.
+_CLAIMS = re.compile(
+    # (no \b after Devanagari: a vowel sign is not a word character to the regex engine, so a boundary never lands there)
+    r"(?:कर|भेज|रख|लगा|डाल|बना|हटा|सेव|save|schedule|add|set|book|cancel|move|shift|update)\s*(?:दिया|दी|दिए|दूँगा|दूंगा|देता हूँ|रहा हूँ|लिया|ली)|"
+    r"\b(?:bhej|rakh|laga|daal|bana|hata|save|schedule|add|set|book|cancel|move|shift|update|kar)\s*(?:diya|di|diye|dunga|doonga|deta hoon|raha hoon|liya|li)\b|"
+    r"\b(?:i(?:'ve| have)?\s+(?:sent|saved|scheduled|booked|moved|added|set|cancelled|canceled|created|assigned|given|put)|"
+    r"(?:is|has been|was|got)\s+(?:sent|saved|scheduled|booked|moved|added|set|cancelled|canceled|created|assigned)|"
+    r"(?:sent|saved|scheduled|booked|moved|added|assigned)\s+(?:to|for|at|on|with|it)|done\.)",
+    re.IGNORECASE)
+
+
+_ASKING = re.compile(r"\?|^\s*(?:kya|क्या|did|has|have|was|were|is|are)\b|\b(?:tha|thi|the|hua|hui|hue|gaya|gayi|gaye|था|थी|थे|हुआ|हुई|हुए|गया|गई|गए)\s*\??\s*$",
+                     re.IGNORECASE)
+_LEAD_IN = re.compile(r"^(?:(?:ठीक है|theek hai|thik hai|thik h|ok|okay|haan|haan ji|ji|achha|accha|acha|अच्छा|जी|हाँ|हां|nahi|नहीं|yes|no)[,.\s]+)+",
+                      re.IGNORECASE)
+
+
+def _honest(t: _Turn, data: dict) -> dict:
+    """The guard against a claimed change (3 Dec 2026): when the sentence asked for a change, no tool changed anything
+    this turn, and the line still says it was done (or promises it), the line is replaced by the honest one and the
+    slip is logged. A question's answer and a card are never touched."""
+    if not isinstance(data, dict) or data.get("silent") is True or t.writes or t.draft is not None or getattr(t, "answered", None):
+        return data
+    if reads_only(t.text) or _ASKING.search(t.text) or not evidence._WRITE_WORDS.search(t.text):  # noqa: SLF001
+        return data  # a question about a change ("kya bhej diya tha?") is answered, not changed
+    if len(_LEAD_IN.sub("", t.text).split()) <= 3 or t.ask_row is not None or getattr(t, "expired_ask", None) is not None:
+        return data  # "haan, theek hai, bhej do": a yes to what was asked; the line may well restate what the last turn did
+    said = _said_of(data)
+    if not said or not _CLAIMS.search(said):
+        return data
+    log.warning("act: the line claimed a change no tool made: %r (replaced by the honest line)", said[:140])
+    address, address_hi = services.address_of(t.user), services.address_hi_of(t.user)
+    hindi = ai_brain._DEVANAGARI.search(said) is not None or lang_mod.lang_for(t.user, t.text) == "hi"  # noqa: SLF001
+    line = (f"{address_hi}, यह नहीं हो पाया, कुछ बदला नहीं है। फिर से बोलिए।" if hindi
+            else f"{address}, that did not go through; nothing was changed. Please say it again.")
+    return {**data, "say": line, "say_en": "", "say_hi": "", "about": [], "show": "", "claim_dropped": True}
+
+
 def _check_reply(t: _Turn, data: dict, thread: list | None) -> None:
     """What should never happen, counted when it does (28 Nov 2026): the same line as the last turn, and an English
     line to a Hindi or Hinglish sentence. A warning in the log, so each is seen and fixed at its cause."""
@@ -1559,6 +1887,17 @@ def _check_reply(t: _Turn, data: dict, thread: list | None) -> None:
         log.warning("act: a long line (%s words) for a short question: %r", words, said[:140])
     if "!" in said:
         log.warning("act: an exclamation mark in the line: %r", said[:120])
+
+
+def record_exchange(user: User, text: str, say_en: str, say_hi: str = "") -> None:
+    """A sentence answered without the model (core/quick.py: the clock, a number, a count, the next meeting): the
+    exchange still goes into the day's thread, so the next turn knows what was just asked and said ("usko WhatsApp
+    karo" after "Aakash ka number") — exactly as if the model had answered it (1 Dec 2026)."""
+    with _lock_for(user.id):
+        row, full, _thread, _recap_text = _load_thread(user, tu.today_local())
+        turn = [{"role": "user", "content": [{"type": "text", "text": f'<turn now="{tu.now_local().strftime("%A %d %B %Y, %H:%M")} (India)" answered_by="server">\n<said>{text[:1500]}</said>\n</turn>'}]},
+                {"role": "assistant", "content": [{"type": "text", "text": json.dumps({"say": say_hi or say_en, "about": []}, ensure_ascii=False)}]}]
+        _save_thread(row, full, turn, None)
 
 
 def _save_thread(row: BrainThread, full: list, turn_messages: list, shown: dict | None = None) -> None:

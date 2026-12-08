@@ -16,7 +16,7 @@ import re
 import anthropic
 from django.conf import settings
 
-from . import ai_usage, gpt, hinglish_parser
+from . import ai_usage, brains, hinglish_parser
 from .models import AiUsage
 
 log = logging.getLogger("jarvis.ai")
@@ -299,7 +299,10 @@ SPEAK_HI: <if reply_language is hi, the same answer in natural Devanagari Hindi 
 
 
 def ai_key() -> str:
-    """The key of the provider that thinks (JARVIS_AI_PROVIDER, 27 Nov 2026): OpenAI's GPT or Claude."""
+    """The key of the provider that thinks (JARVIS_AI_PROVIDER, 27 Nov 2026): OpenAI's GPT or Claude. The local model
+    (8 Dec 2026) needs no key: "local" stands for one, so the brain counts as available."""
+    if settings.JARVIS_AI_PROVIDER == "ollama":
+        return "local"
     return settings.OPENAI_API_KEY if settings.JARVIS_AI_PROVIDER == "openai" else settings.ANTHROPIC_API_KEY
 
 
@@ -314,11 +317,7 @@ _answer_client = None
 def _get_client():
     global _client
     if _client is None:
-        _client = gpt.client(settings.JARVIS_AI_TIMEOUT_SECONDS) if gpt.brain() else anthropic.Anthropic(
-            api_key=settings.ANTHROPIC_API_KEY,
-            timeout=settings.JARVIS_AI_TIMEOUT_SECONDS,
-            max_retries=1,
-        )
+        _client = brains.client(settings.JARVIS_AI_TIMEOUT_SECONDS)  # the local model, GPT or Claude (core/brains.py)
     return _client
 
 
@@ -326,11 +325,7 @@ def _get_answer_client():
     """Separate client with a longer timeout: answers may run several web searches."""
     global _answer_client
     if _answer_client is None:
-        _answer_client = gpt.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS) if gpt.brain() else anthropic.Anthropic(
-            api_key=settings.ANTHROPIC_API_KEY,
-            timeout=settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS,
-            max_retries=1,
-        )
+        _answer_client = brains.client(settings.JARVIS_AI_ANSWER_TIMEOUT_SECONDS)
     return _answer_client
 
 
@@ -390,8 +385,8 @@ def interpret(text: str, context: dict, staff_names: list[str], has_pending_requ
                     data.setdefault("more_items", [])
                     data["engine"] = "ai"
                     return data
-            except anthropic.RateLimitError:
-                log.warning("AI rate limited; using rule parser.")
+            except anthropic.RateLimitError as err:
+                log.warning("AI refused the call (%s); using rule parser.", " ".join(str(err).split())[:140])  # a rate limit, or no credits left
             except anthropic.BadRequestError as exc:
                 # The request itself was refused (a schema the API will not compile, most likely): say why, and try
                 # once more with the smaller schema.
@@ -501,8 +496,8 @@ def answer(question: str, history: list[dict] | None = None, *, user=None, addre
         if not show:
             return reply(f"Sorry {address}, I couldn't find a clear answer. Could you ask it another way?", "ai")
         return reply(show, "ai", speak_hi if lang == "hi" else "", _sources(response))
-    except anthropic.RateLimitError:
-        log.warning("AI rate limited while answering.")
+    except anthropic.RateLimitError as err:
+        log.warning("AI refused the call while answering (%s).", " ".join(str(err).split())[:140])
     except anthropic.APIStatusError as exc:
         log.warning("AI API error %s while answering.", exc.status_code)
     except anthropic.APIConnectionError:
@@ -534,8 +529,8 @@ def briefing(facts: dict, fallback_text: str, user=None) -> tuple[str, str]:
         text = _first_text(response).strip()
         if text:
             return text, "ai"
-    except anthropic.RateLimitError:
-        log.warning("AI rate limited; briefing template used.")
+    except anthropic.RateLimitError as err:
+        log.warning("AI refused the call (%s); briefing template used.", " ".join(str(err).split())[:140])
     except anthropic.APIStatusError as exc:
         log.warning("AI API error %s; briefing template used.", exc.status_code)
     except anthropic.APIConnectionError:

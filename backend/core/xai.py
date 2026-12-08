@@ -15,7 +15,7 @@ import time
 import requests
 from django.conf import settings
 
-from . import gpt
+from . import gpt, ollama
 
 log = logging.getLogger("jarvis.xai")
 
@@ -75,6 +75,14 @@ def responses(*, model: str, input, instructions: str | None = None, tools: list
               max_output_tokens: int | None = None, conversation_id: str | None = None, store: bool = False,
               timeout: float | None = None) -> dict:
     """One call to POST /responses. Returns the raw response JSON (use output_text / function_calls on it)."""
+    if ollama.brain():
+        # The local model answers these too, in the same shape (core/ollama.py, 8 Dec 2026).
+        try:
+            return ollama.responses(model=model, input=input, instructions=instructions, tools=tools, tool_choice=tool_choice,
+                                    json_schema=json_schema, schema_name=schema_name, reasoning_effort=reasoning_effort,
+                                    max_output_tokens=max_output_tokens, timeout=timeout)
+        except ollama.OllamaError as err:
+            raise XaiError(err.status, err.message, err.body) from err
     if gpt.brain():
         # The GPT brain answers these too, in the same shape (the Grok model names map onto its own).
         try:

@@ -15,7 +15,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
-from . import ai_brain, ai_usage, assistant, conversation, datacards, lang, livevoice, push, services, sessions, xai
+from . import ai_brain, ai_usage, assistant, brains, conversation, datacards, lang, livevoice, push, services, sessions, xai
 from . import timeutils as tu
 from .idempotency import error, idempotent
 from .models import (
@@ -234,6 +234,9 @@ class MeView(APIView):
             "language": lang.current(u),  # the language JARVIS is speaking to this person right now ("hi" / "en")
             "features": {
                 "ai": ai_brain.ai_available(),
+                # No live voice line on this server: the phone goes straight to its own recogniser instead of trying
+                # the line three times first.
+                "live": livevoice.available(),
                 "taskpanel": {**tp_client().describe(), "linked": services.user_link(u) is not None},
             },
         })
@@ -254,6 +257,7 @@ class HealthView(APIView):
         return Response({
             "server_time": tu.now_local().isoformat(),
             "ai": {"enabled": ai_brain.ai_available()},
+            "brain": brains.describe(),  # which model thinks, and what its last call cost in seconds (the local one shows its reading speed)
             "voice": xai.describe() if settings.JARVIS_GROK_VOICE else "off (phone voice)",
             "push": push.describe(),
             # Phones registered for live push for THIS login, and what the last push attempt did.
@@ -847,6 +851,20 @@ class LiveToolView(APIView):
         log.info("live tool %s: %.1f s (%s, %s)%s%s", d["name"], time.monotonic() - started, draft.get("engine") or "engine", draft.get("model") or "",
                  f" utterance {d['utterance_id']}" if d.get("utterance_id") else "", " DUPLICATE" if draft.get("duplicate") else "")
         return Response(draft)
+
+
+class LiveCancelView(APIView):
+    """The phone takes back the sentence it just sent (1 Dec 2026): he went on talking after the pause that sent it,
+    so the relay joins the words and sends the whole sentence as a new turn. The brain stops the half-sentence before
+    any tool runs; a change already made stands (core/act.py cancel)."""
+    permission_classes = [IsMDOrPA]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "assistant"
+
+    def post(self, request):
+        from . import act  # noqa: PLC0415 — act builds on the modules this one imports
+
+        return Response({"ok": True, "stopped": act.cancel(request.user)})
 
 
 class LiveUsageView(APIView):

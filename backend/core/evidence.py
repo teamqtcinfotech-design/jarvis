@@ -21,7 +21,7 @@ from django.conf import settings
 from django.db import close_old_connections
 
 from . import ask, dayresolve, services
-from .models import StaffMember
+from .models import Contact, StaffMember
 
 log = logging.getLogger("jarvis.act")
 
@@ -150,13 +150,26 @@ _WAITING_WORDS = re.compile(r"\b(alerts?|updates?|notifications?|messages?|remin
                             r"|अलर्ट|अपडेट|नोटिफ़?िकेशन|मैसेज|मेसेज|संदेश|रिमाइंडर|क्या\s+आया|आए\s+(थे|हैं)", re.IGNORECASE)
 
 
-def _people_named(text: str) -> list[str]:
-    """The team members and staff the sentence names, by a word that is a word of their name (never guessed)."""
+def names_match(said: str, name: str) -> bool:
+    """A name as spoken (any script, a slip of the microphone, an honorific around it) against a name as saved:
+    true when a word of one is a word of the other (_same_name). Contact names are encrypted at rest, so this is the
+    only way a saved contact is ever found (1 Dec 2026: "आकाश ka number" never met the contact "Aakash" — the
+    database was asked to search inside scrambled text, and the letters were in two scripts)."""
+    words = [w for w in _tokens(said) if len(w) >= 3 and w not in _STOP and w not in _HONORIFICS]
+    parts = [p for p in _tokens(name) if p not in _HONORIFICS and len(p) >= 3]
+    return any(_same_name(w, p) for p in parts for w in words)
+
+
+def _people_named(text: str, user=None) -> list[str]:
+    """The team members, staff and (for this speaker) saved contacts the sentence names, by a word that is a word of
+    their name (never guessed)."""
     words = [w for w in _tokens(text) if len(w) >= 3 and w not in _STOP and w not in _HONORIFICS]
     if not words:
         return []
     found: list[str] = []
     names = [u.spoken_name for u in services.team()] + list(StaffMember.objects.filter(active=True).values_list("name", flat=True))
+    if user is not None:
+        names += [c.name for c in Contact.objects.filter(owner=user)[:services.CONTACT_LIMIT]]
     for name in names:
         parts = [p for p in _tokens(name) if p not in _HONORIFICS and len(p) >= 3]
         if any(_same_name(w, p) for p in parts for w in words) and name not in found:
@@ -205,7 +218,7 @@ def jobs(t) -> list[tuple[str, str, object, bool]]:
     text = t.text
     f = t.facts
     out: list[tuple[str, str, object, bool]] = []
-    people = _people_named(text)
+    people = _people_named(text, getattr(t, "user", None))
     for name in people:
         if _by_surname_only(text, name):
             # "Gupta ji ke saath meeting" matched staff member Neha Gupta by her surname alone (the bank, 29 Nov 2026:
@@ -392,8 +405,10 @@ def gather(t, thread: list | None = None) -> str:
     earlier = given_earlier(thread)
     same = [k for k in results if earlier.get(k) == marks[k]]
     body = json.dumps({k: v for k, v in results.items() if k not in same}, ensure_ascii=False, default=str)
-    if len(body) > MAX_CHARS:
-        body = body[:MAX_CHARS] + " …(cut; the tools have the rest)"
+    # The compact brain (a small local model, 8 Dec 2026) gets less of it: settings.JARVIS_AI_EVIDENCE_CHARS when set.
+    cap = int(getattr(settings, "JARVIS_AI_EVIDENCE_CHARS", 0) or 0) or MAX_CHARS
+    if len(body) > cap:
+        body = body[:cap] + " …(cut; the tools have the rest)"
     status = "complete" if not late else "incomplete: " + ", ".join(late) + " did not finish in time (call the tool)"
     unchanged = f' unchanged="{", ".join(same)}: exactly as given earlier in this thread, ids included"' if same else ""
     t.evidence = f"{', '.join(fetched)}{' | late: ' + ', '.join(late) if late else ''}"
