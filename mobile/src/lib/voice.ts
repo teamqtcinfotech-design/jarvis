@@ -6,7 +6,14 @@ import { stopSpeaking } from './speech';
 
 export type CaptureState = 'idle' | 'listening' | 'done' | 'error';
 
-const ERROR_TEXT: Record<string, string> = {
+/**
+ * Who the phone's one recogniser is working for. The mic by the type box (src/lib/dictation.ts, 8 Dec 2026) writes
+ * his words into the box instead of sending them: while it runs it puts itself here, and useVoiceCapture below
+ * ignores every recogniser event, so a dictated sentence never reaches the brain by itself.
+ */
+export const recogniserOwner = { current: 'capture' as 'capture' | 'dictation' };
+
+export const ERROR_TEXT: Record<string, string> = {
   'not-allowed': 'Microphone permission is needed. Allow it in Settings.',
   'no-speech': "I didn't hear anything. Tap the mic and speak.",
   'speech-timeout': "I didn't hear anything. Tap the mic and speak.",
@@ -35,7 +42,27 @@ interface LongState {
   startedAt: number;
 }
 const noLong = (): LongState => ({ active: false, explicit: false, buffer: '', startedAt: 0 });
-const joinText = (a: string, b: string) => [a, b].map((x) => x.trim()).filter(Boolean).join(' ');
+export const joinText = (a: string, b: string) => [a, b].map((x) => x.trim()).filter(Boolean).join(' ');
+
+/**
+ * The recogniser's language options. 'auto' is Indian English (which writes Hinglish in Roman letters) and, on
+ * Android 14+, lets the phone switch to Hindi by itself. Older phones fail to start the recogniser if the switch
+ * options are even passed, so they are added only where Android has them.
+ */
+export function recogniserLang(lang: string) {
+  const auto = lang === 'auto';
+  const canSwitch = auto && Platform.OS === 'android' && Number(Platform.Version) >= 34;
+  return {
+    lang: auto ? 'en-IN' : lang,
+    switchExtras: canSwitch
+      ? {
+          EXTRA_ENABLE_LANGUAGE_SWITCH: 'balanced' as const,
+          EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES: ['en-IN', 'hi-IN'],
+          EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES: ['en-IN', 'hi-IN'],
+        }
+      : {},
+  };
+}
 
 interface Handlers {
   onFinal?: (text: string) => void;
@@ -112,13 +139,16 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
     p.resolve(voices);
   };
 
+  const dictating = () => recogniserOwner.current === 'dictation'; // the type box's mic has the recogniser: not ours
   useSpeechRecognitionEvent('start', () => {
+    if (dictating()) return;
     if (!probing.current) setState('listening');
   });
   useSpeechRecognitionEvent('speechstart', () => {
     // A sound alone is not a conversation (a door, a cough); the probe waits for actual words.
   });
   useSpeechRecognitionEvent('result', (event) => {
+    if (dictating()) return;
     const text = event.results[0]?.transcript ?? '';
     if (probing.current) {
       if (text.trim().split(/\s+/).length >= 2) finishProbe(true); // someone really is talking in the room
@@ -129,7 +159,7 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
     setPartial(joinText(longRef.current.buffer, text)); // a long message shows everything heard so far
   });
   useSpeechRecognitionEvent('volumechange', (event) => {
-    if (probing.current) return;
+    if (probing.current || dictating()) return;
     setLevel((event.value + 2) / 12); // the recogniser reports -2 (silence) .. 10 (loud)
   });
   /** The long message is over: everything heard is one instruction ("bas" itself is left out). */
@@ -151,6 +181,7 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
   };
 
   useSpeechRecognitionEvent('end', () => {
+    if (dictating()) return;
     setLevel(0);
     if (probing.current) {
       finishProbe(false);
@@ -158,6 +189,9 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
     }
     clearWatchdog();
     if (errored.current) return;
+    // An "end" with no round of ours open (a session someone else closed): the last round's words are not his
+    // next sentence, so nothing goes to the brain again.
+    if (stateRef.current !== 'listening') return;
     const text = (finalText.current || latest.current).trim();
     const long = longRef.current;
     if (long.active) {
@@ -179,6 +213,7 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
     else handlersRef.current.onError?.(ERROR_TEXT['no-speech'], 'no-speech');
   });
   useSpeechRecognitionEvent('error', (event) => {
+    if (dictating()) return;
     if (probing.current) {
       finishProbe(false);
       return;
@@ -238,6 +273,7 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
       return;
     }
     setState('listening');
+    stateRef.current = 'listening'; // at once, not after the render: the round's events may be quick
     // If the recogniser ever stops reporting, give up cleanly instead of sitting on "Listening…".
     clearWatchdog();
     watchdog.current = setTimeout(() => {
@@ -259,14 +295,12 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
       setState('idle');
       handlersRef.current.onError?.(ERROR_TEXT['speech-timeout'], 'speech-timeout');
     }, 30000);
-    const auto = lang === 'auto';
-    // The automatic Hindi/English switch exists only on Android 14+ (API 34). Older phones fail to start the
-    // recogniser if these options are even passed, so they are added only where Android has them.
-    const canSwitch = auto && Platform.OS === 'android' && Number(Platform.Version) >= 34;
+    // 'auto': start in Indian English (understands Hinglish too) and, on Android 14+, let the phone switch to
+    // Hindi by itself (recogniserLang). The recogniser is ours now: the type box's mic, if it was running, is over.
+    const { lang: startLang, switchExtras } = recogniserLang(lang);
+    recogniserOwner.current = 'capture';
     ExpoSpeechRecognitionModule.start({
-      // 'auto': start in Indian English (understands Hinglish too) and, on Android 14+, let the phone switch
-      // to Hindi by itself.
-      lang: auto ? 'en-IN' : lang,
+      lang: startLang,
       interimResults: true,
       continuous: false,
       addsPunctuation: true,
@@ -280,13 +314,7 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
         EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS: longRef.current.active ? 2500 : 1400,
         EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS: longRef.current.active ? 2500 : 1400,
         EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS: quick ? 3000 : 7000,
-        ...(canSwitch
-          ? {
-              EXTRA_ENABLE_LANGUAGE_SWITCH: 'balanced' as const,
-              EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES: ['en-IN', 'hi-IN'],
-              EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES: ['en-IN', 'hi-IN'],
-            }
-          : {}),
+        ...switchExtras,
       },
     });
   }, [lang]);
@@ -317,7 +345,8 @@ export function useVoiceCapture(lang: string, handlers: Handlers = {}) {
   const probe = useCallback(
     (ms = 2200) =>
       new Promise<boolean>((resolve) => {
-        if (stateRef.current === 'listening' || probing.current) return resolve(false);
+        // Already listening, already probing, or the type box's mic has the recogniser: no probe (it would cut them).
+        if (stateRef.current === 'listening' || probing.current || recogniserOwner.current === 'dictation') return resolve(false);
         probing.current = { resolve, timer: setTimeout(() => finishProbe(false), ms) };
         try {
           ExpoSpeechRecognitionModule.start({

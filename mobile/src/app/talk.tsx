@@ -8,6 +8,7 @@ import { Icon, IconButton, Txt } from '@/components/ui';
 import { useConversation } from '@/lib/conversation';
 import { useSession } from '@/lib/session';
 import { colors, fonts, radius } from '@/lib/theme';
+import { joinText } from '@/lib/voice';
 
 /** Signed out (by hand, or the login expired) while this screen is open: go to the login page before the screen
  *  below runs, because the conversation it depends on is gone the moment the user is. */
@@ -40,11 +41,33 @@ function TalkScreen() {
   }, []);
   const keyboardPad = keyboard > 0 && rootH > fullH - 80 ? keyboard : 0;
 
+  // The mic by the type box (8 Dec 2026): what it hears lands in the box after whatever was typed before the tap,
+  // and stays there when it stops; he taps Send himself. Only the box that started it follows it.
+  const dictPrefix = useRef('');
+  const dictMine = useRef(false);
+  useEffect(() => {
+    if (!dictMine.current) return;
+    setTyped(joinText(dictPrefix.current, conv.dictated));
+    if (!conv.dictating) dictMine.current = false;
+  }, [conv.dictated, conv.dictating]);
+
   const send = () => {
     const t = typed.trim();
     if (!t) return;
+    dictMine.current = false; // the box empties: the mic (if it was writing) must not fill it again
     setTyped('');
     conv.send(t);
+  };
+  /** The mic by the box: start writing what he says into it, or stop (the words stay). */
+  const dictate = () => {
+    if (conv.dictating) {
+      conv.stopDictation();
+      return;
+    }
+    Keyboard.dismiss();
+    dictPrefix.current = typed;
+    dictMine.current = true;
+    conv.startDictation();
   };
 
   return (
@@ -53,7 +76,7 @@ function TalkScreen() {
         <IconButton icon="chevron-back" label="Back" onPress={() => (router.canGoBack() ? router.back() : router.replace('/'))} />
         <View style={{ flex: 1, alignItems: 'center' }}>
           <Txt style={s.brand}>JARVIS</Txt>
-          <Txt variant="caption" style={{ color: conv.listening ? colors.gold : colors.muted }}>{conv.status}</Txt>
+          <Txt variant="caption" style={{ color: conv.listening || conv.dictating ? colors.gold : colors.muted }}>{conv.status}</Txt>
         </View>
         <IconButton icon="trash-outline" label="Clear conversation" onPress={conv.clear} color={colors.muted} />
       </View>
@@ -65,7 +88,7 @@ function TalkScreen() {
           keyboardShouldPersistTaps="handled"
           onContentSizeChange={() => scrollRef.current?.scrollToEnd({ animated: true })}
         >
-          {!conv.messages.length ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 40 }}>Nothing yet. Tap the mic and speak.</Txt> : null}
+          {!conv.messages.length ? <Txt variant="small" style={{ textAlign: 'center', marginTop: 40 }}>Nothing yet. Tap the mic, speak, then send.</Txt> : null}
           {conv.messages.map((m) =>
             m.role === 'user' ? (
               <View key={m.id} style={s.userRow}>
@@ -124,7 +147,8 @@ function TalkScreen() {
             <TextInput
               value={typed}
               onChangeText={setTyped}
-              placeholder="Ask or tell JARVIS…"
+              onFocus={() => conv.dictating && conv.stopDictation()}
+              placeholder={conv.dictating ? 'Speak… it is written here. Tap the mic when done.' : 'Ask or tell JARVIS…'}
               placeholderTextColor={colors.faint}
               style={s.input}
               multiline
@@ -135,12 +159,13 @@ function TalkScreen() {
               </Pressable>
             ) : null}
           </View>
+          {/* the mic writes into the box (the orb on the home screen is the one that talks back on its own) */}
           <Pressable
-            onPress={conv.micPress}
-            style={({ pressed }) => [s.mic, conv.listening && { backgroundColor: colors.gold }, pressed && { transform: [{ scale: 0.95 }] }]}
-            accessibilityLabel={conv.listening ? 'Stop listening' : 'Speak to JARVIS'}
+            onPress={dictate}
+            style={({ pressed }) => [s.mic, conv.dictating && { backgroundColor: colors.gold }, pressed && { transform: [{ scale: 0.95 }] }]}
+            accessibilityLabel={conv.dictating ? 'Stop writing' : 'Speak into the box'}
           >
-            <Icon name={conv.listening ? 'mic' : conv.speaking ? 'stop' : 'mic-outline'} size={26} color={colors.white} />
+            <Icon name={conv.dictating ? 'mic' : 'mic-outline'} size={26} color={colors.white} />
           </Pressable>
         </View>
       </KeyboardAvoidingView>

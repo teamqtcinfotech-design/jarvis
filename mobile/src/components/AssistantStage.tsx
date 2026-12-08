@@ -23,6 +23,7 @@ import { mdWord } from '@/lib/names';
 import { useSession } from '@/lib/session';
 import { colors, fonts, radius } from '@/lib/theme';
 import { useDashboard } from '@/lib/useDashboard';
+import { joinText } from '@/lib/voice';
 
 import { DataCard } from './DataCard';
 import { DraftCard } from './DraftCard';
@@ -134,6 +135,16 @@ export function AssistantStage() {
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
   const [typed, setTyped] = useState('');
+  // The mic by the type box (8 Dec 2026): what it hears lands in the box after whatever was typed before the tap,
+  // and stays there when it stops; he taps Send himself. Only the box that started it follows it (the Talk screen
+  // has its own).
+  const dictPrefix = useRef('');
+  const dictMine = useRef(false);
+  useEffect(() => {
+    if (!dictMine.current) return;
+    setTyped(joinText(dictPrefix.current, conv.dictated));
+    if (!conv.dictating) dictMine.current = false;
+  }, [conv.dictated, conv.dictating]);
   const [mounted, setMounted] = useState(conv.talkOpen);
   if (conv.talkOpen && !mounted) setMounted(true); // mount as soon as it opens; unmount after the fade out
   const [fade] = useState(() => new Animated.Value(0));
@@ -218,15 +229,24 @@ export function AssistantStage() {
   const send = () => {
     const t = typed.trim();
     if (!t) return;
+    dictMine.current = false; // the box empties: the mic (if it was writing) must not fill it again
     setTyped('');
     Keyboard.dismiss(); // the answer gets the whole screen, not the half the keyboard leaves
     conv.send(t);
   };
-  const speak = () => {
+  /** The mic by the box: start writing what he says into it, or stop (the words stay). */
+  const dictate = () => {
+    if (conv.dictating) {
+      conv.stopDictation();
+      return;
+    }
     Keyboard.dismiss();
-    setTyping(false);
-    conv.micPress();
+    dictPrefix.current = typed;
+    dictMine.current = true;
+    conv.startDictation();
   };
+  const boxPlaceholder = conv.dictating ? 'Speak… it is written here. Tap the mic when done.' : 'Type to JARVIS…';
+  const micLabel = conv.dictating ? 'Stop writing' : 'Speak into the box';
   const md = mdWord(data);
   const suggestions = isMD
     ? ["What's my plan today?", 'Show my staff list', `Show ${data?.pa_name || 'PA'}'s tasks for tomorrow`, 'Meeting with Sharma ji tomorrow at 11']
@@ -314,23 +334,29 @@ export function AssistantStage() {
             </ScrollView>
             {/* the orb (absolute, see below) sits in this gap, with its status line just above it */}
             <ArrivedStrip />
-            <Txt numberOfLines={1} style={[s.status, { marginTop: 6, marginBottom: BIG * DOCK + 14 }, conv.listening && { color: colors.accent }]}>
-              {conv.listening && conv.partial ? conv.partial : conv.status}
+            <Txt numberOfLines={1} style={[s.status, { marginTop: 6, marginBottom: BIG * DOCK + 14 }, (conv.listening || conv.dictating || !!conv.partial) && { color: colors.accent }]}>
+              {conv.partial ? conv.partial : conv.status}
             </Txt>
             <View style={[s.composer, { paddingTop: 0 }]}>
               <View style={s.inputWrap}>
                 <TextInput
                   value={typed}
                   onChangeText={setTyped}
-                  placeholder="Type to JARVIS…"
+                  onFocus={() => conv.dictating && conv.stopDictation()}
+                  placeholder={boxPlaceholder}
                   placeholderTextColor={colors.faint}
                   style={s.input}
                   onSubmitEditing={send}
                   returnKeyType="send"
                 />
+                {typed.trim() ? (
+                  <Pressable onPress={send} style={({ pressed }) => [s.send, pressed && { opacity: 0.7 }]} accessibilityLabel="Send">
+                    <Icon name="arrow-up" size={18} color={colors.white} />
+                  </Pressable>
+                ) : null}
               </View>
-              <Pressable onPress={typed.trim() ? send : speak} style={({ pressed }) => [s.round, s.roundDark, pressed && { opacity: 0.7 }]} accessibilityLabel={typed.trim() ? 'Send' : 'Speak'}>
-                <Icon name={typed.trim() ? 'arrow-up' : 'mic'} size={20} color={colors.white} />
+              <Pressable onPress={dictate} style={({ pressed }) => [s.round, s.roundDark, conv.dictating && s.roundWriting, pressed && { opacity: 0.7 }]} accessibilityLabel={micLabel}>
+                <Icon name="mic" size={20} color={colors.white} />
               </Pressable>
             </View>
           </View>
@@ -340,8 +366,10 @@ export function AssistantStage() {
         {!compact && !docked ? (
           <View style={[s.voice, { top: bigTop + BIG - 6 }]} pointerEvents="box-none">
             <ArrivedStrip />
-            <Txt style={[s.status, conv.listening && { color: colors.accent }]}>{conv.status}</Txt>
-            {conv.listening && conv.partial ? (
+            <Txt style={[s.status, (conv.listening || !!conv.partial) && { color: colors.accent }]}>{conv.status}</Txt>
+            {conv.partial ? (
+              // His words as they come, on the live line too (3 Dec 2026: they showed only for the phone's own
+              // recogniser, so the old exchange sat there while he spoke)
               <Txt style={s.partial}>{conv.partial}</Txt>
             ) : (
               <ScrollView style={{ maxHeight: height * 0.3, alignSelf: 'stretch' }} contentContainerStyle={{ alignItems: 'center' }} showsVerticalScrollIndicator={false}>
@@ -371,8 +399,8 @@ export function AssistantStage() {
         {/* something to show: it gets the screen under the small orb */}
         {compact && !docked ? (
           <View style={[s.content, { paddingTop: headRoom, paddingBottom: keyboardPad }]} pointerEvents="box-none">
-            <Txt numberOfLines={1} style={[s.status, { marginBottom: 6 }, conv.listening && { color: colors.accent }]}>
-              {conv.listening && conv.partial ? conv.partial : conv.status}
+            <Txt numberOfLines={1} style={[s.status, { marginBottom: 6 }, (conv.listening || !!conv.partial) && { color: colors.accent }]}>
+              {conv.partial ? conv.partial : conv.status}
             </Txt>
             {shown ? (
               <View style={s.fill}>
@@ -426,16 +454,22 @@ export function AssistantStage() {
                   <TextInput
                     value={typed}
                     onChangeText={setTyped}
-                    placeholder="Type to JARVIS…"
+                    onFocus={() => conv.dictating && conv.stopDictation()}
+                    placeholder={boxPlaceholder}
                     placeholderTextColor={colors.faint}
                     style={s.input}
                     onSubmitEditing={send}
                     returnKeyType="send"
                     autoFocus
                   />
+                  {typed.trim() ? (
+                    <Pressable onPress={send} style={({ pressed }) => [s.send, pressed && { opacity: 0.7 }]} accessibilityLabel="Send">
+                      <Icon name="arrow-up" size={18} color={colors.white} />
+                    </Pressable>
+                  ) : null}
                 </View>
-                <Pressable onPress={typed.trim() ? send : speak} style={({ pressed }) => [s.round, s.roundDark, pressed && { opacity: 0.7 }]} accessibilityLabel={typed.trim() ? 'Send' : 'Speak instead'}>
-                  <Icon name={typed.trim() ? 'arrow-up' : 'mic'} size={20} color={colors.white} />
+                <Pressable onPress={dictate} style={({ pressed }) => [s.round, s.roundDark, conv.dictating && s.roundWriting, pressed && { opacity: 0.7 }]} accessibilityLabel={micLabel}>
+                  <Icon name="mic" size={20} color={colors.white} />
                 </Pressable>
               </View>
             ) : (
@@ -504,10 +538,12 @@ const s = StyleSheet.create({
   jarvisRow: { flexDirection: 'row', alignItems: 'flex-start', marginTop: 12 },
   avatar: { width: 26, height: 26, borderRadius: 13, backgroundColor: colors.accentSoft, alignItems: 'center', justifyContent: 'center', marginRight: 10, marginTop: 1 },
   composer: { flexDirection: 'row', alignItems: 'center', paddingTop: 8 },
-  inputWrap: { flex: 1, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line, borderRadius: 26, paddingHorizontal: 16, minHeight: 50, justifyContent: 'center', marginRight: 8 },
-  input: { fontSize: 15, color: colors.text, paddingVertical: 10, fontFamily: fonts.regular },
+  inputWrap: { flex: 1, flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line, borderRadius: 26, paddingLeft: 16, paddingRight: 7, minHeight: 50, marginRight: 8 },
+  input: { flex: 1, fontSize: 15, color: colors.text, paddingVertical: 10, fontFamily: fonts.regular },
+  send: { width: 36, height: 36, borderRadius: 18, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center', marginLeft: 6 },
   round: { width: 50, height: 50, borderRadius: 25, backgroundColor: 'rgba(255,255,255,0.92)', borderWidth: 1, borderColor: colors.line, alignItems: 'center', justifyContent: 'center' },
   roundDark: { backgroundColor: colors.ink, borderColor: colors.ink },
+  roundWriting: { backgroundColor: colors.gold, borderColor: colors.gold }, // the box's mic is writing
   corner: { position: 'absolute', width: 42, height: 42, borderRadius: 21, backgroundColor: 'rgba(255,255,255,0.9)', borderWidth: 1, borderColor: colors.line, alignItems: 'center', justifyContent: 'center' },
   foot: { position: 'absolute', left: 0, right: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
   hint: { backgroundColor: 'rgba(255,255,255,0.9)', borderWidth: 1, borderColor: colors.line, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 9 },
