@@ -12,7 +12,11 @@ from core.models import User
 
 LOCAL = {"JARVIS_AI_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://127.0.0.1:11434", "OLLAMA_MODEL": "jarvis-brain", "OLLAMA_NUM_CTX": 6144,
          "OLLAMA_KEEP_ALIVE": "24h", "OLLAMA_TIMEOUT_SECONDS": 150, "JARVIS_AI_ENABLED": True, "JARVIS_AI_COMPACT": True,
-         "JARVIS_AI_EVIDENCE_CHARS": 3000}
+         "JARVIS_AI_EVIDENCE_CHARS": 3000,
+         # As settings resolve them on a server whose .env says ollama: one model for every job (the laptop's .env says
+         # openai and CI has no key at all, so the names would otherwise differ from machine to machine).
+         "JARVIS_AI_ACT_MODEL": "jarvis-brain", "JARVIS_AI_ACT_READ_MODEL": "jarvis-brain", "JARVIS_AI_ACT_STRONG_MODEL": "jarvis-brain",
+         "JARVIS_AI_COMMAND_MODEL": "jarvis-brain", "JARVIS_AI_ASK_MODEL": "jarvis-brain"}
 URL = "http://127.0.0.1:11434/api/chat"
 
 
@@ -178,9 +182,12 @@ class LocalBrainStandsAloneTests(SimpleTestCase):
         send.assert_not_called()
         self.assertEqual((cmd["engine"], cmd["ai_failed"]), ("rules", True))  # a rough reading, marked as such, never a task
         self.assertIsNone(answer)
-        with override_settings(JARVIS_AI_PROVIDER="openai", OPENAI_API_KEY="sk-test"), mock.patch("core.gpt._send", side_effect=RuntimeError("stop")):
+        # On GPT the reader still asks the model (the client is a module-level cache, so it is stubbed, not the HTTP call)
+        boom = mock.Mock()
+        boom.messages.create.side_effect = RuntimeError("stop")
+        with override_settings(JARVIS_AI_PROVIDER="openai", OPENAI_API_KEY="sk-test"), mock.patch("core.ai_brain._get_client", return_value=boom):
             with self.assertRaises(RuntimeError):
-                ai_brain.interpret("x", {}, [], has_pending_requests=False)  # on GPT the reader still asks the model
+                ai_brain.interpret("x", {}, [], has_pending_requests=False)
 
     def test_warming_reads_the_prefix_with_one_throwaway_word(self):
         sent: dict = {}
