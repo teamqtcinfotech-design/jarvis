@@ -321,6 +321,22 @@ def responses(*, model: str, input, instructions: str | None = None, tools: list
                       "input_tokens_details": {"cached_tokens": int(data.get("prompt_eval_cached_count") or 0)}}}
 
 
+def warm(system_text: str, tools: list, timeout: float = 600) -> dict:
+    """Read a prompt and its tools into the model's cache with one throwaway word of answer, so the first real turn on
+    that prefix reads only its own words (the prefix of a turn is the system text and the tools, exactly as here).
+    Returns what it cost: {"prompt_tokens", "cached_tokens", "read_ms", "total_ms"}; raises OllamaError when the
+    model cannot be reached."""
+    body: dict = {"model": model_name(), "messages": [{"role": "system", "content": system_text}, {"role": "user", "content": "ok"}],
+                  "stream": False, "think": False, "keep_alive": settings.OLLAMA_KEEP_ALIVE,
+                  "options": {"num_ctx": int(settings.OLLAMA_NUM_CTX), "num_predict": 1, "temperature": TEMPERATURE}}
+    mapped = _tools(tools)
+    if mapped:
+        body["tools"] = mapped
+    data = _post("/api/chat", body, timeout)
+    return {"prompt_tokens": int(data.get("prompt_eval_count") or 0), "cached_tokens": int(data.get("prompt_eval_cached_count") or 0),
+            "read_ms": int(data.get("prompt_eval_duration") or 0) // 1_000_000, "total_ms": int(data.get("total_duration") or 0) // 1_000_000}
+
+
 def describe() -> str:
     """For /health: where the model is and what its last call cost in seconds."""
     if not brain():

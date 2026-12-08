@@ -19,7 +19,7 @@ import anthropic
 from django.conf import settings
 from django.utils import timezone
 
-from . import ai_brain, ai_usage, datacards, memory, scheduling, services
+from . import ai_brain, ai_usage, brains, datacards, memory, scheduling, services
 from . import timeutils as tu
 from .taskpanel.client import get_client as tp_client
 from .models import AiUsage, Alert, Contact, Memory, StaffMember, Status
@@ -574,6 +574,10 @@ def try_answer(user, text: str, ctx: dict, include_private: bool, on_screen: dic
     """One exact answer to the question, or None (the AI is off or could not be reached: the templates answer).
     Returns {"en", "hi", "about": [{"id", "title", "scope"}], "person": name, "view": card | None}."""
     if not settings.JARVIS_AI_ASK_ENABLED or not ai_brain.ai_available() or wants_list(text):
+        return None
+    if brains.local():
+        # The local brain (8 Dec 2026): the act path answers questions itself; this second prompt would push the act
+        # prompt out of the slow model's cache and cost the next sentence a full read.
         return None
     f = _Facts(user, include_private)
     context = {

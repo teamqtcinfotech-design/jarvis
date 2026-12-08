@@ -18,7 +18,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.db import close_old_connections, connection
 
-from core import followups, memory, recurrence, reminderpush, ringing, services, whatsapp
+from core import act, brains, followups, memory, recurrence, reminderpush, ringing, services, whatsapp
 from core import timeutils as tu
 from core.taskpanel import dispatcher, sync
 
@@ -34,6 +34,12 @@ def _learn_in_background() -> None:
         read = memory.learn_pending()
         if read:
             log.info("the night's reading: %d day(s) read for lasting facts", read)
+        if brains.local():
+            # The local brain (8 Dec 2026): the reading used the model's one cache slot and the memory block may have
+            # changed; the brain's prefix is read back in now, so the day's first sentence reads only its own words.
+            stats = act.warm_local_brain()
+            if stats:
+                log.info("the local brain's prompt warmed: %s tokens (%s cached) in %.1f s", stats["prompt_tokens"], stats["cached_tokens"], stats["read_ms"] / 1000)
     except Exception:  # noqa: BLE001 — the worker's loop goes on regardless
         log.exception("the night's reading failed")
     finally:

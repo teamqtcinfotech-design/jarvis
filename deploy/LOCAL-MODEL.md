@@ -42,6 +42,26 @@ which is the design this model is for. GPT keeps speaking the replies (`JARVIS_V
 Optional lines, with their defaults: `OLLAMA_BASE_URL=http://127.0.0.1:11434`, `OLLAMA_MODEL=jarvis-brain`,
 `OLLAMA_NUM_CTX=8192`, `OLLAMA_KEEP_ALIVE=24h`, `OLLAMA_TIMEOUT_SECONDS=150`, `JARVIS_AI_EVIDENCE_CHARS=2500`.
 
+## The warm-up (the first real test, 8 Dec 2026)
+
+The brain's prefix (the compact prompt, the MD's memory block, the tools) is about 5,000 tokens: read cold it takes about
+three minutes, longer than every timeout, and the first test ended in "samajh nahi aaya" on every sentence: each turn
+timed out just short of finishing, the next sentences queued behind it (one request at a time), and the fallback readers
+(the command reader, the answer path) asked the model with other prompts, which pushed the brain's prompt out of its one
+cache slot, so every sentence read it cold again.
+
+Now: `manage.py warm_brain` reads the prefix in once with one throwaway word of answer; deploy.sh runs it in the
+background after every deploy (log `/tmp/jarvis-warm-brain.log`), the worker runs it after the night's reading (the
+memory block changes then), and only the act path uses the local model (the command reader and the answer path stand
+aside; a failed turn says it did not get that). Every local call waits up to `OLLAMA_TIMEOUT_SECONDS` (300). After a
+restart of the model by hand, run the warm-up yourself:
+
+```bash
+cd /srv/jarvis/backend && .venv/bin/python manage.py warm_brain
+```
+
+Expected per sentence once warm: 8–20 s before the first word (its own few hundred tokens), then 12 words a second.
+
 ## Switch back to GPT
 
 Remove (or comment out) `JARVIS_AI_PROVIDER=ollama` and reload PM2. The model stays installed and idle; it costs

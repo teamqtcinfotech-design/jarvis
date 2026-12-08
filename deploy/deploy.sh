@@ -74,4 +74,11 @@ else
 fi
 pm2 save >/dev/null
 
+# The local brain (8 Dec 2026): its prompt is read into the model's cache now, in the background (a few minutes), so the
+# first sentence after the deploy does not read it cold. Nothing happens unless .env says JARVIS_AI_PROVIDER=ollama.
+if grep -qE '^JARVIS_AI_PROVIDER=ollama' .env; then
+  echo "==> Warming the local brain in the background (log: /tmp/jarvis-warm-brain.log)"
+  nohup .venv/bin/python manage.py warm_brain >/tmp/jarvis-warm-brain.log 2>&1 </dev/null &
+fi
+
 echo "==> JARVIS deployed at commit $(git -C "$APP_DIR" rev-parse --short HEAD)"

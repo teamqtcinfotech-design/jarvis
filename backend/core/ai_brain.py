@@ -356,8 +356,12 @@ def interpret(text: str, context: dict, staff_names: list[str], has_pending_requ
     """Return a command dict (COMMAND_SCHEMA shape) plus 'engine': 'ai' | 'rules'.
 
     When the AI is switched on but could not be used, the rule parser's reading comes back marked 'ai_failed':
-    the caller must not act on it as if JARVIS had understood."""
-    if ai_available():
+    the caller must not act on it as if JARVIS had understood.
+
+    On the local brain (8 Dec 2026) this reader is skipped: the act path is the one user of the slow local model, and
+    this prompt with its big schema would both time out and push the act prompt out of the model's cache, so the next
+    sentence would read everything again."""
+    if ai_available() and not brains.local():
         for schema in (COMMAND_SCHEMA, _schema_without_lists()):
             try:
                 response = _get_client().messages.create(

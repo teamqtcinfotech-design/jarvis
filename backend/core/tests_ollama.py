@@ -5,9 +5,10 @@ from unittest import mock
 
 import anthropic
 import httpx
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 
-from core import act, ai_brain, brains, gpt, ollama, xai
+from core import act, ai_brain, ask, brains, gpt, ollama, services, xai
+from core.models import User
 
 LOCAL = {"JARVIS_AI_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://127.0.0.1:11434", "OLLAMA_MODEL": "jarvis-brain", "OLLAMA_NUM_CTX": 6144,
          "OLLAMA_KEEP_ALIVE": "24h", "OLLAMA_TIMEOUT_SECONDS": 150, "JARVIS_AI_ENABLED": True, "JARVIS_AI_COMPACT": True,
@@ -126,6 +127,9 @@ class OllamaBrainTests(SimpleTestCase):
 
     def test_brains_picks_the_provider_and_the_local_brain_needs_no_key(self):
         self.assertIsInstance(brains.client(5), ollama._Client)  # noqa: SLF001
+        self.assertEqual(brains.client(5).messages._timeout, 150)  # noqa: SLF001 — never less than the slow model's own timeout
+        self.assertEqual(brains.client(400).messages._timeout, 400)  # noqa: SLF001
+        self.assertTrue(brains.local())
         self.assertEqual(ai_brain.ai_key(), "local")
         self.assertTrue(ai_brain.ai_available())
         self.assertTrue(brains.describe().startswith("local · on (jarvis-brain at http://127.0.0.1:11434)"))
@@ -160,6 +164,65 @@ class OllamaBrainTests(SimpleTestCase):
             data = xai.responses(model="grok-4.3", input=[{"role": "user", "content": "Mansi ka number"}],
                                  tools=[{"type": "function", "name": "find_person", "parameters": {"type": "object", "properties": {"name": {"type": "string"}}}}])
         self.assertEqual(xai.function_calls(data), [{"call_id": "c1", "name": "find_person", "arguments": {"name": "Mansi"}}])
+
+
+@override_settings(**LOCAL)
+class LocalBrainStandsAloneTests(SimpleTestCase):
+    """The act path is the one user of the slow local model: the other readers never touch it (8 Dec 2026, the first
+    real test: fallbacks after a timed-out turn pushed the act prompt out of the cache, and every sentence read it cold)."""
+
+    def test_the_command_reader_and_the_answer_path_stand_aside(self):
+        with mock.patch("core.ollama._send") as send:
+            cmd = ai_brain.interpret("Mansi ko kal office aana hai", {"now": "x"}, ["Mansi"], has_pending_requests=False)
+            answer = ask.try_answer(object(), "aaj kya hai", {}, True, None, "Sir", "सर")
+        send.assert_not_called()
+        self.assertEqual((cmd["engine"], cmd["ai_failed"]), ("rules", True))  # a rough reading, marked as such, never a task
+        self.assertIsNone(answer)
+        with override_settings(JARVIS_AI_PROVIDER="openai", OPENAI_API_KEY="sk-test"), mock.patch("core.gpt._send", side_effect=RuntimeError("stop")):
+            with self.assertRaises(RuntimeError):
+                ai_brain.interpret("x", {}, [], has_pending_requests=False)  # on GPT the reader still asks the model
+
+    def test_warming_reads_the_prefix_with_one_throwaway_word(self):
+        sent: dict = {}
+
+        def send(url, body, timeout):
+            sent.update(url=url, body=body, timeout=timeout)
+            return _reply(url, content="ok", prompt=5120, cached=0, out=1)
+
+        with mock.patch("core.ollama._send", side_effect=send):
+            stats = brains.warm("You are JARVIS.\n\n<memory>likes tea</memory>", [{"name": "diary", "description": "d", "input_schema": {"type": "object", "properties": {}}}])
+        body = sent["body"]
+        self.assertEqual(sent["timeout"], 600)
+        self.assertEqual(body["messages"], [{"role": "system", "content": "You are JARVIS.\n\n<memory>likes tea</memory>"}, {"role": "user", "content": "ok"}])
+        self.assertEqual(body["options"]["num_predict"], 1)
+        self.assertIs(body["think"], False)
+        self.assertEqual(body["tools"][0]["function"]["name"], "diary")
+        self.assertEqual(stats, {"prompt_tokens": 5120, "cached_tokens": 0, "read_ms": 23740, "total_ms": 29710})
+        with override_settings(JARVIS_AI_PROVIDER="openai", OPENAI_API_KEY="sk-test"):
+            self.assertIsNone(brains.warm("x", []))  # nothing to warm on GPT
+
+
+@override_settings(**LOCAL)
+class WarmLocalBrainTests(TestCase):
+    def test_the_prefix_warmed_is_the_prefix_a_turn_sends(self):
+        md = User.objects.create_user("md", password="md-pass-12345", role=User.Role.MD, display_name="Sir")
+        sent: dict = {}
+
+        def send(url, body, timeout):
+            sent.update(body=body)
+            return _reply(url, content="ok", prompt=5120, cached=0, out=1)
+
+        with mock.patch("core.ollama._send", side_effect=send):
+            stats = act.warm_local_brain()
+        self.assertEqual(stats["prompt_tokens"], 5120)
+        system = sent["body"]["messages"][0]["content"]
+        address = services.address_of(md)
+        expected = act.COMPACT_SYSTEM_PROMPT.format(reader=services.role_label(md), address=address, address_hi=services.address_hi_of(md))
+        expected = expected.replace(act._ESCALATE_RULE, act._NO_ESCALATE_RULE)  # noqa: SLF001 — one model reads every turn
+        self.assertTrue(system.startswith(expected), "the warmed prompt is the compact prompt as _run sends it")
+        self.assertEqual([t["function"]["name"] for t in sent["body"]["tools"]], [t["name"] for t in act._tools()])  # noqa: SLF001
+        with override_settings(JARVIS_AI_PROVIDER="openai", OPENAI_API_KEY="sk-test"):
+            self.assertIsNone(act.warm_local_brain())
 
 
 @override_settings(**LOCAL)

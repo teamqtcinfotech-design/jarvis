@@ -174,7 +174,7 @@ OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rs
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "jarvis-brain")
 OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "8192"))            # the window the model reads (the compact prompt is ~5k before the day's turns); its cache sits in the fenced memory
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "24h")             # the model stays in memory: no 6 s load before a reply
-OLLAMA_TIMEOUT_SECONDS = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "150"))  # a cold first turn of the day reads the whole prompt
+OLLAMA_TIMEOUT_SECONDS = float(os.environ.get("OLLAMA_TIMEOUT_SECONDS", "300"))  # a cold turn reads the whole prompt (~3 min at 43 tokens/s); manage.py warm_brain reads it ahead
 JARVIS_AI_KEY = OPENAI_API_KEY if JARVIS_AI_PROVIDER == "openai" else "local" if JARVIS_AI_PROVIDER == "ollama" else ANTHROPIC_API_KEY
 JARVIS_AI_ENABLED = env_bool("JARVIS_AI_ENABLED", bool(JARVIS_AI_KEY))
 # The compact brain (core/act.py): the short prompt, the slim tools, fewer open items, less evidence, a shorter window

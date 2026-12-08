@@ -209,6 +209,26 @@ def compact_tools() -> list:
         _compact_tools_cache = [_slim(t) for t in TOOLS if t["name"] in COMPACT_TOOL_NAMES]
     return _compact_tools_cache
 
+
+def warm_local_brain() -> dict | None:
+    """Read the brain's prefix into the local model's cache ahead of the day's first sentence (8 Dec 2026): the prompt,
+    the MD's memory block and the tools exactly as a turn sends them (core/ollama.py warm), so that first sentence reads
+    only its own words instead of the whole prefix (about three minutes on the VPS). Run by manage.py warm_brain after a
+    deploy or a restart, and by the worker after the night's reading (the memory block changes then). None when the
+    brain is not the local model or there is no MD."""
+    if not brains.local():
+        return None
+    user = User.objects.filter(role=User.Role.MD, is_active=True).order_by("id").first()
+    if user is None:
+        return None
+    address, address_hi = services.address_of(user), services.address_hi_of(user)
+    prompt = (COMPACT_SYSTEM_PROMPT if compact() else ACT_SYSTEM_PROMPT).format(reader=services.role_label(user), address=address, address_hi=address_hi)
+    if settings.JARVIS_AI_ACT_MODEL == settings.JARVIS_AI_ACT_STRONG_MODEL:
+        prompt = prompt.replace(_ESCALATE_RULE, _NO_ESCALATE_RULE)  # as _run sends it when one model reads every turn
+    known = memory.block(user, address)
+    system = prompt + (f"\n\n{known}" if known else "")  # the blocks joined as the client joins them
+    return brains.warm(system, _tools())
+
 # A plain question: something to look up and say, nothing to change, no answer owed to a question JARVIS asked. It is read by
 # the everyday model (settings.JARVIS_AI_ACT_READ_MODEL) and ends within QUESTION_ROUNDS; a sentence with any word of a change
 # in it goes to the strong model as before, so a doubt costs a little speed, never a wrong action (his go, 1 Dec 2026).
