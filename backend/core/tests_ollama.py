@@ -98,19 +98,26 @@ class OllamaBrainTests(SimpleTestCase):
         schema = {"type": "object", "properties": {"intent": {"type": "string"}}, "required": ["intent"], "additionalProperties": False}
         tools = [{"name": "diary", "description": "d", "input_schema": {"type": "object", "properties": {}}}]
         with mock.patch("core.ollama._send", side_effect=send):
-            # "answer now, no lookups" (tool_choice none): Ollama has no such switch, so no tools are offered at all
-            ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}], tools=tools, tool_choice={"type": "none"})
+            # "answer now, no lookups" (tool_choice none): the tools STAY in the prompt (they are the cached prefix; without
+            # them the model would read everything again), the caller's note does the telling
+            r = ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}], tools=tools, tool_choice={"type": "none"})
             # a JSON schema constrains the answer ...
             ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}],
                                             output_config={"format": {"type": "json_schema", "name": "cmd", "schema": schema}})
             # ... never together with tools (a tool call is not that JSON)
             ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}], tools=tools,
                                             output_config={"format": {"type": "json_schema", "name": "cmd", "schema": schema}})
-        self.assertNotIn("tools", bodies[0])
+        self.assertIn("tools", bodies[0])
         self.assertNotIn("format", bodies[0])
+        self.assertEqual(r.stop_reason, "end_turn")
         self.assertEqual(bodies[1]["format"], schema)
         self.assertIn("tools", bodies[2])
         self.assertNotIn("format", bodies[2])
+        # told to answer, it reached for a tool anyway: the call is dropped and its words stand
+        with mock.patch("core.ollama._send", side_effect=lambda url, body, timeout: _reply(
+                url, content='{"say": "तीन काम हैं।"}', tool_calls=[{"id": "c9", "function": {"name": "diary", "arguments": {}}}])):
+            r = ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}], tools=tools, tool_choice={"type": "none"})
+        self.assertEqual((r.stop_reason, [b.type for b in r.content]), ("end_turn", ["text"]))
 
     def test_failures_come_back_as_the_anthropic_classes(self):
         cases = [

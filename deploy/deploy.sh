@@ -78,7 +78,8 @@ pm2 save >/dev/null
 # first sentence after the deploy does not read it cold. Nothing happens unless .env says JARVIS_AI_PROVIDER=ollama.
 if grep -qE '^JARVIS_AI_PROVIDER=ollama' .env; then
   echo "==> Warming the local brain in the background (log: /tmp/jarvis-warm-brain.log)"
-  nohup .venv/bin/python manage.py warm_brain >/tmp/jarvis-warm-brain.log 2>&1 </dev/null &
+  # Its own session, every descriptor closed: the SSH session that ran this deploy must not wait on it.
+  setsid -f .venv/bin/python manage.py warm_brain >/tmp/jarvis-warm-brain.log 2>&1 </dev/null || true
 fi
 
 echo "==> JARVIS deployed at commit $(git -C "$APP_DIR" rev-parse --short HEAD)"

@@ -235,9 +235,12 @@ class _Messages:
         body: dict = {"model": model_name(), "messages": _chat_messages(system, messages), "stream": False, "think": False,
                       "keep_alive": settings.OLLAMA_KEEP_ALIVE,
                       "options": {"num_ctx": int(settings.OLLAMA_NUM_CTX), "num_predict": int(max_tokens or 1024), "temperature": TEMPERATURE}}
-        # Ollama has no tool_choice: "none" (answer now, no lookups) is kept by offering no tools at all.
+        # Ollama has no tool_choice. "none" (answer now, no lookups) is NOT kept by dropping the tools: the tools are part
+        # of the cached prefix, and a prompt without them is a new prompt the model reads from zero (8 Dec 2026, the first
+        # real test: 86 s for the last round of a question). The tools stay; the caller's own note tells the model to
+        # answer, and a call the model makes anyway is dropped below, its text kept.
         choice = str(_get(tool_choice, "type") or tool_choice or "auto") if tool_choice is not None else "auto"
-        mapped = _tools(tools) if choice != "none" else []
+        mapped = _tools(tools)
         if mapped:
             body["tools"] = mapped
         cfg = output_config if isinstance(output_config, dict) else {}
@@ -248,7 +251,12 @@ class _Messages:
             data = _post("/api/chat", body, self._timeout)
         except OllamaError as err:
             raise _as_anthropic(err) from err
-        return _response(data)
+        response = _response(data)
+        if choice == "none" and response.stop_reason == "tool_use":
+            # Told to answer and it reached for a tool anyway: the call is dropped, what it wrote stands as the answer.
+            response.content = [b for b in response.content if getattr(b, "type", "") != "tool_use"]
+            response.stop_reason = "end_turn"
+        return response
 
 
 class _Client:
