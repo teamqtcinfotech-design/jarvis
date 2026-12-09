@@ -307,7 +307,9 @@ class SilenceNowTests(BaseCase):
         override = {**day_prefs, "meetingOverrideUntil": (start + timedelta(hours=2)).isoformat()}
         self.assertFalse(services.silence_now(self.md, override, start + timedelta(minutes=5))["silent"])
         night = {"quietHoursEnabled": True, "quietStartHour": 22, "quietEndHour": 7, "meetingMode": False}
-        self.assertEqual(services.silence_now(self.md, night, tu.combine_local(tu.today_local(), time(23, 30)))["why"], "quiet_hours")
+        # 2 AM tomorrow: inside the quiet hours whatever the clock says now, and never inside the fixture's meeting (an
+        # hour from now, 30 minutes: a run at 10:30 PM put it over 11:30 PM and "meeting" won, 8 Dec 2026)
+        self.assertEqual(services.silence_now(self.md, night, tu.combine_local(tu.today_local() + timedelta(days=1), time(2, 0)))["why"], "quiet_hours")
         self.assertFalse(services.silence_now(self.md, night, tu.combine_local(tu.today_local(), time(12, 0)))["silent"])
 
     def test_the_reminder_list_and_the_push_carry_it(self):
