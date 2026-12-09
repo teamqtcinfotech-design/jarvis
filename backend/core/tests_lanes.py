@@ -166,6 +166,14 @@ class TaskLaneTests(BaseCase):
         self.assertIsNotNone(quick.answer(self.md, "parso kya hai"))
         self.assertIsNotNone(quick.answer(self.md, f"{self.day:%A} kitni meetings hain"))
 
+    def test_the_small_words_between_the_day_and_the_thing_do_not_matter(self):
+        # 9 Dec 2026: "theek hai, kal ki meri meeting batao" took the model's minute because "ki meri" was two small words
+        for said in ("theek hai, kal ki meri meeting batao", "kal ke sab kaam batao", "aaj ki saari meetings kya hain",
+                     f"{self.day:%A} ki meri sab meetings batao", "kal ki meri kitni meetings hain", "kal meri meetings kitni hain"):
+            self.assertIn(quick.shape_of(said), ("day_list", "count"), said)
+        d = quick.answer(self.md, f"theek hai, {self.day:%A} ki meri meeting batao")
+        self.assertIn("2 meetings", d["reply_en"])
+
 
 @override_settings(JARVIS_LANES=True)
 class DemoCoverageTests(BaseCase):

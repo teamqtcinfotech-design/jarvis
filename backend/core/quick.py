@@ -64,9 +64,12 @@ _WHAT = r"(?P<what>meetings?|मीटिंग्स|मीटिंग|tasks?|
 _DAYWORD = (r"(?P<day>aaj|kal|today|tomorrow|आज|कल|parso|parson|परसों|(?:(?:is|agle|agla|next|this|aane wale|coming)\s+)?"
             r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|somvar|mangalvar|budhvar|guruvar|shukravar|shanivar|ravivar|"
             r"सोमवार|मंगलवार|बुधवार|गुरुवार|शुक्रवार|शनिवार|रविवार))")
+# The small words between the day and the thing, any number of them in any order (9 Dec 2026: "theek hai, kal ki meri
+# meeting batao" fell to the model because "ki meri" was two of them and the shape allowed one).
+_SMALL = r"(?:(?:ki|ke|ka|की|के|का|meri|mere|mera|मेरी|मेरे|मेरा|saari|sari|sab|sabhi|सारी|सब|सभी|all|my|the|wali|wale|वाली|वाले|toh|to|तो)\s*)*"
 _COUNT = [
-    re.compile(rf"^{_DAYWORD}\s*(?:ki|ke|की|के|meri|mere|मेरी|मेरे)?\s*(?:kitni|kitne|कितनी|कितने)\s*{_WHAT}{_HAI}$"),
-    re.compile(rf"^{_DAYWORD}\s*(?:ki|ke|की|के|meri|mere)?\s*{_WHAT}\s*(?:kitni|kitne|कितनी|कितने){_HAI}$"),
+    re.compile(rf"^{_DAYWORD}\s*{_SMALL}(?:kitni|kitne|कितनी|कितने)\s*{_WHAT}{_HAI}$"),
+    re.compile(rf"^{_DAYWORD}\s*{_SMALL}{_WHAT}\s*(?:kitni|kitne|कितनी|कितने){_HAI}$"),
     re.compile(rf"^how many {_WHAT}\s*(?:do i have|are there|have i got|i have)?\s*{_DAYWORD}$"),
 ]
 _NEXT = [
@@ -93,7 +96,7 @@ _FREE_DAY = [
 _THING = (r"(?P<what>meetings?|मीटिंग्स|मीटिंग|calls?|कॉल्स|कॉल|tasks?|kaam|काम|टास्क्स|टास्क|schedule|plan|program|शेड्यूल|प्लान|कार्यक्रम|"
           r"kya kya|क्या क्या|kya|क्या)")
 _DAYLIST = [
-    re.compile(rf"^{_DAYWORD}\s*(?:ki|ke|ka|की|के|का|meri|mere|mera|मेरी|मेरे|मेरा)?\s*(?:saari|sari|sab|सारी|सब|all)?\s*{_THING}\s*(?:list|लिस्ट)?"
+    re.compile(rf"^{_DAYWORD}\s*{_SMALL}{_THING}\s*(?:list|लिस्ट)?"
                r"\s*(?:kya|kaun ?si|konsi|kaunsi|kaun ?se|konse|kya kya|क्या|कौन ?सी|कौन ?से|क्या क्या|hai kya|है क्या)?\s*(?:hai|hain|h|है|हैं)?$"),
     re.compile(rf"^(?:what(?:s| is| are)?|whats)\s*(?:my|the)?\s*(?:all)?\s*{_THING}\s*(?:for|on)?\s*{_DAYWORD}$"),
     re.compile(rf"^(?:my|the)?\s*{_THING}\s*(?:for|on)?\s*{_DAYWORD}$"),
