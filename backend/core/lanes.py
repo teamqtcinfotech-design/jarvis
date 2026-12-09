@@ -30,9 +30,11 @@ focus, so the next sentence's "isko" means it, for the lanes and the model alike
 """
 import logging
 import re
+from datetime import date, time as dtime, timedelta
 
-from . import orders, quick, services
-from .models import BrainRefs, Kind, Priority
+from . import dayresolve, orders, quick, services
+from . import timeutils as tu
+from .models import BrainRefs, Contact, Kind, Priority, PrivateTask, Status
 
 log = logging.getLogger("jarvis.lanes")
 
@@ -107,6 +109,43 @@ _SHOW = [
 ]
 _HOURS_WORD = {"ek": 1, "do": 2, "teen": 3, "char": 4, "dedh": 1.5, "dhai": 2.5, "aadha": 0.5, "aadhe": 0.5, "आधे": 0.5, "एक": 1, "दो": 2, "तीन": 3, "डेढ़": 1.5, "ढाई": 2.5}
 
+# ---- the second set (9 Dec 2026): the week and the month, what got done, a time of day, the urgent ones, the first and
+# the last, "uske baad", an amount, who someone is ----------------------------------------------------------------------
+_SPAN_WORD = (r"(?P<span>(?:is|iss|this|इस)\s+(?:hafte|week|हफ्ते|हफ़्ते|सप्ताह)|(?:agle|agla|next|coming|aane wale|अगले|आने वाले)\s+(?:hafte|week|हफ्ते|हफ़्ते|सप्ताह)|"
+             r"(?:is|iss|this|इस)\s+(?:mahine|month|महीने|माह)|(?:agle|agla|next|अगले)\s+(?:mahine|month|महीने|माह)|"
+             r"(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|"
+             r"जनवरी|फरवरी|फ़रवरी|मार्च|अप्रैल|मई|जून|जुलाई|अगस्त|सितंबर|अक्टूबर|नवंबर|दिसंबर)(?:\s+(?:mein|me|में))?)")
+_SPAN_LIST = re.compile(rf"^{_SPAN_WORD}\s*{quick._SMALL}(?P<what>meetings?|मीटिंग|calls?|कॉल|tasks?|kaam|काम|plan|schedule|report|प्लान|रिपोर्ट|kya kya|kya|क्या क्या|क्या)?\s*"  # noqa: SLF001
+                        r"(?:kya kya|kya|kaun se|konse|kitni|kitne|क्या क्या|क्या|कौन से|कितनी|कितने)?\s*(?:hai|hain|h|है|हैं)?$", re.IGNORECASE)
+_SPAN_COUNT = re.compile(rf"^{_SPAN_WORD}\s*{quick._SMALL}(?:kitni|kitne|कितनी|कितने)\s*(?P<what>meetings?|मीटिंग|calls?|कॉल|tasks?|kaam|काम)\s*(?:hai|hain|h|है|हैं)?$", re.IGNORECASE)  # noqa: SLF001
+_BIGGEST = re.compile(rf"^{_SPAN_WORD}\s*{quick._SMALL}(?:sabse|सबसे)\s*(?:bada|badi|important|zaroori|zaruri|बड़ा|बड़ी|ज़रूरी)\s*(?:kaam|task|cheez|काम|चीज़)?\s*(?:kya|kaun sa|konsa|क्या|कौन सा)?\s*(?:hai|है)?$", re.IGNORECASE)  # noqa: SLF001
+_DONE_LIST = re.compile(r"^(?P<day>.*?)\s*(?:kya kya|kya|kaun se|konse|kitne|kitna|what|क्या क्या|क्या|कौन से|कितने)?\s*(?:kaam|tasks?|काम)?\s*"
+                        r"(?:ho gay[aei]|ho gy[aei]|hua|hue|hui|complete hu[aei]|done hu[aei]|khatam hu[aei]|nipt[ae]|got done|was done|were done|"
+                        r"हो गय[ाेी]|हुआ|हुए|हुई|पूरा हुआ|पूरे हुए|निपट[ाे])\s*(?:tha|the|thi|था|थे|थी)?$", re.IGNORECASE)
+_AT_TIME = re.compile(rf"^(?:{quick._DAYWORD})?\s*(?:ki|ka|ke|की|का|के)?\s*(?P<time>(?:subah|dopahar|shaam|sham|raat|सुबह|दोपहर|शाम|रात)?\s*\d{{1,2}}(?::\d{{2}})?\s*(?:baje|bje|am|pm|बजे)|"  # noqa: SLF001
+                      r"(?:saadhe|sadhe|dedh|dhai|paune|sawa)\s*\d{1,2}(?:\s*(?:baje|bje))?)\s*"
+                      r"(?:ko|pe|par|को|पे|पर)?\s*(?:kya|kaun si|konsi|क्या|कौन सी)\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
+_URGENT_Q = re.compile(r"^(?P<day>aaj|kal|today|tomorrow|आज|कल)?\s*(?:ka|ki|ke|का|की|के)?\s*(?:kya|kya kya|kaun sa|konsa|क्या|क्या क्या|कौन सा)?\s*(?:urgent|zaroori|zaruri|important|अर्जेंट|ज़रूरी|जरूरी)\s*"
+                       r"(?:kaam|task|kya|kya kya|काम|टास्क|क्या|क्या क्या)?\s*(?:hai|hain|h|है|हैं)?$", re.IGNORECASE)
+_FIRST_LAST = re.compile(rf"^(?:{quick._DAYWORD})?\s*(?:ki|ka|ke|की|का|के|meri|मेरी)?\s*(?P<which>pehli|pehla|first|aakhri|akhri|last|आखिरी|पहली|पहला)\s*"  # noqa: SLF001
+                         r"(?P<what>meeting|call|kaam|task|cheez|मीटिंग|कॉल|काम)?\s*(?:kab|kitne baje|kya|kaun si|konsi|कब|कितने बजे|क्या|कौन सी)?\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
+_AFTER = re.compile(r"^(?:uske|iske|us ke|is ke|phir|fir|उसके|इसके|फिर)\s*(?:baad|bad|बाद)?\s*(?:kya|kaun si|konsi|क्या|कौन सी)?\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
+_AMOUNT = re.compile(r"^(?P<target>.+?)\s+(?:ka|ki|ke|का|की|के)?\s*(?:kitna|kitne ka|kitne ki|amount|kitna amount|कितना|कितने का|कितने की)\s*(?:hai|h|है|rupaye|रुपये|rs)?$", re.IGNORECASE)
+_WHO = re.compile(r"^(?P<name>[A-Za-zऀ-ॿ][A-Za-zऀ-ॿ.'-]*(?:\s+[A-Za-zऀ-ॿ][A-Za-zऀ-ॿ.'-]*){0,2})\s+(?:kaun|kon|who)\s*(?:hain|hai|h|हैं|है|is|are)?$", re.IGNORECASE)
+_NOT_WHO = {"aaj", "kal", "ye", "yeh", "wo", "woh", "mera", "meri", "mere", "staff", "team", "sabse", "pehli", "agli", "next", "admin", "accounts",
+            "chhutti", "chutti", "leave", "free", "busy", "late", "pending", "आज", "कल", "ये", "वो", "मेरा", "मेरी", "मेरे", "टीम", "छुट्टी"}
+_MONTHS = {"january": 1, "jan": 1, "जनवरी": 1, "february": 2, "feb": 2, "फरवरी": 2, "फ़रवरी": 2, "march": 3, "mar": 3, "मार्च": 3, "april": 4, "apr": 4, "अप्रैल": 4,
+           "may": 5, "मई": 5, "june": 6, "jun": 6, "जून": 6, "july": 7, "jul": 7, "जुलाई": 7, "august": 8, "aug": 8, "अगस्त": 8, "september": 9, "sep": 9, "sept": 9,
+           "सितंबर": 9, "october": 10, "oct": 10, "अक्टूबर": 10, "november": 11, "nov": 11, "नवंबर": 11, "december": 12, "dec": 12, "दिसंबर": 12}
+_HI_DAY_SHORT = ["सोम", "मंगल", "बुध", "गुरु", "शुक्र", "शनि", "रवि"]
+# What may stand before "kya kya ho gaya" for it to be a question about a day's finished work: day words only ("kal wala
+# kaam ho gaya" names an item, and is the done lane's).
+_DAY_ONLY = re.compile(r"^(?:(?:aaj|kal|parso|parson|narso|today|yesterday|tomorrow|beete hue kal|beete kal|pichhle|pichle|is|iss|this|hafte|week|mahine|month|"
+                       r"ka|ki|ke|mein|me|teen|do|char|\d|din|pehle|आज|कल|परसों|बीते हुए कल|पिछले|इस|हफ्ते|हफ़्ते|सप्ताह|महीने|का|की|के|में|तीन|दो|दिन|पहले)\s*)*$", re.IGNORECASE)
+# Verb endings and small words around an item's name that are not in its title ("GST file karne ka kitna hai").
+_NOT_IN_TITLE = re.compile(r"\b(?:karne|karna|karni|karo|kar|dena|dene|deni|lena|lene|leni|hona|hone|honi|wala|wali|wale|ji|sahab|sir|ka|ki|ke|ko)\b|"
+                           r"करने|करना|करनी|देना|देने|लेना|लेने|वाला|वाली|वाले|जी|का|की|के|को", re.IGNORECASE)
+
 
 # ---------------------------------------------------------------------------------------------------- the entry
 def try_lanes(user, said: str, include_private: bool = True) -> dict | None:
@@ -134,6 +173,41 @@ def try_task(user, said: str, include_private: bool = True) -> dict | None:
                 return _show(user, said, include_private, kind)
         if any(p.match(s) for p in _PENDING):
             return _pending(user, said, include_private)
+        m = _SPAN_COUNT.match(s)
+        if m:
+            return _span(user, said, include_private, m.group("span"), m.group("what") or "", count_only=True)
+        m = _BIGGEST.match(s)
+        if m:
+            return _biggest(user, said, include_private, m.group("span"))
+        m = _SPAN_LIST.match(s)
+        if m:
+            return _span(user, said, include_private, m.group("span"), m.group("what") or "")
+        m = _DONE_LIST.match(s)
+        if m and _DAY_ONLY.match(m.group("day") or ""):
+            got = _done_list(user, said, include_private, m.group("day") or "aaj", s)
+            if got is not None:
+                return got
+        m = _AT_TIME.match(s)
+        if m:
+            return _at_time(user, said, include_private, m.group("day") or "aaj", m.group("time"))
+        m = _URGENT_Q.match(s)
+        if m:
+            return _urgent_list(user, said, include_private, m.group("day") or "aaj")
+        m = _FIRST_LAST.match(s)
+        if m:
+            return _first_last(user, said, include_private, m.group("day") or "aaj", m.group("which").lower(), (m.group("what") or "").lower())
+        if _AFTER.match(s):
+            return _after(user, said, include_private)
+        m = _AMOUNT.match(s)
+        if m:
+            got = _amount(user, said, include_private, m.group("target"))
+            if got is not None:
+                return got
+        m = _WHO.match(s)
+        if m and not any(w.lower() in _NOT_WHO for w in m.group("name").split()):
+            got = _who(user, said, include_private, m.group("name"))
+            if got is not None:
+                return got
         m = _LONGER.match(s)
         if m:
             return _longer(user, said, include_private, m)
@@ -182,7 +256,7 @@ def _target(t, text: str) -> tuple[dict | None, list[dict], str]:
     low = words.lower()
     kind = Kind.MEETING if re.search(r"\b(?:meeting|मीटिंग)\b", low) else Kind.CALL if re.search(r"\b(?:call|कॉल)\b", low) else ""
     bare = _KIND_WORD.sub(" ", words)
-    bare = re.sub(r"\b(?:wali|wala|wale|ji|sahab|sir)\b|वाली|वाला|वाले|जी", " ", bare, flags=re.IGNORECASE)
+    bare = _NOT_IN_TITLE.sub(" ", bare)
     bare = " ".join(bare.split())
     if not bare:
         return None, [], words
@@ -514,6 +588,272 @@ def _pending(user, said: str, include_private: bool) -> dict:
     hi = f"पहले के {len(late)} pending हैं: " + ", ".join(parts_hi) + (f", और {more}।" if more else "।")
     t.list_ids = [str(b["id"]) for b in late]
     return _finish(act, t, user, said, en, hi, "pending", about=[str(b["id"]) for b in rows])
+
+
+# ---------------------------------------------------------------------------------------------------- the second set
+def _span_dates(span: str, today):
+    """(first day, last day, English label, Hindi label, card kind) for "is hafte", "next week", "is mahine", "December"."""
+    low = " ".join((span or "").lower().split())
+    ahead = bool(re.search(r"\b(?:agle|agla|next|coming|aane wale)\b|अगले|आने वाले", low))
+    if re.search(r"hafte|week|हफ्ते|हफ़्ते|सप्ताह", low):
+        monday = today - timedelta(days=today.weekday())
+        if ahead:
+            monday += timedelta(days=7)
+            return monday, monday + timedelta(days=6), "next week", "अगले हफ्ते", "week"
+        return monday, monday + timedelta(days=6), "this week", "इस हफ्ते", "week"
+    if re.search(r"mahine|month|महीने|माह", low):
+        first = today.replace(day=1)
+        if ahead:
+            first = (first + timedelta(days=32)).replace(day=1)
+        last = (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+        return first, last, ("next month" if ahead else "this month"), ("अगले महीने" if ahead else "इस महीने"), "upcoming"
+    month = next((n for w, n in _MONTHS.items() if re.search(rf"\b{w}\b", low)), 0)
+    if not month:
+        return None
+    year = today.year if month >= today.month else today.year + 1
+    first = date(year, month, 1)
+    last = (first + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    return first, last, first.strftime("%B"), quick._HI_MONTHS[month - 1], "upcoming"  # noqa: SLF001
+
+
+def _items_between(t, first, last) -> list[dict]:
+    """The speaker's own open items with a day in the range, as briefs (each with its "day"), in time order; late ones
+    excluded."""
+    out = []
+    for i in t.facts.own():
+        b = t.facts.brief(i)
+        on = (b.get("start") or "")[:10] or str(i.get("due_date") or "")
+        if not on:
+            continue
+        try:
+            d = date.fromisoformat(on)
+        except ValueError:
+            continue
+        if first <= d <= last and not b.get("overdue"):
+            b["day"] = on
+            out.append((on + " " + (b.get("start") or "")[11:], b))
+    out.sort(key=lambda p: p[0])
+    return [b for _k, b in out]
+
+
+def _day_label(iso: str, today) -> tuple[str, str]:
+    d = date.fromisoformat(iso)
+    if d == today:
+        return "today", "आज"
+    if d == today + timedelta(days=1):
+        return "tomorrow", "कल"
+    if d == today - timedelta(days=1):
+        return "yesterday", "कल"
+    return d.strftime("%a %d"), f"{_HI_DAY_SHORT[d.weekday()]} {d.day}"
+
+
+def _span(user, said: str, include_private: bool, span: str, what: str, count_only: bool = False) -> dict | None:
+    act, t = _turn(user, said, include_private)
+    dates = _span_dates(span, t.facts.today)
+    if dates is None:
+        return None
+    first, last, en_span, hi_span, card = dates
+    items = _items_between(t, first, last)
+    low = (what or "").lower()
+    if low.startswith(("meeting", "मीटिंग")):
+        items = [b for b in items if b["kind"] == "MEETING"]
+        noun_en, noun_hi = "meeting", "मीटिंग"
+    elif low.startswith(("call", "कॉल")):
+        items = [b for b in items if b["kind"] == "CALL"]
+        noun_en, noun_hi = "call", "कॉल"
+    elif low.startswith(("task", "kaam", "काम")):
+        items = [b for b in items if b["kind"] not in ("MEETING", "CALL")]
+        noun_en, noun_hi = "task", "काम"
+    else:
+        noun_en, noun_hi = "item", "काम"
+    n = len(items)
+    if not n:
+        return _finish(act, t, user, said, f"Nothing {en_span}." if noun_en == "item" else f"No {noun_en}s {en_span}.",
+                       f"{hi_span} कुछ नहीं है।" if noun_en == "item" else f"{hi_span} कोई {noun_hi} नहीं है।", "span")
+    if count_only:
+        return _finish(act, t, user, said, f"{n} {noun_en}{'s' if n != 1 else ''} {en_span}.", f"{hi_span} {n} {noun_hi} {'हैं' if n != 1 else 'है'}।", "span")
+    # Day by day: "This week: 9 items: today 4, tomorrow 1, Thu 2, Fri 1, Sat 1."
+    by_day: dict[str, int] = {}
+    for b in items:
+        by_day[b["day"]] = by_day.get(b["day"], 0) + 1
+    parts_en = [f"{_day_label(d, t.facts.today)[0]} {c}" for d, c in sorted(by_day.items())][:8]
+    parts_hi = [f"{_day_label(d, t.facts.today)[1]} {c}" for d, c in sorted(by_day.items())][:8]
+    en = f"{en_span.capitalize()}: {n} {noun_en}{'s' if n != 1 else ''}: " + ", ".join(parts_en) + "."
+    hi = f"{hi_span} {n} {noun_hi}: " + ", ".join(parts_hi) + "।"
+    t.list_ids = [str(b["id"]) for b in items]
+    return _finish(act, t, user, said, en, hi, "span", about=[str(b["id"]) for b in items[:5]], show=card)
+
+
+def _biggest(user, said: str, include_private: bool, span: str) -> dict | None:
+    """"Is mahine ka sabse bada kaam kya hai": the highest priority first, then the longest, then the earliest."""
+    act, t = _turn(user, said, include_private)
+    dates = _span_dates(span, t.facts.today)
+    if dates is None:
+        return None
+    first, last, en_span, hi_span, _card = dates
+    items = _items_between(t, first, last)
+    if not items:
+        return _finish(act, t, user, said, f"Nothing {en_span}.", f"{hi_span} कुछ नहीं है।", "biggest")
+    rank = {Priority.URGENT: 0, Priority.HIGH: 1, Priority.NORMAL: 2, Priority.LOW: 3}
+    top = sorted(items, key=lambda b: (rank.get(b.get("priority"), 2), -int(b.get("minutes") or 0), b.get("start") or "9"))[0]
+    when, when_hi = ("", "")
+    if top.get("start"):
+        labels = act._when(top["start"][:10], top["start"][11:])  # noqa: SLF001
+        when, when_hi = labels["when"], labels["when_hi"]
+    return _finish(act, t, user, said, f"{top['title']}" + (f", {when}." if when else "."), f"{top['title']}" + (f", {when_hi}।" if when_hi else "।"),
+                   "biggest", about=[str(top["id"])])
+
+
+def _done_list(user, said: str, include_private: bool, day_words: str, whole: str) -> dict | None:
+    """"Aaj kya kya ho gaya", "kal kya ho gaya tha", "parson kya hua tha", "is hafte kya kya ho gaya": the speaker's own
+    items finished then. The day is read from the whole sentence, so its tense decides ("kal … tha" is yesterday)."""
+    act, t = _turn(user, said, include_private)
+    today = t.facts.today
+    low = " ".join((day_words or "").lower().split())
+    if re.search(r"hafte|week|हफ्ते|हफ़्ते|सप्ताह", low):
+        first, last = today - timedelta(days=today.weekday()), today
+        en_span, hi_span = "this week", "इस हफ्ते"
+    elif re.search(r"mahine|month|महीने", low):
+        first, last = today.replace(day=1), today
+        en_span, hi_span = "this month", "इस महीने"
+    else:
+        found = dayresolve.resolve_day(whole, t.facts.now, is_write=False)
+        if found:
+            d = found[0].date if found[0].direction != "future" else today - (found[0].date - today)
+        elif re.search(r"\b(?:teen|3)\s*din\s*pehle|तीन\s*दिन\s*पहले", low):
+            d = today - timedelta(days=3)
+        elif re.search(r"\b(?:do|2)\s*din\s*pehle|दो\s*दिन\s*पहले", low):
+            d = today - timedelta(days=2)
+        elif not low:
+            d = today
+        else:
+            return None
+        first = last = d
+        if d >= today - timedelta(days=1):
+            en_span, hi_span = _day_label(d.isoformat(), today)
+        else:
+            en_span, hi_span = d.strftime("on %a %d %b"), f"{_HI_DAY_SHORT[d.weekday()]} {d.day} को"
+    start_dt = tu.combine_local(first, dtime(0, 0))
+    end_dt = tu.combine_local(last + timedelta(days=1), dtime(0, 0))
+    rows = list(PrivateTask.objects.filter(owner=user, status=Status.COMPLETED, completed_at__gte=start_dt, completed_at__lt=end_dt).order_by("completed_at"))
+    if not rows:
+        return _finish(act, t, user, said, f"Nothing got done {en_span}.", f"{hi_span} कुछ पूरा नहीं हुआ।", "done_list")
+    titles = [r.title for r in rows][:LISTED]
+    more = len(rows) - len(titles)
+    en = f"{len(rows)} done {en_span}: " + ", ".join(titles) + (f", and {more} more." if more else ".")
+    hi = f"{hi_span} {len(rows)} पूरे हुए: " + ", ".join(titles) + (f", और {more}।" if more else "।")
+    return _finish(act, t, user, said, en, hi, "done_list")
+
+
+def _at_time(user, said: str, include_private: bool, day_word: str, time_words: str) -> dict | None:
+    """"Aaj 12 baje kya hai": the items at that moment of that day."""
+    from . import livevoice  # noqa: PLC0415
+    act, t = _turn(user, said, include_private)
+    read = livevoice.when_from_words(f"{day_word} {time_words}")
+    tm = read.get("due_time") or ""
+    if not tm:
+        return None
+    day = quick._day_for(day_word.lower(), t.facts.today)  # noqa: SLF001
+    items = [b for b in _items_between(t, day, day) if b.get("start") and b["start"][11:16] == tm]
+    if not items:
+        # Anything running then (a meeting that started earlier and is still on)?
+        items = [b for b in _items_between(t, day, day) if b.get("start") and b["start"][11:16] <= tm < (b.get("end") or "00:00")]
+    en_day, hi_day = _day_label(day.isoformat(), t.facts.today)
+    labels = act._when(day.isoformat(), tm)  # noqa: SLF001
+    if not items:
+        return _finish(act, t, user, said, f"Nothing {labels['when']}.", f"{labels['when_hi']} कुछ नहीं है।", "at_time")
+    names = "; ".join(b["title"] for b in items[:3])
+    return _finish(act, t, user, said, f"{names}, {labels['when']}.", f"{labels['when_hi']}: {names}।", "at_time", about=[str(b["id"]) for b in items[:3]])
+
+
+def _urgent_list(user, said: str, include_private: bool, day_word: str) -> dict:
+    act, t = _turn(user, said, include_private)
+    day = quick._day_for(day_word.lower(), t.facts.today)  # noqa: SLF001
+    items = [b for b in _items_between(t, day, day) if b.get("priority") == Priority.URGENT]
+    late = [t.facts.brief(i) for i in (t.facts.dash.get("overdue") or []) if t.facts.keep(i) and i.get("priority") == Priority.URGENT] if day == t.facts.today else []
+    items += [b for b in late if b["id"] not in {x["id"] for x in items}]
+    en_day, hi_day = _day_label(day.isoformat(), t.facts.today)
+    if not items:
+        return _finish(act, t, user, said, f"Nothing urgent {en_day}.", f"{hi_day} कुछ urgent नहीं है।", "urgent_list")
+    names = "; ".join(b["title"] for b in items[:LISTED])
+    more = len(items) - min(len(items), LISTED)
+    en = f"{len(items)} urgent {en_day}: {names}" + (f", and {more} more." if more else ".")
+    hi = f"{hi_day} {len(items)} urgent: {names}" + (f", और {more}।" if more else "।")
+    t.list_ids = [str(b["id"]) for b in items]
+    return _finish(act, t, user, said, en, hi, "urgent_list", about=[str(b["id"]) for b in items[:LISTED]])
+
+
+def _first_last(user, said: str, include_private: bool, day_word: str, which: str, what: str) -> dict:
+    """"Pehli meeting kab hai", "aaj ka aakhri kaam kya hai": the first or the last timed item of the day."""
+    act, t = _turn(user, said, include_private)
+    day = quick._day_for(day_word.lower(), t.facts.today)  # noqa: SLF001
+    items = [b for b in _items_between(t, day, day) if b.get("start")]
+    if what.startswith(("meeting", "मीटिंग")):
+        items = [b for b in items if b["kind"] in ("MEETING", "CALL")]
+    elif what.startswith(("call", "कॉल")):
+        items = [b for b in items if b["kind"] == "CALL"]
+    en_day, hi_day = _day_label(day.isoformat(), t.facts.today)
+    if not items:
+        return _finish(act, t, user, said, f"No timed item {en_day}.", f"{hi_day} कोई समय वाला काम नहीं है।", "first_last")
+    b = items[0] if which in ("pehli", "pehla", "first", "पहली", "पहला") else items[-1]
+    labels = act._when(b["start"][:10], b["start"][11:])  # noqa: SLF001
+    t.list_ids = [str(x["id"]) for x in items]
+    return _finish(act, t, user, said, f"{b['title']}, {labels['when']}.", f"{b['title']}, {labels['when_hi']}।", "first_last", about=[str(b["id"])])
+
+
+def _after(user, said: str, include_private: bool) -> dict | None:
+    """"Uske baad kya hai": the next timed item after the one in focus."""
+    from . import ask  # noqa: PLC0415 — ask builds on this module's neighbours
+    act, t = _turn(user, said, include_private)
+    f = _focus(user)
+    if not f:
+        return None
+    found = ask._next_up(t.facts, {"count": 1, "after_id": str(f["id"])})["items"]  # noqa: SLF001
+    if not found:
+        return _finish(act, t, user, said, "Nothing after that.", "उसके बाद कुछ नहीं है।", "after")
+    b = found[0]
+    labels = act._when(b["start"][:10], b["start"][11:])  # noqa: SLF001
+    return _finish(act, t, user, said, f"{b['title']}, {labels['when']}.", f"{b['title']}, {labels['when_hi']}।", "after", about=[str(b["id"])])
+
+
+def _amount(user, said: str, include_private: bool, target_text: str) -> dict | None:
+    """"Electricity bill kitna hai", "GST file karne ka kitna hai": the amount on the item named."""
+    act, t = _turn(user, said, include_private)
+    item, several, _words = _target(t, target_text)
+    if item is None or several:
+        return None
+    b = t.facts.brief(item)
+    amount = str(b.get("amount") or "")
+    if not amount:
+        return None  # no amount on it: the model's (it may be elsewhere)
+    when, when_hi = ("", "")
+    if b.get("start"):
+        labels = act._when(b["start"][:10], b["start"][11:])  # noqa: SLF001
+        when, when_hi = labels["when"], labels["when_hi"]
+    elif b.get("when"):
+        when = when_hi = str(b["when"])
+    return _finish(act, t, user, said, f"{amount}" + (f", {when}." if when else "."), f"{amount}" + (f", {when_hi}।" if when_hi else "।"), "amount", about=[item["id"]])
+
+
+def _who(user, said: str, include_private: bool, name: str) -> dict | None:
+    """"Gupta ji kaun hain": a saved contact's note, or a team member's role; otherwise the model's (staff, memory)."""
+    act, t = _turn(user, said, include_private)
+    key = services.norm_person(name)
+    if not key:
+        return None
+    for c in Contact.objects.filter(owner=user)[:services.CONTACT_LIMIT]:
+        if services.norm_person(c.name) == key:
+            note = " ".join((c.note or "").split())
+            if not note:
+                return None
+            return _finish(act, t, user, said, f"{c.name}: {note}.", f"{c.name}: {note}।", "who")
+    people = services.find_people(name, exclude=None).get("people") or []
+    if len(people) == 1:
+        u = people[0]
+        role = " ".join(x for x in (u.title_label or "", f"({u.department})" if getattr(u, "department", "") else "") if x)
+        if role:
+            return _finish(act, t, user, said, f"{u.spoken_name}, {role}.", f"{u.spoken_name}, {role}।", "who")
+    return None
 
 
 def _show(user, said: str, include_private: bool, kind: str) -> dict | None:

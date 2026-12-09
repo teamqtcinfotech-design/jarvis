@@ -166,6 +166,62 @@ class TaskLaneTests(BaseCase):
         self.assertIsNotNone(quick.answer(self.md, "parso kya hai"))
         self.assertIsNotNone(quick.answer(self.md, f"{self.day:%A} kitni meetings hain"))
 
+    def test_the_week_the_month_and_what_got_done(self):
+        week_word = "is hafte" if self.day - timedelta(days=self.day.weekday()) == tu.today_local() - timedelta(days=tu.today_local().weekday()) else "next week"
+        with mock.patch("core.act.run") as brain:
+            d = lanes.try_lanes(self.md, f"{week_word} kya kya hai")
+            c = lanes.try_lanes(self.md, f"{week_word} kitni meetings hain")
+            m = lanes.try_lanes(self.md, f"{self.day:%B} mein kya hai")
+        brain.assert_not_called()
+        self.assertEqual(d["engine"], "lane")
+        self.assertIn("week", d["reply_en"].lower())
+        self.assertIsNotNone(d["view"])  # the week card rides along
+        self.assertRegex(c["reply_en"], r"\d meetings")
+        self.assertEqual(m["engine"], "lane")
+        # what got done: today, then yesterday
+        services.update_private_task(self.md, str(self.letters.pk), {"status": Status.COMPLETED}, _task(self.letters.pk).version)
+        d = lanes.try_lanes(self.md, "aaj kya kya ho gaya")
+        self.assertEqual(d["engine"], "lane")
+        self.assertIn("1 done today: Appointment letters", d["reply_en"])
+        PrivateTask.objects.filter(pk=self.letters.pk).update(completed_at=tu.now_local() - timedelta(days=1))
+        d = lanes.try_lanes(self.md, "kal kya ho gaya tha")
+        self.assertIn("1 done yesterday: Appointment letters", d["reply_en"])
+        self.assertIn("Nothing got done today", lanes.try_lanes(self.md, "aaj kya kya ho gaya")["reply_en"])
+        self.assertIsNone(lanes.try_task(self.md, "Demat wala ho gaya tha"))  # an item named, not a day: not this lane (and not done either: a question)
+
+    def test_a_time_of_day_the_urgent_ones_the_first_and_the_last_and_what_comes_after(self):
+        urgent = services.create_private_task(self.md, {"title": "Pay the vendor", "kind": Kind.TASK, "priority": Priority.URGENT, "due_date": tu.today_local()})
+        with mock.patch("core.act.run") as brain:
+            at = lanes.try_lanes(self.md, f"{self.day:%A} subah 10 baje kya hai")
+            u = lanes.try_lanes(self.md, "aaj urgent kya hai")
+            first = lanes.try_lanes(self.md, f"{self.day:%A} ki pehli meeting kab hai")
+            last = lanes.try_lanes(self.md, f"{self.day:%A} ki last meeting kab hai")
+        brain.assert_not_called()
+        self.assertIn("Meeting with Sharma ji", at["reply_en"])
+        self.assertIn("Pay the vendor", u["reply_en"])
+        self.assertIn("Meeting with Sharma ji", first["reply_en"])
+        self.assertIn("Meeting with Verma ji", last["reply_en"])
+        self.assertEqual(BrainRefs.objects.get(user=self.md).focus["id"], str(self.verma.pk))
+        act.set_focus(self.md, str(self.sharma.pk), "private", self.sharma.title)
+        d = lanes.try_lanes(self.md, "uske baad kya hai")
+        self.assertIn("Meeting with Verma ji", d["reply_en"])
+        self.assertEqual(BrainRefs.objects.get(user=self.md).focus["id"], str(self.verma.pk))
+        self.assertIn("Nothing after that", lanes.try_lanes(self.md, "uske baad kya hai")["reply_en"])
+
+    def test_an_amount_and_who_someone_is(self):
+        bill = services.create_private_task(self.md, {"title": "Office ka electricity bill", "kind": Kind.PAYMENT, "priority": Priority.NORMAL,
+                                                     "due_date": self.day, "amount": 18400})
+        services.add_contact(self.md, "Gupta ji", "Letterhead printer", "")
+        with mock.patch("core.act.run") as brain:
+            a = lanes.try_lanes(self.md, "Electricity bill kitna hai")
+            w = lanes.try_lanes(self.md, "Gupta ji kaun hain")
+        brain.assert_not_called()
+        self.assertIn("18,400", a["reply_en"])
+        self.assertEqual(BrainRefs.objects.get(user=self.md).focus["id"], str(bill.pk))
+        self.assertIn("Letterhead printer", w["reply_en"])
+        self.assertIsNone(lanes.try_task(self.md, "Zubin kaun hai"))  # nobody known: the model's
+        self.assertIsNone(lanes.try_task(self.md, "Demat wala kitna hai"))  # no amount on it: the model's
+
     def test_the_small_words_between_the_day_and_the_thing_do_not_matter(self):
         # 9 Dec 2026: "theek hai, kal ki meri meeting batao" took the model's minute because "ki meri" was two small words
         for said in ("theek hai, kal ki meri meeting batao", "kal ke sab kaam batao", "aaj ki saari meetings kya hain",
@@ -199,5 +255,6 @@ class DemoCoverageTests(BaseCase):
                 answered += 1
             rows.append(f"{n:3} {stage:7} {said[:60]:60} {((d or {}).get('reply_en') or '')[:70]}")
         share = answered / len(questions)
-        print("\n".join(["", "the demo's questions through the lanes (no model):", *rows, f"lanes answered {answered} of {len(questions)} ({share:.0%})"]))
+        table = "\n".join(["", "the demo's questions through the lanes (no model):", *rows, f"lanes answered {answered} of {len(questions)} ({share:.0%})"])
+        print(table.encode("ascii", "replace").decode())  # a Windows console cannot print a rupee sign; the table is a log, not an assertion
         self.assertGreaterEqual(share, self.FLOOR, f"the lanes answered only {answered} of {len(questions)}")
