@@ -187,6 +187,11 @@ class TaskLaneTests(BaseCase):
         d = lanes.try_lanes(self.md, "kal kya ho gaya tha")
         self.assertIn("1 done yesterday: Appointment letters", d["reply_en"])
         self.assertIn("Nothing got done today", lanes.try_lanes(self.md, "aaj kya kya ho gaya")["reply_en"])
+        # As the phone's recogniser writes them (9 Dec 2026): Devanagari with a hyphen, a trailing "hai"
+        for said in ("आज क्या-क्या हो गया", "aaj kya kya ho gaya hai", "Aaj kya-kya ho gaya?"):
+            self.assertEqual(lanes.try_lanes(self.md, said)["engine"], "lane", said)
+        for said in ("इस हफ्ते क्या-क्या है", "is hafte kya-kya hai", "आज क्या-क्या है"):
+            self.assertIsNotNone(lanes.try_lanes(self.md, said), said)
         self.assertIsNone(lanes.try_task(self.md, "Demat wala ho gaya tha"))  # an item named, not a day: not this lane (and not done either: a question)
 
     def test_a_time_of_day_the_urgent_ones_the_first_and_the_last_and_what_comes_after(self):

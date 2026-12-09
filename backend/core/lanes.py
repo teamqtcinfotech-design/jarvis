@@ -121,7 +121,7 @@ _SPAN_COUNT = re.compile(rf"^{_SPAN_WORD}\s*{quick._SMALL}(?:kitni|kitne|कि�
 _BIGGEST = re.compile(rf"^{_SPAN_WORD}\s*{quick._SMALL}(?:sabse|सबसे)\s*(?:bada|badi|important|zaroori|zaruri|बड़ा|बड़ी|ज़रूरी)\s*(?:kaam|task|cheez|काम|चीज़)?\s*(?:kya|kaun sa|konsa|क्या|कौन सा)?\s*(?:hai|है)?$", re.IGNORECASE)  # noqa: SLF001
 _DONE_LIST = re.compile(r"^(?P<day>.*?)\s*(?:kya kya|kya|kaun se|konse|kitne|kitna|what|क्या क्या|क्या|कौन से|कितने)?\s*(?:kaam|tasks?|काम)?\s*"
                         r"(?:ho gay[aei]|ho gy[aei]|hua|hue|hui|complete hu[aei]|done hu[aei]|khatam hu[aei]|nipt[ae]|got done|was done|were done|"
-                        r"हो गय[ाेी]|हुआ|हुए|हुई|पूरा हुआ|पूरे हुए|निपट[ाे])\s*(?:tha|the|thi|था|थे|थी)?$", re.IGNORECASE)
+                        r"हो गय[ाेी]|हुआ|हुए|हुई|पूरा हुआ|पूरे हुए|निपट[ाे])\s*(?:tha|the|thi|hai|hain|h|था|थे|थी|है|हैं)?$", re.IGNORECASE)
 _AT_TIME = re.compile(rf"^(?:{quick._DAYWORD})?\s*(?:ki|ka|ke|की|का|के)?\s*(?P<time>(?:subah|dopahar|shaam|sham|raat|सुबह|दोपहर|शाम|रात)?\s*\d{{1,2}}(?::\d{{2}})?\s*(?:baje|bje|am|pm|बजे)|"  # noqa: SLF001
                       r"(?:saadhe|sadhe|dedh|dhai|paune|sawa)\s*\d{1,2}(?:\s*(?:baje|bje))?)\s*"
                       r"(?:ko|pe|par|को|पे|पर)?\s*(?:kya|kaun si|konsi|क्या|कौन सी)\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
@@ -155,6 +155,8 @@ def try_lanes(user, said: str, include_private: bool = True) -> dict | None:
         draft = orders.try_order(user, said, include_private)
     if draft is None:
         draft = try_task(user, said, include_private)
+    if draft is None:
+        log.info("lanes: none for %r (the model reads it)", " ".join((said or "").split())[:120])  # the exact words, for the next lane
     return draft
 
 

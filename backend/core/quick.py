@@ -124,6 +124,7 @@ _HI_DAYS = ["सोमवार", "मंगलवार", "बुधवार",
 
 def _plain(said: str) -> str:
     s = re.sub(r"['’]", "", said.lower())   # "what's" stays one word
+    s = re.sub(r"(?<=\S)-(?=\S)", " ", s)    # "क्या-क्या", "kya-kya": the recogniser's hyphen is a space (9 Dec 2026)
     s = re.sub(r"[?!.,।\"]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
     s = _LEAD.sub("", s).strip()

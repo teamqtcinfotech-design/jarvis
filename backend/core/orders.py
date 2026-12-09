@@ -91,6 +91,7 @@ _CONTACT = [
 
 def _plain(said: str) -> str:
     s = re.sub(r"[\"“”]", "", " ".join((said or "").split()))
+    s = re.sub(r"(?<=\S)-(?=\S)", " ", s)  # "क्या-क्या", "follow-up": the recogniser's hyphen is a space (9 Dec 2026)
     s = re.sub(r"[?!]+$", "", s).strip()
     s = _LEAD.sub("", s).strip()
     s = _TAIL.sub("", s).strip()

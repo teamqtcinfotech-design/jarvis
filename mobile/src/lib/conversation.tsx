@@ -1192,6 +1192,16 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       handleDraft(res.data);
     } catch (e) {
       setBusy('');
+      // The server took too long (the local brain on a slow sentence): the line says so, and the sentence is NOT kept
+      // for a re-send — the server may well have done it already, and a second copy would do it twice (9 Dec 2026,
+      // after "connection nahi hai, online aate hi bhej dunga" stood on a reply that was merely late).
+      if (e instanceof ApiError && e.status === 0 && e.code === 'timeout') {
+        const line = twin(`${address}, this one is taking me a while. Please ask again in a moment.`,
+          `${addressHi}, इस पर थोड़ा समय लग रहा है। थोड़ी देर में फिर पूछिए।`);
+        push('jarvis', line.fallback, { tone: 'error' });
+        say(line.text, { interrupt: true, lang: line.lang, fallback: line.fallback });
+        return;
+      }
       // No connection: a fresh instruction is kept on the phone and sent when the server is back (an answer to a
       // question or a waiting card belongs to this moment and is not kept).
       if (e instanceof ApiError && e.status === 0 && !awaiting && !choices && !pending && text.trim()) {
