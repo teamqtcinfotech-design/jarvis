@@ -19,6 +19,10 @@ class NowCase(BaseCase):
         self.nikki = services.team_add(self.md, {"name": "Nikki", "title": "Accountant", "username": "nikki", "password": "nikki1"})
         self.nikki_client = APIClient()
         self.nikki_client.force_authenticate(self.nikki)
+        # The base fixture's meeting (an hour from now, 30 minutes) is not part of these scenes: moving Sharmaji's to "now"
+        # for an hour ended on its first minute whenever the two clocks crossed a minute boundary, and a clash question
+        # stood where a booking was expected (a flake by the second; 9 Dec 2026).
+        PrivateTask.objects.filter(pk=self.private.pk).delete()
         # It is "12:10": Aman's meeting ran from 70 minutes ago to 10 minutes ago; Sharmaji's is in 50 minutes, for an hour.
         self.now = tu.now_local().replace(second=0, microsecond=0)
         self.aman = self.meeting("Meeting with Aman", self.now - timedelta(minutes=70))
