@@ -384,6 +384,35 @@ def _client():
     return _client_obj
 
 
+# Claude, done thriftily (10 Dec 2026, his go: "the Claude Sonnet brain, but much more efficient"):
+#  - the prompt and his memory block are cached for an hour, not five minutes: he talks in bursts with gaps, and a
+#    5-minute entry was written again after nearly every gap (an hour's entry costs 2x once, then 0.1x per read);
+#  - adaptive thinking at the route's low effort (it skips thinking on simple sentences), with the outdated thinking of
+#    a turn the day's window let go dropped by the API instead of refused (the window moving and the recap are history
+#    edits: thinking-binding-controls, prefix_mismatch_behavior "drop_block");
+#  - a refusal in a category another model may answer is answered there in the same call (server-side fallback).
+_CLAUDE_BETAS = ["thinking-binding-controls-2026-08-01", "server-side-fallback-2026-07-01"]
+
+
+def _claude(client, model: str) -> bool:
+    """The real Claude API is called (not the local model or GPT through their look-alike clients)."""
+    return isinstance(client, anthropic.Anthropic) and str(model or "").startswith("claude-")
+
+
+def _system_cache() -> dict:
+    return {"type": "ephemeral", "ttl": "1h"} if brains.provider() == "anthropic" else {"type": "ephemeral"}
+
+
+def _create(client, model: str, extra: dict, **kwargs):
+    """messages.create for the turn's round: on Claude, the beta endpoint with the settings above."""
+    if not _claude(client, model):
+        return client.messages.create(model=model, **kwargs, **extra)
+    kwargs["max_tokens"] = max(int(kwargs.get("max_tokens") or 0), 4096)  # thinking counts toward it: room, never a cut reply
+    return client.beta.messages.create(
+        model=model, betas=_CLAUDE_BETAS, thinking={"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+        extra_body={"fallbacks": "default"}, **kwargs, **extra)
+
+
 # ------------------------------------------------------------------------------------------------- one turn
 class _Turn:
     """What one sentence does: the facts it fetched, the writes it made (for undo), a card the fixed engine built."""
@@ -1518,10 +1547,8 @@ def _model_turn(t: _Turn, model: str, system: list, thread: list, first: dict, s
             turn_messages[-1]["content"].append({"type": "text", "text": _ANSWER_NOW})
             extra["tool_choice"] = {"type": "none"}
         t0 = monotonic()
-        response = client.messages.create(
-            model=model, max_tokens=_lim("MAX_TOKENS"), system=system, messages=_with_cache(thread + turn_messages), tools=_tools(),
-            output_config={"effort": settings.JARVIS_AI_ACT_EFFORT}, **extra,
-        )
+        response = _create(client, model, extra, max_tokens=_lim("MAX_TOKENS"), system=system, messages=_with_cache(thread + turn_messages),
+                           tools=_tools(), output_config={"effort": settings.JARVIS_AI_ACT_EFFORT})
         ai_usage.record(t.user, AiUsage.Kind.COMMAND, response)
         log.info("act round %s: %s %.1f s, %s %s, cached %s of %s", _round + 1, model, monotonic() - t0, response.stop_reason,
                  [b.name for b in response.content if getattr(b, "type", "") == "tool_use"],
@@ -1765,11 +1792,11 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
     t.began = began
     address, address_hi = services.address_of(user), services.address_hi_of(user)
     prompt = (COMPACT_SYSTEM_PROMPT if compact() else ACT_SYSTEM_PROMPT).format(reader=services.role_label(user), address=address, address_hi=address_hi)
-    system = [{"type": "text", "cache_control": {"type": "ephemeral"}, "text": prompt}]
+    system = [{"type": "text", "cache_control": _system_cache(), "text": prompt}]
     # What JARVIS knows about this person for good (core/memory.py), its own cached block: it changes rarely.
     known = memory.block(user, address)
     if known:
-        system.append({"type": "text", "cache_control": {"type": "ephemeral"}, "text": known})
+        system.append({"type": "text", "cache_control": _system_cache(), "text": known})
     row, full, thread, recap = _load_thread(user, t.facts.today)
     if recap and thread:
         # The recap of the turns before the window rides once, ahead of the window (a stable prefix, so the cache

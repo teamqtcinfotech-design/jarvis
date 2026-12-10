@@ -143,7 +143,7 @@ class ActPathTests(BaseCase):  # the model's own reading: the lanes (core/lanes.
         self.assertIn(sid, turn)                                         # the open items carry their ids
         self.assertIn("<said>Sharma ji wali meeting ka naam", turn)
         self.assertTrue({"diary", "edit_item", "move_item", "give_work", "undo", "old_engine"} <= {t["name"] for t in first["tools"]})
-        self.assertEqual(first["system"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(first["system"][0]["cache_control"], act._system_cache())  # noqa: SLF001 — an hour's entry on Claude
         self.assertEqual(BrainThread.objects.get(user=self.md).turns, 1)
         self.assertEqual(services.last_view(self.md)["items"][0]["id"], sid)  # the cursor: "isko" next means it
         # "undo": the earlier turn rides along in the thread, and the old name comes back.

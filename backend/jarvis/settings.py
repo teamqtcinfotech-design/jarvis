@@ -261,7 +261,9 @@ JARVIS_AI_ACT_MODEL = _model("JARVIS_AI_ACT_MODEL", "claude-sonnet-5-5", "gpt-6.
 # The default stays the strong model: the bank run of 1 Dec gave Sol problems in 7 of the 8 groups it finished (Astra had
 # passed all 14 on 29 Nov) before the credits ran out mid-run. JARVIS_AI_ACT_READ_MODEL=gpt-6.2-sol switches it on.
 JARVIS_AI_ACT_READ_MODEL = _model("JARVIS_AI_ACT_READ_MODEL", "claude-sonnet-5-5", "gpt-6.2-astra")
-JARVIS_AI_ACT_STRONG_MODEL = _model("JARVIS_AI_ACT_STRONG_MODEL", "claude-opus-5-5", "gpt-6.2-astra")
+# Sonnet for every job on Claude (10 Dec 2026, his word: "the Claude, the Sonnet model", efficiently): no hand-over to Opus,
+# whose calls cost twice and share no cache with Sonnet's. JARVIS_AI_ACT_STRONG_MODEL=claude-opus-5-5 brings it back.
+JARVIS_AI_ACT_STRONG_MODEL = _model("JARVIS_AI_ACT_STRONG_MODEL", "claude-sonnet-5-5", "gpt-6.2-astra")
 JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "low")  # 29 Nov 2026: low 4.05/4.12 s vs medium 4.51/4.76 s a round, same 6/6 twice over
 # The lanes (core/lanes.py, 8 Dec 2026): the clock and the lookups, an order, a task-management shape, done by the server in
 # a millisecond before any model reads the sentence. Off = every sentence goes to the brain as before. Under the test runner
@@ -269,7 +271,10 @@ JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "low")  # 29 Nov 2
 JARVIS_LANES = env_bool("JARVIS_LANES", not (len(sys.argv) > 1 and sys.argv[1] == "test"))
 # The reader (core/reader.py, 10 Dec 2026): for a sentence no lane takes, one short call to the LOCAL model for what is
 # wanted and its words, done by the lanes; only with the local brain (JARVIS_AI_PROVIDER=ollama) and the lanes on.
-JARVIS_READER = env_bool("JARVIS_READER", True)
+JARVIS_READER = env_bool("JARVIS_READER", not (len(sys.argv) > 1 and sys.argv[1] == "test"))  # off in the suites, as the lanes (tests_reader turns it on)
+# The reader's model on Claude (core/reader.py): the brain's own model by default (one cache, one bill);
+# JARVIS_READER_MODEL=claude-haiku-5-5 makes the reading about 20x cheaper and faster, if its readings hold up.
+JARVIS_READER_MODEL = os.environ.get("JARVIS_READER_MODEL", "") or JARVIS_AI_ACT_MODEL
 JARVIS_AI_ANSWER_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_ANSWER_TIMEOUT_SECONDS", "50"))
 JARVIS_AI_MAX_SEARCHES = int(os.environ.get("JARVIS_AI_MAX_SEARCHES", "3"))  # web searches per question
 JARVIS_AI_DAILY_ANSWER_LIMIT = int(os.environ.get("JARVIS_AI_DAILY_ANSWER_LIMIT", "150"))  # per user per day

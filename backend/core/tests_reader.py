@@ -203,6 +203,54 @@ class CanonicalTests(SimpleTestCase):
         self.assertEqual(c("free", {"day": "abhi"}), "abhi free hoon kya")
 
 
+class ClaudeTests(SimpleTestCase):
+    """The brain and the reader on Claude (10 Dec 2026, his go): the calls' settings, with stand-in clients, no network."""
+
+    def test_the_brains_round_goes_to_the_beta_endpoint_with_drop_block_fallbacks_and_room(self):
+        import anthropic  # noqa: PLC0415
+        from core import act  # noqa: PLC0415
+        client = anthropic.Anthropic(api_key="test-not-a-key")
+        with mock.patch.object(client.beta.messages, "create", return_value="beta") as beta, \
+                mock.patch.object(client.messages, "create", return_value="plain") as plain:
+            self.assertEqual(act._create(client, "claude-sonnet-5-5", {"tool_choice": {"type": "none"}}, max_tokens=700,  # noqa: SLF001
+                                         system=[], messages=[], tools=[], output_config={"effort": "low"}), "beta")
+            plain.assert_not_called()
+            kw = beta.call_args.kwargs
+            self.assertEqual(kw["thinking"], {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+            self.assertIn("thinking-binding-controls-2026-08-01", kw["betas"])
+            self.assertEqual((kw["extra_body"], kw["max_tokens"], kw["tool_choice"]), ({"fallbacks": "default"}, 4096, {"type": "none"}))
+            # Another provider's model through a look-alike client: the plain call, nothing added.
+            self.assertEqual(act._create(mock.Mock(**{"messages.create.return_value": "x"}), "jarvis-brain", {}, max_tokens=700), "x")  # noqa: SLF001
+
+    @override_settings(JARVIS_AI_PROVIDER="anthropic", JARVIS_READER=True, JARVIS_READER_MODEL="claude-sonnet-5-5")
+    def test_the_readers_call_on_claude(self):
+        reply = mock.Mock(stop_reason="end_turn", content=[mock.Mock(type="text", text='{"intent": "next", "say": ""}')],
+                          usage=mock.Mock(input_tokens=40, cache_read_input_tokens=1500, cache_creation_input_tokens=0, output_tokens=12))
+        client = mock.Mock(**{"messages.create.return_value": reply})
+        reader._CLAUDE_CLIENT.clear()  # noqa: SLF001
+        with mock.patch("core.brains.client", return_value=client):
+            self.assertTrue(reader.enabled())
+            self.assertEqual(reader._ask("agli meeting kab h")["intent"], "next")  # noqa: SLF001
+        kw = client.messages.create.call_args.kwargs
+        self.assertEqual((kw["model"], kw["thinking"]), ("claude-sonnet-5-5", {"type": "between_tools"}))
+        self.assertEqual(kw["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        self.assertEqual(kw["output_config"]["effort"], "low")
+        self.assertIn("agli meeting kab hai", kw["messages"][0]["content"])  # his spelling read as the word
+        schema = kw["output_config"]["format"]["schema"]
+        self.assertFalse(schema["additionalProperties"])
+        self.assertFalse(schema["properties"]["also"]["items"]["additionalProperties"])
+        self.assertNotIn("maxItems", schema["properties"]["also"])
+        self.assertEqual(reader.LAST["cached_tokens"], 1500)
+        reply.stop_reason = "refusal"
+        with mock.patch("core.brains.client", return_value=client):
+            self.assertIsNone(reader._ask("agli meeting kab h"))  # noqa: SLF001 — a refusal: the full brain reads it
+        reader._CLAUDE_CLIENT.clear()  # noqa: SLF001
+
+    @override_settings(JARVIS_AI_PROVIDER="openai", JARVIS_READER=True)
+    def test_not_on_gpt(self):
+        self.assertFalse(reader.enabled())
+
+
 class CacheNoteTests(SimpleTestCase):
     def test_the_log_says_where_the_prompt_stopped_being_the_last_ones(self):
         ollama._PREV.clear()  # noqa: SLF001

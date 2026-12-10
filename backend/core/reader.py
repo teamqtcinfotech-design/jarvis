@@ -126,8 +126,23 @@ _DAY_WORDS = re.compile(r"\b(?:aaj|kal|parso|parson|today|tomorrow|monday|tuesda
 
 
 def enabled() -> bool:
+    """On with the local model and with Claude (10 Dec 2026: one short call in place of the full brain is the thrift
+    on a paid model as much as the speed on a slow one); not on GPT, whose brain path is its own."""
     from . import brains  # noqa: PLC0415 — brains reads the settings this module is read with
-    return bool(getattr(settings, "JARVIS_READER", True)) and brains.local()
+    return bool(getattr(settings, "JARVIS_READER", True)) and (brains.local() or brains.provider() == "anthropic")
+
+
+def _claude_schema(schema):
+    """The schema as Claude's structured output takes it: every object closed (additionalProperties false) and no
+    array-length limits (the reader keeps "also" to two itself)."""
+    if isinstance(schema, dict):
+        out = {k: _claude_schema(v) for k, v in schema.items() if k not in ("maxItems", "minItems")}
+        if out.get("type") == "object":
+            out["additionalProperties"] = False
+        return out
+    if isinstance(schema, list):
+        return [_claude_schema(v) for v in schema]
+    return schema
 
 
 def read(user, said: str, include_private: bool = True) -> dict | None:
@@ -139,7 +154,7 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
     if asked is not None and asked.kind != "clash":
         return None  # a which-one or a yes JARVIS waits on: the full brain reads the answer with the question in front of it
     started = monotonic()
-    reading = _ask(said)
+    reading = _ask(said, user)
     secs = monotonic() - started
     if reading == _UNREACHABLE:
         # The model is out of reach (the Mac asleep, its tunnel down): the full brain would wait on it too. The honest
@@ -152,7 +167,7 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
     slots = {k: _clean(reading.get(k)) for k in ("who", "what", "when", "target", "day", "kind", "ask")}
     slots["who"] = _bare_name(slots["who"])
     slots["say"] = " ".join(str(reading.get("say") or "").split())[:300]  # a reply keeps its question mark
-    stats = dict(ollama.LAST)
+    stats = dict(LAST)
     log.info("reader: %r -> %s %s in %.1f s (prompt %s, cached %s, out %s)", " ".join(said.split())[:100], intent,
              {k: v for k, v in slots.items() if v and k != "say"}, secs, stats.get("prompt_tokens"), stats.get("cached_tokens"), stats.get("output_tokens"))
     if intent == "chat":
@@ -184,6 +199,36 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
 
 
 _READS = ("list", "count", "next", "free", "pending", "number", "person_work", "item_question")
+_CLAUDE_CLIENT: dict = {}
+
+
+LAST: dict = {}  # the last call's tokens, for the log: prompt (all read), cached (of those), out
+
+
+def _ask_claude(text: str, user=None):
+    """The reader's one call on Claude: the prompt cached for an hour, the reading constrained to the schema, low
+    effort, and no thinking on Sonnet 5.5 (a reading needs none; it is the time and the cost of the call)."""
+    from . import ai_usage, brains  # noqa: PLC0415
+    from .models import AiUsage  # noqa: PLC0415
+    model = settings.JARVIS_READER_MODEL
+    client = _CLAUDE_CLIENT.get("client")
+    if client is None:
+        client = _CLAUDE_CLIENT["client"] = brains.client(TIMEOUT_SECONDS)
+    extra = {"thinking": {"type": "between_tools"}} if model == "claude-sonnet-5-5" else {}
+    response = client.messages.create(
+        model=model, max_tokens=MAX_TOKENS + 400,
+        system=[{"type": "text", "text": PROMPT, "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        messages=[{"role": "user", "content": text}],
+        output_config={"effort": "low", "format": {"type": "json_schema", "schema": _claude_schema(SCHEMA)}}, **extra)
+    usage = getattr(response, "usage", None)
+    cached = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+    LAST.update(prompt_tokens=int(getattr(usage, "input_tokens", 0) or 0) + cached + int(getattr(usage, "cache_creation_input_tokens", 0) or 0),
+                cached_tokens=cached, output_tokens=int(getattr(usage, "output_tokens", 0) or 0))
+    try:
+        ai_usage.record(user, AiUsage.Kind.COMMAND, response)
+    except Exception:  # noqa: BLE001 — the count is extra; the reading is the point
+        log.debug("reader usage not recorded", exc_info=True)
+    return response
 
 
 def _several(user, said: str, include_private: bool, intent: str, slots: dict, also: list, started: float) -> dict | None:
@@ -226,20 +271,27 @@ def _several(user, said: str, include_private: bool, intent: str, slots: dict, a
 
 
 # ------------------------------------------------------------------------------------------------- the model's call
-def _ask(said: str) -> dict | None:
+def _ask(said: str, user=None) -> dict | None:
     """The one call: the sentence alone (what "isko" points at is the lanes' to find, from the server's own record),
     with his phone's spellings read as the words they are ("cal" = kal, not the calendar)."""
     text = f"Said: {' '.join(hinglish.normalise(said).split())[:400]}"
+    from . import brains  # noqa: PLC0415
     try:
-        response = ollama.client(TIMEOUT_SECONDS).messages.create(
-            model=ollama.model_name(), max_tokens=MAX_TOKENS, system=PROMPT, messages=[{"role": "user", "content": text}],
-            output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
+        if brains.local():
+            response = ollama.client(TIMEOUT_SECONDS).messages.create(
+                model=ollama.model_name(), max_tokens=MAX_TOKENS, system=PROMPT, messages=[{"role": "user", "content": text}],
+                output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
+            LAST.update({k: ollama.LAST.get(k) for k in ("prompt_tokens", "cached_tokens", "output_tokens")})
+        else:
+            response = _ask_claude(text, user)
     except (anthropic.APITimeoutError, anthropic.APIConnectionError) as err:
         log.warning("reader: the model could not be reached (%s): the honest line, no wait on the full brain", type(err).__name__)
         return _UNREACHABLE
     except Exception as err:  # noqa: BLE001 — the reader is a shortcut; the full brain is the road
         log.warning("reader: the model's call failed (%s); the full brain reads it", type(err).__name__)
         return None
+    if getattr(response, "stop_reason", "") == "refusal":
+        return None  # the full brain reads it
     raw = "".join(getattr(b, "text", "") or "" for b in response.content if getattr(b, "type", "") == "text").strip()
     try:
         data = json.loads(raw)

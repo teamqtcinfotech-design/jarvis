@@ -177,7 +177,7 @@ class CorrectionTurnTests(BaseCase):
         system = first.requests[0]["system"]
         self.assertEqual(len(system), 2)
         self.assertIn("Mehta ji is the Pune distributor", system[1]["text"])
-        self.assertEqual(system[1]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(system[1]["cache_control"]["type"], "ephemeral")  # an hour's entry on Claude (act._system_cache)
         self.assertIn('"learned": ""', system[0]["text"])
         self.assertNotIn("<correction>", first.requests[0]["messages"][0]["content"][0]["text"])
         # "Galat, GST wali": the turn is marked, the right one is moved back and forth, and the rule is kept.
