@@ -294,7 +294,7 @@ def _attempt(row: WhatsAppMessage, now) -> None:
         # dashboard showed the text and nothing reached the phone): its reply goes in the log, token blanked, so the
         # next such case is read there; the line said is "handed to WhatsApp", not "sent" (core/act.py _send_whatsapp).
         log.warning("whatsapp to %s: accepted with no message id; the service's reply: %s", masked(row.to_number),
-                    json.dumps(scrub(data), ensure_ascii=False)[:300])
+                    json.dumps(scrub(data), ensure_ascii=False, default=str)[:300])
     row.save(update_fields=["attempts", "error", "status", "sent_at", "api_message_id"])
     services.audit(row.created_by, "whatsapp.send", "whatsapp", row.id, masked(row.to_number))
     log.info("whatsapp sent to %s (api id %s)", masked(row.to_number), row.api_message_id or "-")

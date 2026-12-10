@@ -1,0 +1,124 @@
+"""The reader (core/reader.py, 10 Dec 2026): one short call to the local model for what is wanted and its words, done
+by the lanes. The model is replaced here by its reading (reader._ask), so these run with no Ollama: what code does with
+a reading, what it refuses to do, and that only what needs judgment reaches the full brain."""
+import logging
+from datetime import time
+from unittest import mock
+
+from django.test import SimpleTestCase, override_settings
+
+from core import assistant, ollama, reader, services
+from core import timeutils as tu
+from core.models import BrainThread, Kind, Priority, PrivateTask, Status
+from core.tests import BaseCase, _workday
+
+LOCAL = {"JARVIS_AI_PROVIDER": "ollama", "JARVIS_LANES": True, "JARVIS_READER": True}
+
+
+def _reads(reading: dict | None):
+    return mock.patch("core.reader._ask", return_value=reading)
+
+
+@override_settings(**LOCAL)
+class ReaderTests(BaseCase):
+    def setUp(self):
+        super().setUp()
+        self.day = _workday(2)
+        self.sharma = services.create_private_task(self.md, {"title": "Meeting with Sharma ji", "kind": Kind.MEETING, "priority": Priority.NORMAL,
+                                                            "due_date": self.day, "due_time": time(10, 0), "duration_minutes": 45})
+        self.demat = services.create_private_task(self.md, {"title": "Demat format update karna", "kind": Kind.TASK, "priority": Priority.NORMAL})
+
+    def test_a_meeting_read_is_booked_by_the_lane_and_the_thread_keeps_his_words(self):
+        said = f"Mehta ji se {self.day:%A} 11 bje milna hai, ek meeting fix kro"
+        with _reads({"intent": "meeting", "who": "Mehta ji", "when": f"{self.day:%A} 11 baje", "kind": "meeting"}):
+            d = reader.read(self.md, said)
+        self.assertEqual(d["engine"], "reader")
+        meeting = next(m for m in PrivateTask.objects.filter(owner=self.md, kind=Kind.MEETING, due_date=self.day) if m.title == "Meeting with Mehta ji")
+        self.assertEqual(tu.to_local(meeting.due_at).strftime("%H:%M"), "11:00")
+        row = BrainThread.objects.get(user=self.md, day=tu.today_local())
+        self.assertIn(said, row.messages_json)                          # his words in the thread
+        self.assertNotIn("ke saath meeting rakh do", row.messages_json)  # not the lane's
+
+    def test_item_questions_moves_and_done_through_the_lanes(self):
+        with _reads({"intent": "item_question", "target": "Sharma ji", "ask": "when"}):
+            d = reader.read(self.md, "woh Sharma ji wali meeting kitne bje ki h yaar")
+        self.assertIn("Meeting with Sharma ji", d["reply_en"])
+        with _reads({"intent": "move", "target": "Demat", "when": "subah 9 baje"}):
+            d = reader.read(self.md, "Demat wala kaam subah 9 baje pe daal dena")
+        self.assertEqual(tu.to_local(PrivateTask.objects.get(pk=self.demat.pk).due_at).strftime("%H:%M"), "09:00")
+        with _reads({"intent": "done", "target": "isko"}):
+            d = reader.read(self.md, "haan woh wala ho gaya hai")
+        self.assertEqual(PrivateTask.objects.get(pk=self.demat.pk).status, Status.COMPLETED)  # "isko" = the one just moved
+
+    def test_small_talk_is_answered_in_the_same_call(self):
+        with _reads({"intent": "chat", "say": "Hi Sir, main theek hoon, aap kaise hain?"}):
+            d = reader.read(self.md, "hi jarvis kaise ho")
+        self.assertEqual((d["engine"], d["reply_en"]), ("reader", "Hi Sir, main theek hoon, aap kaise hain?"))
+
+    def test_what_the_reader_never_does(self):
+        cases = [
+            ("other", "Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun", {"intent": "other"}),
+            ("a person not said", "kal 10 baje meeting rakh do", {"intent": "meeting", "who": "Sharma ji", "when": "kal 10 baje"}),
+            ("a time not said", "Verma ji ke saath meeting rakh do", {"intent": "meeting", "who": "Verma ji", "when": "kal 10 baje"}),
+            ("a no", "Sharma ji wali meeting cancel mat karna", {"intent": "cancel", "target": "Sharma ji"}),
+            ("done with no done", "Demat wala kab tak hoga", {"intent": "done", "target": "Demat"}),
+            ("an item not said", "woh wali cancel kar do", {"intent": "cancel", "target": "Verma ji"}),
+            ("a number not said", "Aakash ko whatsapp karo ki hi", {"intent": "whatsapp", "who": "9876543210", "what": "hi"}),
+            ("no reading", "kuch bhi", None),
+        ]
+        before = PrivateTask.objects.filter(owner=self.md).count()
+        for why, said, reading in cases:
+            with _reads(reading):
+                self.assertIsNone(reader.read(self.md, said), why)
+        self.assertNotEqual(PrivateTask.objects.get(pk=self.sharma.pk).status, Status.CANCELLED)
+        self.assertEqual(PrivateTask.objects.filter(owner=self.md).count(), before)  # nothing written
+
+    def test_the_phone_path_lanes_then_reader_then_the_full_brain(self):
+        said = "Mehta ji se kal 11 baje milna hai fix kr do"
+        with _reads({"intent": "meeting", "who": "Mehta ji", "when": "kal 11 baje"}) as read, mock.patch("core.act.run") as brain:
+            d = assistant.build_draft(self.md, said)
+        read.assert_called_once()
+        brain.assert_not_called()
+        self.assertEqual(d["engine"], "reader")
+        with _reads({"intent": "other"}), mock.patch("core.act.enabled", return_value=True), \
+                mock.patch("core.act.run", return_value={"engine": "act", "spoken_reply": "x"}) as brain:
+            assistant.build_draft(self.md, "Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun")
+        brain.assert_called_once()
+        with _reads({"intent": "chat", "say": "x"}) as read:
+            assistant.build_draft(self.md, "kal kitni meetings hain")  # a lane's sentence: the reader is not asked
+        read.assert_not_called()
+
+    @override_settings(JARVIS_AI_PROVIDER="openai")
+    def test_off_unless_the_brain_is_local(self):
+        with _reads({"intent": "chat", "say": "x"}) as read:
+            self.assertIsNone(reader.read(self.md, "hi"))
+        read.assert_not_called()
+
+
+class CanonicalTests(SimpleTestCase):
+    def test_the_readings_become_the_lanes_sentences(self):
+        c = reader.canonical
+        self.assertEqual(c("meeting", {"who": "Mansi", "when": "kal subah 10 baje", "kind": ""}), "kal subah 10 baje Mansi ke saath meeting rakh do")
+        self.assertEqual(c("meeting", {"who": "Sharma ji", "when": "kal 4 baje", "kind": "call"}), "kal 4 baje Sharma ji ke saath call rakh do")
+        self.assertEqual(c("work", {"who": "Nikki", "what": "GST file karna", "when": "kal tak"}), "Nikki ko kal tak GST file karna ka task do")
+        self.assertEqual(c("whatsapp", {"who": "9876543210", "what": "hi", "when": ""}), "9876543210 ko whatsapp karo ki hi")
+        self.assertEqual(c("move", {"target": "isko", "when": "parso 11 baje"}), "isko parso 11 baje kar do")
+        self.assertEqual(c("cancel", {"target": "Verma ji"}), "Verma ji wali cancel kar do")
+        self.assertEqual(c("item_question", {"target": "isko", "ask": "with"}), "ye wali kiske saath hai")
+        self.assertEqual(c("count", {"day": "kal", "what": "meetings"}), "kal kitni meetings hain")
+        self.assertEqual(c("list", {"day": "is hafte", "what": "all"}), "is hafte kya kya hai")
+        self.assertEqual(c("free", {"day": "abhi"}), "abhi free hoon kya")
+
+
+class CacheNoteTests(SimpleTestCase):
+    def test_the_log_says_where_the_prompt_stopped_being_the_last_ones(self):
+        ollama._PREV.clear()  # noqa: SLF001
+        system = {"role": "system", "content": "x" * 50}
+        first = {"messages": [system, {"role": "user", "content": "<earlier_today>a</earlier_today>"}, {"role": "user", "content": "<said>1</said>"}]}
+        second = {"messages": [system, {"role": "user", "content": "<earlier_today>b</earlier_today>"}, {"role": "user", "content": "<said>2</said>"}]}
+        ollama._note_cache(first, {"prompt_eval_count": 8000, "prompt_eval_cached_count": 4500})  # noqa: SLF001
+        with self.assertLogs("jarvis.ollama", level=logging.INFO) as logs:
+            ollama._note_cache(second, {"prompt_eval_count": 8000, "prompt_eval_cached_count": 4500})  # noqa: SLF001
+        self.assertIn("message 1 of 3 (user)", logs.output[0])
+        self.assertIn("after <earlier_today>", logs.output[0])
+        self.assertNotIn("<said>", logs.output[0])  # the words are never logged

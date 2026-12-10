@@ -2372,6 +2372,12 @@ def build_draft(user: User, text: str, previous: str = "", history: list | None 
         fast = lanes_mod.try_lanes(user, text, include_private)
         if fast is not None:
             return fast
+        # The reader (core/reader.py, 10 Dec 2026): one short call to the local model for what is wanted and its words,
+        # done by the lanes; only what needs judgment, or fails a check, goes on to the full brain below.
+        from . import reader  # noqa: PLC0415 — reader builds on the lanes
+        fast = reader.read(user, text, include_private)
+        if fast is not None:
+            return fast
     if cmd is None and not engine_only and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items"))):
         done = act.run(user, text, previous=previous, history=history, include_private=include_private, screen=screen,
                        asked=asked, pending=pending if asked else None, utterance=utterance)

@@ -12,6 +12,7 @@ Sonnet 5.5 reads every turn first; when it says it is unsure (before it changed 
 Opus 5.5 for that turn. One thread per person per day, kept on the server (BrainThread) and sent with prompt
 caching, so each turn costs only its new words.
 """
+import contextvars
 import copy
 import json
 import logging
@@ -398,6 +399,7 @@ class _Turn:
         self.facts = warm["facts"] if warm else ask._Facts(user, include_private)  # noqa: SLF001 — the answer path's facts and lookups
         self.warm_results: dict = warm["results"] if warm else {}
         self.writes = 0
+        self.tried_write = False  # a write tool was called this turn (its facts, done or not, reached the model)
         self.refs: list[dict] = []
         self.label = ""
         self.undo = False
@@ -1113,6 +1115,7 @@ def run_tool(t: _Turn, name: str, args: dict) -> dict:
     fn = _WRITES.get(name)
     if fn is None:
         return ask.run_lookup(t.facts, name, args)
+    t.tried_write = True
     try:
         return fn(t, args if isinstance(args, dict) else {})
     except Exception:  # noqa: BLE001 — one failed tool must not end the turn; the model is told
@@ -1880,6 +1883,9 @@ def _honest(t: _Turn, data: dict) -> dict:
     slip is logged. A question's answer and a card are never touched."""
     if not isinstance(data, dict) or data.get("silent") is True or t.writes or t.draft is not None or getattr(t, "answered", None):
         return data
+    if getattr(t, "tried_write", False):
+        return data  # a write tool ran and its facts (a number to ask for, a refusal) reached the model: its line answers those
+
     if reads_only(t.text) or _ASKING.search(t.text) or not evidence._WRITE_WORDS.search(t.text):  # noqa: SLF001
         return data  # a question about a change ("kya bhej diya tha?") is answered, not changed
     if len(_LEAD_IN.sub("", t.text).split()) <= 3 or t.ask_row is not None or getattr(t, "expired_ask", None) is not None:
@@ -1916,10 +1922,16 @@ def _check_reply(t: _Turn, data: dict, thread: list | None) -> None:
         log.warning("act: an exclamation mark in the line: %r", said[:120])
 
 
+# The words as he said them, while the reader (core/reader.py) has a lane do its reading: the thread keeps his
+# sentence, not the lane's ("kal subah 10 baje mansi ke saath meeting rakh do" for "kl subah 10 bje mansi k saath ...").
+HEARD: contextvars.ContextVar[str] = contextvars.ContextVar("jarvis_heard", default="")
+
+
 def record_exchange(user: User, text: str, say_en: str, say_hi: str = "") -> None:
     """A sentence answered without the model (core/quick.py: the clock, a number, a count, the next meeting): the
     exchange still goes into the day's thread, so the next turn knows what was just asked and said ("usko WhatsApp
     karo" after "Aakash ka number") — exactly as if the model had answered it (1 Dec 2026)."""
+    text = HEARD.get() or text
     with _lock_for(user.id):
         row, full, _thread, _recap_text = _load_thread(user, tu.today_local())
         turn = [{"role": "user", "content": [{"type": "text", "text": f'<turn now="{tu.now_local().strftime("%A %d %B %Y, %H:%M")} (India)" answered_by="server">\n<said>{text[:1500]}</said>\n</turn>'}]},

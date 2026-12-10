@@ -213,6 +213,18 @@ class TaskLaneTests(BaseCase):
         self.assertEqual(BrainRefs.objects.get(user=self.md).focus["id"], str(self.verma.pk))
         self.assertIn("Nothing after that", lanes.try_lanes(self.md, "uske baad kya hai")["reply_en"])
 
+    def test_his_phones_spellings_reach_the_lanes(self):
+        # 10 Dec 2026: "btao", "kl", "bje", "h", "k saath" kept these from the lanes; "Ankur sir" is Ankur.
+        services.add_contact(self.md, "Ankur", "partner", "70561 23456")
+        with mock.patch("core.act.run") as brain:
+            num = lanes.try_lanes(self.md, "Ankur sir ka number btao")
+            first = lanes.try_lanes(self.md, f"{self.day:%A} pehli meeting kiske saath h")
+            at = lanes.try_lanes(self.md, f"{self.day:%A} subah 10 bje kiske saath meeting h")
+        brain.assert_not_called()
+        self.assertIn("70561 23456", num["reply_en"])
+        self.assertIn("Meeting with Sharma ji", first["reply_en"])
+        self.assertIn("Meeting with Sharma ji", at["reply_en"])
+
     def test_an_amount_and_who_someone_is(self):
         bill = services.create_private_task(self.md, {"title": "Office ka electricity bill", "kind": Kind.PAYMENT, "priority": Priority.NORMAL,
                                                      "due_date": self.day, "amount": 18400})

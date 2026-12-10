@@ -251,15 +251,29 @@ def find_people(name: str, *, exclude: User | None = None) -> dict:
     if len(exact) > 1:
         return {"status": "ambiguous", "people": exact,
                 "options": [f"{u.spoken_name} ({u.title_label})" for u in exact[:4]]}
-    if len(key) >= 4:
+    # How the name sounds, in either script (10 Dec 2026: "मानसी", "Maansi", "Mansee" never met Mansi): every word said
+    # sounds like a word of one name. Taken as "close" (said back by the real name); two people sounding alike are asked.
+    from . import evidence  # noqa: PLC0415 — evidence builds on this module
+    said_words = [w for w in key.split() if len(evidence.latin(w)) >= 3]
+    if said_words:
+        heard = [u for u in pool if all(any(evidence.sounds(w) == evidence.sounds(p) for p in " ".join(_name_keys(u)).split())
+                                        for w in said_words)]
+        if len(heard) == 1:
+            return {"status": "close", "people": heard, "options": []}
+        if len(heard) > 1:
+            return {"status": "ambiguous", "people": heard, "options": [f"{u.spoken_name} ({u.title_label})" for u in heard[:4]]}
+    latin_key = " ".join(evidence.latin(w) for w in key.split())  # a Devanagari name compared letter by letter with the Latin ones
+    if len(latin_key) >= 4:
         scored = []
         for u in pool:
-            best = max((difflib.SequenceMatcher(None, key, k).ratio() for k in _name_keys(u)), default=0)
+            best = max((difflib.SequenceMatcher(None, latin_key, k).ratio() for k in _name_keys(u)), default=0)
             scored.append((best, u))
         scored.sort(key=lambda p: p[0], reverse=True)
         # "Himanshi" / "Humanshi" for Himanshu, "Suneel" for Sunil: the speech recogniser's usual slips on Indian
         # names. Taken only when one person is clearly the closest; the reply then says the real name (and undo).
-        if scored and scored[0][0] >= 0.7 and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.08):
+        # (0.8 since 10 Dec 2026: spellings of one sound — Suneel, Maansi — are taken above by sound; at 0.7 "Manish"
+        # was taken for Mansi)
+        if scored and scored[0][0] >= 0.8 and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.08):
             return {"status": "close", "people": [scored[0][1]], "options": []}
         near = [u for r, u in scored[:2] if r >= 0.6]
         if near:
@@ -2137,6 +2151,12 @@ def resolve_staff(name: str) -> tuple[list[StaffMember], list[StaffMember]]:
     starts = [s for s, k in keyed if k.startswith(norm + " ") or (k.startswith(norm) and k[len(norm):len(norm) + 1].isdigit())]
     if len(starts) == 1:
         return starts, []
+    # Every word said sounds like a word of the name, in either script (10 Dec 2026: "मानसी" for MANSI).
+    from . import evidence  # noqa: PLC0415 — evidence builds on this module
+    if all(len(evidence.latin(t)) >= 3 for t in tokens):
+        heard = [s for s, k in keyed if all(any(evidence.sounds(t) == evidence.sounds(w) for w in k.split()) for t in tokens)]
+        if heard:
+            return heard, []
     if len(tokens[0]) < 3:
         return [], []
     partial = [s for s, k in keyed if any(w.startswith(tokens[0]) for w in k.split())]
@@ -3730,8 +3750,11 @@ _HONORIFICS = {"ji", "jee", "sir", "madam", "maam", "mam", "sahab", "saab", "sah
 
 
 def norm_person(name: str) -> str:
-    """'Sharma ji' -> 'sharma'; 'Mr. Anil Verma' -> 'anil verma'."""
-    tokens = [t for t in re.findall(r"[^\W\d_]+", (name or "").lower()) if t not in _HONORIFICS]
+    """'Sharma ji' -> 'sharma'; 'Mr. Anil Verma' -> 'anil verma'; 'मानसी जी' -> 'मानसी'."""
+    # A Devanagari word is taken whole (10 Dec 2026: its vowel signs are not "letters" to \w, so "मानसी" came out as
+    # "म नस" and never met anyone); the danda and Devanagari digits are not part of a name.
+    tokens = [t for t in re.findall(r"[ऀ-ॣॱ-ॿ]+|[^\W\d_]+", (name or "").lower())
+              if t not in _HONORIFICS and t not in ("जी", "सर", "साहब", "साब", "मैडम")]
     return " ".join(tokens)
 
 

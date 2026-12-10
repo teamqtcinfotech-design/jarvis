@@ -13,7 +13,7 @@ from django.test import override_settings
 
 from core import act, ask, services
 from core import timeutils as tu
-from core.models import BrainThread, Kind, Priority, PrivateTask, SharedTask, StaffMember, Status
+from core.models import BrainThread, Kind, Priority, PrivateTask, SharedTask, StaffMember, Status, User
 from core.tests import BaseCase, _cmd, _workday
 
 
@@ -87,6 +87,10 @@ class ActPathTests(BaseCase):  # the model's own reading: the lanes (core/lanes.
         d = self.say("Aman ko WhatsApp bhej do ki aa jao", model)
         self.assertEqual(d["reply_hi"], f"{services.address_hi_of(self.md)}, यह नहीं हो पाया, कुछ बदला नहीं है। फिर से बोलिए।")
         self.assertFalse(d["booked"])
+        # 10 Dec 2026, the local model: "Aakash k saath meeting schedule kro kal 10 bje", no tool, "rakh di" said.
+        model = _FakeModel({"say": "कल 10 बजे Aakash के साथ meeting schedule कर दी।", "about": []})
+        d = self.say("Aakash k saath meeting schedule kro kal 10 bje", model)
+        self.assertEqual(d["reply_hi"], f"{services.address_hi_of(self.md)}, यह नहीं हो पाया, कुछ बदला नहीं है। फिर से बोलिए।")
         # A question's answer with the same words is not touched: nothing was asked to change.
         model = _FakeModel({"say": "हाँ, 11 बजे भेज दिया था।", "about": []})
         d = self.say("kya Aman ko message bhej diya tha?", model)
@@ -573,6 +577,19 @@ class ActPathTests(BaseCase):  # the model's own reading: the lanes (core/lanes.
         turn = model3.requests[0]["messages"][-1]["content"][0]["text"]
         self.assertIn('fetched_for="sharma"', turn)
         self.assertIn("Meeting with Sharma ji", turn)
+
+    def test_a_team_member_and_a_staff_member_are_found_in_either_script_and_spelling(self):
+        # 10 Dec 2026 (the architecture note's "Mansi / Maansi / Mansee / मानसी"): the team and the panel's staff by sound.
+        from core import evidence  # noqa: PLC0415
+        self.assertEqual([evidence.latin(w) for w in ("मानसी", "कमलेश", "अनमोल", "मनोज", "रमेश", "गौरव")],
+                         ["mansi", "kamlesh", "anmol", "manoj", "ramesh", "gaurav"])
+        mansi = User.objects.get(username="manager")  # the manager, Mansi (migration 0017)
+        for said in ("मानसी", "Maansi", "Mansee", "mansi ji", "मानसी जी"):
+            found = services.find_people(said)
+            self.assertEqual((found["status"] in ("known", "close"), found["people"]), (True, [mansi]), said)
+        self.assertEqual(services.find_people("Manish")["people"], [])  # another name is never taken
+        StaffMember.objects.create(external_id="u-31", name="KAMLESH YADAV", department="Accounts", designation="Executive", active=True)
+        self.assertEqual([s.name for s in services.resolve_staff("कमलेश")[0]], ["KAMLESH YADAV"])
 
     def test_a_name_heard_differently_still_meets_its_items_and_people(self):
         from core import evidence  # noqa: PLC0415

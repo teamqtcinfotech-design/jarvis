@@ -267,6 +267,9 @@ JARVIS_AI_ACT_EFFORT = os.environ.get("JARVIS_AI_ACT_EFFORT", "low")  # 29 Nov 2
 # a millisecond before any model reads the sentence. Off = every sentence goes to the brain as before. Under the test runner
 # they are off by default (the engine's and the brain's own suites read their sentences themselves); tests_lanes switches them on.
 JARVIS_LANES = env_bool("JARVIS_LANES", not (len(sys.argv) > 1 and sys.argv[1] == "test"))
+# The reader (core/reader.py, 10 Dec 2026): for a sentence no lane takes, one short call to the LOCAL model for what is
+# wanted and its words, done by the lanes; only with the local brain (JARVIS_AI_PROVIDER=ollama) and the lanes on.
+JARVIS_READER = env_bool("JARVIS_READER", True)
 JARVIS_AI_ANSWER_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_ANSWER_TIMEOUT_SECONDS", "50"))
 JARVIS_AI_MAX_SEARCHES = int(os.environ.get("JARVIS_AI_MAX_SEARCHES", "3"))  # web searches per question
 JARVIS_AI_DAILY_ANSWER_LIMIT = int(os.environ.get("JARVIS_AI_DAILY_ANSWER_LIMIT", "150"))  # per user per day

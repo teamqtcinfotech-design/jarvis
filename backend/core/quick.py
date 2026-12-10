@@ -12,14 +12,14 @@ import logging
 import re
 from datetime import time, timedelta
 
-from . import ask, organise, scheduling, services
+from . import ask, hinglish, organise, scheduling, services
 from . import timeutils as tu
 
 log = logging.getLogger("jarvis.quick")
 
 _LEAD = re.compile(r"^(?:(?:hey|hi|hello|ok|okay|ji|sir|jarvis|billy|toh|to|accha|achha|aur|and|batao|bataiye|bata do|bata|tell me|mujhe|give me|"
                    r"zara|please|theek hai|thik hai|thik h|haan|haan ji|meri|mere|mera|my|main|mai|ab|मुझे|बताओ|बताइए|जी|सर|तो|अच्छा|ज़रा|जरा|ठीक है|हाँ|हां|"
-                   r"मेरी|मेरे|मेरा|मैं|अब)\s*[,]?\s*)+")
+                   r"मेरी|मेरे|मेरा|मैं|अब)(?![a-z])\s*[,]?\s*)+")  # whole words: "okay" is not "ok" + "ay", "mainly" not "main" + "ly"
 _TAIL = re.compile(r"(?:\s*(?:batao|bataiye|bata do|bolo|please|na|zara|sir|ji|ab|जरा|ज़रा|बताओ|बताइए|बोलो|सर|जी|अब))+$")
 
 _DATE = [
@@ -123,7 +123,7 @@ _HI_DAYS = ["सोमवार", "मंगलवार", "बुधवार",
 
 
 def _plain(said: str) -> str:
-    s = re.sub(r"['’]", "", said.lower())   # "what's" stays one word
+    s = re.sub(r"['’]", "", hinglish.normalise(said).lower())   # "what's" stays one word; "btao", "kl", "h" read as the words they are
     s = re.sub(r"(?<=\S)-(?=\S)", " ", s)    # "क्या-क्या", "kya-kya": the recogniser's hyphen is a space (9 Dec 2026)
     s = re.sub(r"[?!.,।\"]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
@@ -183,8 +183,11 @@ def shape_of(said: str) -> str:
     return ""
 
 
+_HONORIFIC = re.compile(r"\s+(?:sir|madam|sahab|saheb|sahib|सर|मैडम|साहब)$")
+
+
 def _name_of(m) -> str:
-    name = " ".join(m.group("name").split())
+    name = _HONORIFIC.sub("", " ".join(m.group("name").split()))  # "Ankur sir ka number" (10 Dec 2026): the person is Ankur
     words = [w for w in re.findall(r"[a-zऀ-ॿ]+", name)]
     if not words or any(w in _NOT_A_NAME or w in _DAY_WORDS for w in words) or not services.norm_person(name):
         return ""

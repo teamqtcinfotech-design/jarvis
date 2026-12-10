@@ -53,6 +53,28 @@ class ShapeTests(SimpleTestCase):
         name, form = orders.read("ye number 98765 43210 Aakash ke naam se save kar do")
         self.assertEqual((name, form["name"], form["phone"]), ("save_contact", "Aakash", "9876543210"))
 
+    def test_his_phones_spellings_and_shapes(self):
+        # 10 Dec 2026, his phone: every one of these went to the model for ten seconds.
+        with mock.patch("core.services.find_people", return_value={"people": []}):  # no database here: the person is named, not resolved
+            name, form = orders.read("Okay kl subah 10 bje ki mansi k saath meeting schedule kro")
+            self.assertEqual((name, form["when_words"], form["people"]), ("set_meeting", "kal subah 10 baje", ["mansi"]))
+            name, form = orders.read("Aakash k saath meeting schedule kro kal 10 bje")
+            self.assertEqual((name, form["when_words"], form["people"]), ("set_meeting", "kal 10 baje", ["Aakash"]))
+            self.assertIsNone(orders.read("Aakash ke saath meeting schedule karo office mein"))  # not time words after the verb: the brain's
+        name, form = orders.read("7404119892 is number pr watsapp kro hi")
+        self.assertEqual((name, form["to"], form["text"]), ("send_whatsapp", "7404119892", "hi"))
+        name, form = orders.read("Aakash k pass hi ka whatsap bhrjo")
+        self.assertEqual((name, form["to"], form["text"]), ("send_whatsapp", "Aakash", "hi"))
+        name, form = orders.read("Aakash ko watsapp bhej hi abhi")
+        self.assertEqual((name, form["to"], form["text"]), ("send_whatsapp", "Aakash", "hi"))
+        name, form = orders.read('Send whatsapp to Aakash: "hi"')
+        self.assertEqual((name, form["to"], form["text"]), ("send_whatsapp", "Aakash", "hi"))
+        name, form = orders.read("Ok mansi ko kl subah 12:30 bje aane ka task behjo")
+        self.assertEqual((name, form["items"][0]["to"], form["items"][0]["when_words"], form["items"][0]["what"]), ("give_work", "mansi", "kal subah 12:30 baje", "aane"))
+        # An acronym and an initial are never "read": "PR" stays PR, "K" stays K.
+        from core import hinglish
+        self.assertEqual(hinglish.normalise("PR ko kl msg kro, R K Sharma k saath"), "PR ko kal message karo, R K Sharma ke saath")
+
     def test_what_stays_with_the_brain(self):
         for text in ("Nikki ko task do", "usko kal subah office aane ka task do", "Nikki ko report ka task do aur Mansi ko call karo",
                      "mujhe report ka yaad dilana", "kal meeting rakh do", "Sharma ji ke saath meeting rakh do",

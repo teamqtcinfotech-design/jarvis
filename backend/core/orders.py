@@ -18,13 +18,13 @@ the day's thread (act.record_exchange) and becomes the focus, so "usko cancel ka
 import logging
 import re
 
-from . import services
+from . import hinglish, services
 
 log = logging.getLogger("jarvis.orders")
 
 _LEAD = re.compile(r"^(?:(?:hey|hi|hello|ok|okay|ji|sir|jarvis|billy|toh|to|accha|achha|aur|and|please|theek hai|thik hai|thik h|haan|haan ji|"
-                   r"zara|ab|जी|सर|तो|अच्छा|ठीक है|हाँ|हां|ज़रा|जरा|अब)\s*[,]?\s*)+", re.IGNORECASE)
-_TAIL = re.compile(r"(?:[\s,]+(?:please|na|zara|sir|bhai|yaar|ab|जरा|ज़रा|सर|भाई|अब))+[\s.!।]*$", re.IGNORECASE)  # a whole word: "jana" keeps its "na"
+                   r"zara|ab|जी|सर|तो|अच्छा|ठीक है|हाँ|हां|ज़रा|जरा|अब)(?![A-Za-z])\s*[,]?\s*)+", re.IGNORECASE)  # whole words: "Okay" is not "Ok" + "ay"
+_TAIL = re.compile(r"(?:[\s,]+(?:please|na|zara|sir|bhai|yaar|ab|abhi|जरा|ज़रा|सर|भाई|अब|अभी))+[\s.!।]*$", re.IGNORECASE)  # a whole word: "jana" keeps its "na"
 
 _NAME = r"[A-Za-zऀ-ॿ][A-Za-zऀ-ॿ.'-]*"
 _PERSON = rf"{_NAME}(?:\s+{_NAME}){{0,2}}"
@@ -70,15 +70,28 @@ _REMIND = [
                r"सेट कर दो|रख दो)$", re.IGNORECASE),
 ]
 # "kal 10 baje Sharma ji ke saath meeting rakh do": what comes before "ke saath" is the time words and the person, in any
-# order; the words between "ke saath" and "meeting" may only be time words.
-_MEET = re.compile(r"^(?P<pre>.+?)\s+(?:ke saath|ke sath|ke sang|के साथ|with)\s+(?P<mid>.*?)(?<![A-Za-zऀ-ॿ])(?P<kind>meeting|मीटिंग|call|कॉल)\s+"
-                   r"(?:rakh do|rakho|rakh dena|rakhna|laga do|lagao|lagana|fix kar do|fix karo|set kar do|set karo|schedule kar do|schedule karo|"
-                   r"रख दो|रखो|रख देना|रखना|लगा दो|लगाओ|फिक्स कर दो|सेट कर दो)$", re.IGNORECASE)
-# "kal subah 9 baje Nikki ko WhatsApp karna ki …": before "ko WhatsApp" the time words and the person.
-_WA = re.compile(r"^(?P<pre>.+?)\s+(?:ko|को)\s+(?:whatsapp|व्हाट्सऐप|व्हाट्सएप|वॉट्सऐप|वाट्सअप)\s+(?:(?:pe|par|पर)\s+)?"
-                 r"(?:karo|kar do|kar dena|karna|bhejo|bhej do|bhej dena|bhejna|likho|likh do|करो|कर दो|कर देना|करना|भेजो|भेज दो|भेज देना|लिखो|लिख दो)\s+"
-                 r"(?:ki|कि)?\s*(?P<text>.+)$", re.IGNORECASE)
+# order; the words between "ke saath" and "meeting" may only be time words, and so may the words after the verb
+# ("Aakash ke saath meeting schedule karo kal 10 baje", his phone, 10 Dec 2026).
+_MEET_VERB = (r"(?:rakh do|rakho|rakh dena|rakhna|rakh lo|laga do|lagao|lagana|fix kar do|fix karo|fix karna|set kar do|set karo|"
+              r"schedule kar do|schedule karo|schedule karna|schedule kar dena|book kar do|book karo|daal do|"
+              r"रख दो|रखो|रख देना|रखना|लगा दो|लगाओ|फिक्स कर दो|सेट कर दो|शेड्यूल कर दो|शेड्यूल करो)")
+_MEET = re.compile(rf"^(?P<pre>.+?)\s+(?:ke saath|ke sath|ke sang|के साथ|with)\s+(?P<mid>.*?)(?<![A-Za-zऀ-ॿ])(?P<kind>meeting|मीटिंग|call|कॉल)\s+"
+                   rf"{_MEET_VERB}(?:\s+(?P<post>.+))?$", re.IGNORECASE)
+# WhatsApp: the person (or a number said outright) and the words to send, in the shapes he uses (10 Dec 2026):
+#   "kal subah 9 baje Nikki ko WhatsApp karna ki …"     "7404119892 par whatsapp karo hi"
+#   "Aakash ke paas hi ka whatsapp bhejo"                "7404119892 par hi whatsapp karo"
+#   "send whatsapp to Aakash: hi"                        "send hi to Aakash on whatsapp"
+_WA_WORD = r"(?:whatsapp|व्हाट्सऐप|व्हाट्सएप|वॉट्सऐप|वाट्सअप)"
+_WA_VERB = r"(?:karo|kar do|kar dena|karna|bhejo|bhej do|bhej dena|bhejna|bhej|likho|likh do|करो|कर दो|कर देना|करना|भेजो|भेज दो|भेज देना|भेज|लिखो|लिख दो)"
+_WA_TO = r"(?P<pre>.+?)\s+(?:ko|ke paas|par|pe|को|के पास|पर|पे)"
+_WA = [
+    re.compile(rf"^{_WA_TO}\s+(?:(?:is|ye|yeh|इस|ये)?\s*(?:number|नंबर)\s+(?:par|pe|पर|पे)\s+)?{_WA_WORD}\s+(?:(?:pe|par|पर)\s+)?{_WA_VERB}\s+(?:ki|कि)?\s*(?P<text>.+)$", re.IGNORECASE),
+    re.compile(rf"^{_WA_TO}\s+(?P<text>.+?)\s+(?:(?:ka|ki|wala|wali|का|की)\s+)?{_WA_WORD}(?:\s+(?:message|msg|मैसेज|मेसेज))?\s+{_WA_VERB}$", re.IGNORECASE),
+    re.compile(rf"^(?:send\s+)?{_WA_WORD}(?:\s+(?:message|msg))?\s+to\s+(?P<pre>.+?)\s*(?::|\bsaying\b|\bthat\b|\bki\b)\s*(?P<text>.+)$", re.IGNORECASE),
+    re.compile(rf"^send\s+(?P<text>.+?)\s+to\s+(?P<pre>.+?)\s+(?:on|via|by)\s+{_WA_WORD}$", re.IGNORECASE),
+]
 _NUM = r"(?P<num>\+?\d[\d\s-]{8,14}\d)"
+_NUM_SAID = re.compile(r"^(?:(?:is|ye|yeh|इस|ये)\s+)?(?:(?:number|नंबर)\s+)?(?P<num>\+?\d[\d\s-]{8,14}\d)(?:\s+(?:is|ye|yeh|इस|ये))?(?:\s+(?:number|नंबर))?$", re.IGNORECASE)
 _CONTACT = [
     re.compile(rf"^(?P<name>{_PERSON})\s+(?:ka|ki|का|की)\s+(?:number|नंबर|no\.?|phone|mobile)\s+{_NUM}\s*"
                r"(?:hai|है|save kar do|save karo|save karna|save kar lo|rakh lo|rakh do|note kar lo|सेव कर दो|सेव करो|रख लो|नोट कर लो)?$", re.IGNORECASE),
@@ -90,7 +103,7 @@ _CONTACT = [
 
 
 def _plain(said: str) -> str:
-    s = re.sub(r"[\"“”]", "", " ".join((said or "").split()))
+    s = re.sub(r"[\"“”]", "", " ".join(hinglish.normalise(said or "").split()))  # "kl", "bje", "kro", "k saath": the words they are
     s = re.sub(r"(?<=\S)-(?=\S)", " ", s)  # "क्या-क्या", "follow-up": the recogniser's hyphen is a space (9 Dec 2026)
     s = re.sub(r"[?!]+$", "", s).strip()
     s = _LEAD.sub("", s).strip()
@@ -140,12 +153,20 @@ def read(said: str) -> tuple[str, dict] | None:
             digits = re.sub(r"\D", "", m.group("num"))
             if len(digits) in (10, 12):
                 return "save_contact", {"name": " ".join(m.group("name").split()), "phone": digits, "note": ""}
-    m = _WA.match(s)
-    if m:
+    for p in _WA:
+        m = p.match(s)
+        if not m:
+            continue
         when, who = split_when(m.group("pre"))
-        names = _names_of(who)
-        if len(names) == 1 and m.group("text").strip():
-            return "send_whatsapp", {"to": names[0], "text": m.group("text").strip(), "when_words": when}
+        said_num = _NUM_SAID.match(who.strip())
+        if said_num:
+            digits = re.sub(r"\D", "", said_num.group("num"))
+            to = [digits] if len(digits) in (10, 12) else []
+        else:
+            to = _names_of(who)
+        text = m.group("text").strip().strip("\"'“”")
+        if len(to) == 1 and text:
+            return "send_whatsapp", {"to": to[0], "text": text, "when_words": when}
         return None
     for p in _GIVE:
         m = p.match(s)
@@ -171,8 +192,9 @@ def read(said: str) -> tuple[str, dict] | None:
         when_a, who = split_when(m.group("pre"))
         names = _names_of(who)
         when_b, stray_b = split_when(m.group("mid"))
-        when = " ".join(x for x in (when_a, when_b) if x)
-        if len(names) == 1 and when and not stray_b:
+        when_c, stray_c = split_when(m.group("post") or "")
+        when = " ".join(x for x in (when_a, when_b, when_c) if x)
+        if len(names) == 1 and when and not stray_b and not stray_c:
             kind = "CALL" if m.group("kind").lower() in ("call", "कॉल") else "MEETING"
             who = names[0]
             team = (services.find_people(who, exclude=None).get("people") or [])

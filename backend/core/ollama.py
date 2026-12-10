@@ -16,6 +16,7 @@ act brain sends this model its compact prompt (settings.JARVIS_AI_COMPACT, core/
 """
 import json
 import logging
+import re
 import time
 
 import anthropic
@@ -51,6 +52,38 @@ def model_name() -> str:
 
 def base_url() -> str:
     return str(getattr(settings, "OLLAMA_BASE_URL", "") or "http://127.0.0.1:11434").rstrip("/")
+
+
+# Where the cache broke (10 Dec 2026: on his Mac most turns re-read everything after the system prompt and the tools,
+# "cached 4538 of 7957"): each prompt's messages are kept by its first message and tool names, and when a call reads
+# most of its prompt afresh the log says where it stopped being the last call's plus more — the message, its role,
+# the character, the nearest tag before it. Never the words themselves.
+_PREV: dict[int, list[str]] = {}
+
+
+def _note_cache(body: dict, data: dict) -> None:
+    msgs = [json.dumps(m, ensure_ascii=False, sort_keys=True, default=str) for m in body.get("messages") or []]
+    if not msgs:
+        return
+    key = hash((msgs[0], tuple(str((t.get("function") or {}).get("name")) for t in body.get("tools") or [])))
+    prev = _PREV.pop(key, None)
+    _PREV[key] = msgs
+    while len(_PREV) > 8:
+        _PREV.pop(next(iter(_PREV)))
+    prompt, cached = int(data.get("prompt_eval_count") or 0), int(data.get("prompt_eval_cached_count") or 0)
+    if prev is None or prompt < 1500 or cached >= prompt * 0.9:
+        return
+    at = next((i for i, (a, b) in enumerate(zip(prev, msgs)) if a != b), None)
+    if at is None:
+        where = ("the window moved: fewer messages than the last call" if len(msgs) < len(prev)
+                 else "nothing before the new turn changed (the model's own cache was lost: another prompt, a reload)")
+    else:
+        a, b = prev[at], msgs[at]
+        char = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
+        tags = re.findall(r"<([a-z_]+)", b[:char])
+        role = str(json.loads(b).get("role") or "")
+        where = f"message {at} of {len(msgs)} ({role}) changed at character {char} of {len(b)}, after <{tags[-1] if tags else '-'}>"
+    log.info("ollama cache: %s of %s tokens from the cache; since the last call with this prompt, %s", cached, prompt, where)
 
 
 def _remember(started: float, data: dict | None = None, error: str = "") -> None:
@@ -251,6 +284,10 @@ class _Messages:
             data = _post("/api/chat", body, self._timeout)
         except OllamaError as err:
             raise _as_anthropic(err) from err
+        try:
+            _note_cache(body, data)
+        except Exception:  # noqa: BLE001 — a note for the log never costs the turn
+            log.debug("ollama cache note failed", exc_info=True)
         response = _response(data)
         if choice == "none" and response.stop_reason == "tool_use":
             # Told to answer and it reached for a tool anyway: the call is dropped, what it wrote stands as the answer.

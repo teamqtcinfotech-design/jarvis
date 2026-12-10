@@ -124,11 +124,13 @@ _DONE_LIST = re.compile(r"^(?P<day>.*?)\s*(?:kya kya|kya|kaun se|konse|kitne|kit
                         r"हो गय[ाेी]|हुआ|हुए|हुई|पूरा हुआ|पूरे हुए|निपट[ाे])\s*(?:tha|the|thi|hai|hain|h|था|थे|थी|है|हैं)?$", re.IGNORECASE)
 _AT_TIME = re.compile(rf"^(?:{quick._DAYWORD})?\s*(?:ki|ka|ke|की|का|के)?\s*(?P<time>(?:subah|dopahar|shaam|sham|raat|सुबह|दोपहर|शाम|रात)?\s*\d{{1,2}}(?::\d{{2}})?\s*(?:baje|bje|am|pm|बजे)|"  # noqa: SLF001
                       r"(?:saadhe|sadhe|dedh|dhai|paune|sawa)\s*\d{1,2}(?:\s*(?:baje|bje))?)\s*"
-                      r"(?:ko|pe|par|को|पे|पर)?\s*(?:kya|kaun si|konsi|क्या|कौन सी)\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
+                      r"(?:ko|pe|par|को|पे|पर)?\s*(?:kya|kaun si|konsi|kiske saath|kiske sath|kis ke saath|with whom|who|what|क्या|कौन सी|किसके साथ)\s*"
+                      r"(?:meeting|call|मीटिंग|कॉल)?\s*(?:hai|hain|h|है|हैं)?$", re.IGNORECASE)
 _URGENT_Q = re.compile(r"^(?P<day>aaj|kal|today|tomorrow|आज|कल)?\s*(?:ka|ki|ke|का|की|के)?\s*(?:kya|kya kya|kaun sa|konsa|क्या|क्या क्या|कौन सा)?\s*(?:urgent|zaroori|zaruri|important|अर्जेंट|ज़रूरी|जरूरी)\s*"
                        r"(?:kaam|task|kya|kya kya|काम|टास्क|क्या|क्या क्या)?\s*(?:hai|hain|h|है|हैं)?$", re.IGNORECASE)
 _FIRST_LAST = re.compile(rf"^(?:{quick._DAYWORD})?\s*(?:ki|ka|ke|की|का|के|meri|मेरी)?\s*(?P<which>pehli|pehla|first|aakhri|akhri|last|आखिरी|पहली|पहला)\s*"  # noqa: SLF001
-                         r"(?P<what>meeting|call|kaam|task|cheez|मीटिंग|कॉल|काम)?\s*(?:kab|kitne baje|kya|kaun si|konsi|कब|कितने बजे|क्या|कौन सी)?\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
+                         r"(?P<what>meeting|call|kaam|task|cheez|मीटिंग|कॉल|काम)?\s*(?:kab|kitne baje|kya|kaun si|konsi|kiske saath|kiske sath|kis ke saath|with whom|"
+                         r"कब|कितने बजे|क्या|कौन सी|किसके साथ)?\s*(?:hai|hain|h|है|हैं)?$", re.IGNORECASE)
 _AFTER = re.compile(r"^(?:uske|iske|us ke|is ke|phir|fir|उसके|इसके|फिर)\s*(?:baad|bad|बाद)?\s*(?:kya|kaun si|konsi|क्या|कौन सी)?\s*(?:hai|hain|है|हैं)?$", re.IGNORECASE)
 _AMOUNT = re.compile(r"^(?P<target>.+?)\s+(?:ka|ki|ke|का|की|के)?\s*(?:kitna|kitne ka|kitne ki|amount|kitna amount|कितना|कितने का|कितने की)\s*(?:hai|h|है|rupaye|रुपये|rs)?$", re.IGNORECASE)
 _WHO = re.compile(r"^(?P<name>[A-Za-zऀ-ॿ][A-Za-zऀ-ॿ.'-]*(?:\s+[A-Za-zऀ-ॿ][A-Za-zऀ-ॿ.'-]*){0,2})\s+(?:kaun|kon|who)\s*(?:hain|hai|h|हैं|है|is|are)?$", re.IGNORECASE)

@@ -78,8 +78,12 @@ def latin(word: str) -> str:
             out.append(_DEV_VOWELS[c])
         elif c in _DEV_CONS:
             out.append(_DEV_CONS[c])
-            # the inherent "a": sounded between two consonants, silent at the end and before a matra or a virama
-            if nxt and nxt in _DEV_CONS:
+            # the inherent "a": sounded between two consonants, silent at the end and before a matra or a virama — and
+            # silent in the middle of a word when the next consonant carries its own vowel, as Hindi speaks it
+            # ("मानसी" = mansi, "कमलेश" = kamlesh, "अनमोल" = anmol; 10 Dec 2026), but never after the first letter
+            # ("मनोज" = manoj, "रमेश" = ramesh)
+            after = chars[i + 2] if i + 2 < len(chars) else ""
+            if nxt and nxt in _DEV_CONS and not (i > 0 and after in _DEV_MATRAS):
                 out.append("a")
         elif c in _DEV_MATRAS:
             out.append(_DEV_MATRAS[c])
@@ -177,8 +181,9 @@ def _people_named(text: str, user=None) -> list[str]:
     return found[:MAX_PEOPLE]
 
 
-_WRITE_WORDS = re.compile(r"\b(rakh|rakho|rakhna|kar\s+do|kar\s+de|kardo|karde|bhej|bhejo|lagao|lagana|set|yaad\s+dila|remind|cancel|hata|"
-                          r"move|shift|reschedule|aage|peeche|badal|change|add|daal|bana)\b|रख|रखो|कर\s+दो|भेज|लगाओ|याद\s+दिला|हटा|बदल|डाल", re.IGNORECASE)
+_WRITE_WORDS = re.compile(r"\b(rakh|rakho|rakhna|rkh|rkho|kar\s+do|kar\s+de|kar\s+lo|kardo|karde|karo|kro|kr\s+do|krdo|bhej|bhejo|behjo|bhrjo|lagao|lagana|lgao|"
+                          r"set|schedule|fix|book|yaad\s+dila|remind|cancel|hata|move|shift|reschedule|aage|peeche|badal|change|add|daal|bana)\b"
+                          r"|रख|रखो|कर\s+दो|करो|भेज|लगाओ|शेड्यूल|याद\s+दिला|हटा|बदल|डाल", re.IGNORECASE)
 
 
 def days_resolved(t) -> list[dayresolve.DayResolution]:
