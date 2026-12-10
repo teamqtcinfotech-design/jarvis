@@ -14,15 +14,6 @@ from django.core.management.base import BaseCommand
 from core import services, whatsapp
 
 
-def _scrub(data):
-    """The API's reply without anything called a token or a secret, whatever shape it comes in."""
-    if isinstance(data, dict):
-        return {k: ("***" if any(w in str(k).lower() for w in ("token", "secret", "password")) else _scrub(v)) for k, v in data.items()}
-    if isinstance(data, list):
-        return [_scrub(v) for v in data]
-    return data
-
-
 class Command(BaseCommand):
     help = "Check the WhatsApp (watipro.in) connection; with --send, send one test message."
 
@@ -47,7 +38,7 @@ class Command(BaseCommand):
         except whatsapp.WhatsAppError as err:
             self.bad(f"status: HTTP {err.status} {err.message}")
             return
-        self.ok("status: " + json.dumps(_scrub(data), ensure_ascii=False)[:600])
+        self.ok("status: " + json.dumps(whatsapp.scrub(data), ensure_ascii=False)[:600])
         if opts["send"]:
             self.send(*opts["send"])
 
@@ -61,8 +52,11 @@ class Command(BaseCommand):
             self.bad("No MD account in this database (the test message is sent as the MD).")
             return
         row = whatsapp.send_now(digits, text, user=md, about="whatsapp_check")
-        if row.status == row.Status.SENT:
-            self.ok(f"sent to {whatsapp.shown(digits)} (api id {row.api_message_id or '-'}, row {row.id})")
+        if row.status == row.Status.SENT and not row.api_message_id:
+            self.bad(f"accepted for {whatsapp.shown(digits)} but the service named no message id (row {row.id}); its reply is in the log "
+                     "(jarvis.whatsapp, WARNING). Delivery is not confirmed: check the instance's connection on the dashboard.")
+        elif row.status == row.Status.SENT:
+            self.ok(f"sent to {whatsapp.shown(digits)} (api id {row.api_message_id}, row {row.id})")
         elif row.status == row.Status.QUEUED:
             self.bad(f"not sent yet: {row.error}. The worker tries again in a minute (row {row.id}).")
         else:

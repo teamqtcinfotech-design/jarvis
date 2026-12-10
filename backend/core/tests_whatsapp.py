@@ -353,6 +353,16 @@ class WhatsAppToolTests(BaseCase):
         self.assertEqual(req.call_args.args[1]["message"], "Kal 10 baje aa jana")  # the words as the speaker meant them, no signature
         self.assertIn("send_whatsapp", {t["name"] for t in model.requests[0]["tools"]})
 
+    def test_an_empty_reply_from_the_service_is_handed_over_not_sent(self):
+        # 10 Dec 2026: watipro answered with an empty body, JARVIS said "sent", and nothing reached the phone.
+        model = _FakeModel([("send_whatsapp", {"to": "Nikki", "text": "Hi"})], lambda results: {"say_en": "x", "about": []})
+        with mock.patch("core.whatsapp._request", return_value={}), self.assertLogs("jarvis.whatsapp", level="WARNING") as logs:
+            d = self.say("Nikki ko WhatsApp karo ki Hi", model)
+        self.assertEqual((d["spoken_reply"], d["reply_hi"]), ("Handed to WhatsApp for Nikki, not confirmed.", "Nikki को WhatsApp दे दिया, confirm नहीं हुआ।"))
+        row = WhatsAppMessage.objects.get()
+        self.assertEqual((row.status, row.api_message_id), ("SENT", ""))
+        self.assertTrue(any("no message id" in line for line in logs.output), logs.output)
+
     def test_a_time_holds_the_text_and_undo_takes_it_back(self):
         day = tu.today_local() + timedelta(days=1)
 

@@ -871,6 +871,11 @@ def _send_whatsapp(t: _Turn, a: dict) -> dict:
     t.label = t.label or f"WhatsApp to {name}"
     # The line is the server's (3 Dec 2026): it ends the turn in this round (no second round to word it), and it can
     # only say what the row says.
+    if row.status == row.Status.SENT and not row.api_message_id:
+        # Taken by the service with no message id (10 Dec 2026: "sent" was said on an empty reply and nothing arrived):
+        # the line says what is known, no more.
+        return {**fact, "done": True, "said": f"Handed to WhatsApp for {name}, not confirmed.", "said_hi": f"{name} को WhatsApp दे दिया, confirm नहीं हुआ।",
+                "note": "the WhatsApp service took it but gave no message id, so delivery is not confirmed; it cannot be unsent"}
     if row.status == row.Status.SENT:
         return {**fact, "done": True, "said": f"Sent to {name} on WhatsApp.", "said_hi": f"{name} को WhatsApp भेज दिया।",
                 "note": "sent on WhatsApp; a sent message cannot be unsent"}

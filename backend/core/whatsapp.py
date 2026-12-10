@@ -11,6 +11,7 @@ network) is tried again a minute later, three times in all. A sent message canno
 Off unless configured (WATIPRO_INSTANCE_ID and WATIPRO_ACCESS_TOKEN in .env): the brain is not offered the tool. The
 token travels only inside the request; it is never logged, and numbers in the log show only their last four digits.
 """
+import json
 import logging
 import re
 import threading
@@ -288,9 +289,24 @@ def _attempt(row: WhatsAppMessage, now) -> None:
         return
     row.status, row.sent_at, row.error = WhatsAppMessage.Status.SENT, now, ""
     row.api_message_id = _message_id(data)[:120]
+    if not row.api_message_id:
+        # The service took the message but named no id (10 Dec 2026: watipro answered with an empty body while its own
+        # dashboard showed the text and nothing reached the phone): its reply goes in the log, token blanked, so the
+        # next such case is read there; the line said is "handed to WhatsApp", not "sent" (core/act.py _send_whatsapp).
+        log.warning("whatsapp to %s: accepted with no message id; the service's reply: %s", masked(row.to_number),
+                    json.dumps(scrub(data), ensure_ascii=False)[:300])
     row.save(update_fields=["attempts", "error", "status", "sent_at", "api_message_id"])
     services.audit(row.created_by, "whatsapp.send", "whatsapp", row.id, masked(row.to_number))
     log.info("whatsapp sent to %s (api id %s)", masked(row.to_number), row.api_message_id or "-")
+
+
+def scrub(data):
+    """The API's reply without anything called a token or a secret, whatever shape it comes in (the log, the check command)."""
+    if isinstance(data, dict):
+        return {k: ("***" if any(w in str(k).lower() for w in ("token", "secret", "password")) else scrub(v)) for k, v in data.items()}
+    if isinstance(data, list):
+        return [scrub(v) for v in data]
+    return data
 
 
 def _message_id(data: dict) -> str:

@@ -101,6 +101,16 @@ class UnknownTenseTests(SimpleTestCase):
         self.assertEqual(one("kal ki meetings batao", has_items=lambda d: True).date, SUN)   # both: ahead
         self.assertEqual(one("kal ki meetings batao", has_items=lambda d: False).date, SUN)  # neither: ahead
 
+    def test_a_question_with_no_tense_asks_about_the_plan_ahead_before_the_diary_is_consulted(self):
+        # 10 Dec 2026: "kal pehli meeting kiske saath" (the phone dropped the "hai") went to yesterday because only
+        # yesterday had items; a question with no tense marker is about what is planned, so it looks ahead.
+        for said in ("kal pehli meeting kiske saath", "kal kitni meetings", "kal kya kya", "कल पहली मीटिंग किसके साथ"):
+            r = one(said, has_items=lambda d: d == FRI)
+            self.assertEqual((r.date, r.basis), (SUN, "question"), said)
+        self.assertEqual(one("kal ki meetings batao", has_items=lambda d: d == FRI).date, FRI)  # no question word: the diary's side still decides
+        self.assertEqual(one("kal pehli meeting kiske sath h", has_items=lambda d: d == FRI).basis, "tense:future")  # "h" is how the phone writes "hai"
+        self.assertEqual(one("kal kiske saath meeting thi").date, FRI)  # a tense marker still wins over the question word
+
     def test_aaj_is_today_and_needs_no_date_in_the_reply(self):
         r = one("aaj kya hai")
         self.assertEqual((r.date, r.direction, r.say_date), (SAT, "today", False))

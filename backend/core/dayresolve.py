@@ -7,7 +7,9 @@ The order of the rules:
   3. tense markers in the sentence, Roman or Devanagari: thi/tha/hui/gaya/kaisi rahi/kya hua = past, hai/hogi/
      karni hai/rakh do/kar do = future;
   4. a short follow-up ("aur parso?") keeps the direction of the last day word resolved; "nahi, beeta hua" flips it;
-  5. still unknown: the side of the diary that has items; neither or both: ahead.
+  5. a question with no tense marker ("kal pehli meeting kiske saath", "kal kitni meetings": the phone often drops the
+     "hai") asks about what is planned: ahead (10 Dec 2026, after such a question went to yesterday by rule 6);
+  6. still unknown: the side of the diary that has items; neither or both: ahead.
 Late at night (00:00-04:00) "kal" ahead means the day that is dawning, which is today's date. Weekday names go to the
 next such day ahead, or the last one behind, by the same tense."""
 import re
@@ -33,11 +35,14 @@ _EXPLICIT_FUTURE = re.compile(r"\b(aane?\s*wal[aei]|agl[ea]|next|coming)\b|आ�
 _PAST = re.compile(r"\b(thi|tha|the|thin|hui|hua|hue|gaya|gayi|gaye|gai|raha\s+tha|rahi\s+thi|kaisi\s+rahi|kaisa\s+raha|kya\s+hua|kiya|kiye|ki\s+thi|"
                    r"attend\s+ki|mila\s+tha|mile\s+the|was|were|did|went|happened)\b|थी|था|थे|थीं|हुई|हुआ|हुए|गया|गई|गए|रही\s+थी|रहा\s+था|किया|किए|कैसी\s+रही|क्या\s+हुआ",
                    re.IGNORECASE)
-_FUTURE = re.compile(r"\b(hai|hain|hogi|hoga|honge|hongi|karni|karna|karne|karun|karunga|rakh|rakho|rakhna|lagao|lagana|set|bhej|bhejo|bhejna|"
+_FUTURE = re.compile(r"\b(hai|hain|h|hogi|hoga|honge|hongi|karni|karna|karne|karun|karunga|rakh|rakho|rakhna|lagao|lagana|set|bhej|bhejo|bhejna|"
                      r"de\s+do|kar\s+do|yaad\s+dilana|remind|schedule|will|is|are|shall|plan)\b|है|हैं|होगी|होगा|होंगे|करनी|करना|करने|रख|रखो|रखना|लगाओ|भेजो|याद\s+दिला",
                      re.IGNORECASE)
 _FLIP_PAST = re.compile(r"\b(nahi|nhi|no)\b.*(beet|pichh?l|guzr|gaya|tha|thi)|नहीं.*(बीत|पिछल|गया|था|थी)", re.IGNORECASE)
 _FLIP_FUTURE = re.compile(r"\b(nahi|nhi|no)\b.*(aane|agl|next|wala)|नहीं.*(आने|अगल)", re.IGNORECASE)
+# A question's words: with no tense marker beside them, the question is about what is planned (rule 5).
+_QUESTION = re.compile(r"\b(kab|kis|kiske|kiska|kiski|kya|kitn[aei]|kaun|kaunsi|kaunsa|konsi|konsa|when|who|whom|what|which|how many|how much)\b"
+                       r"|कब|किस|किसके|किसका|किसकी|क्या|कितन[ेाी]|कौन", re.IGNORECASE)
 _WORD = re.compile(r"[A-Za-zऀ-ॿ]+(?:\s+[A-Za-zऀ-ॿ]+)?")
 
 
@@ -98,6 +103,8 @@ def direction_of(text: str, prev: DayResolution | None, is_write: bool) -> tuple
     words = len(re.findall(r"[A-Za-zऀ-ॿ]+", low))
     if prev is not None and words <= 4 and prev.direction in ("past", "future"):
         return prev.direction, "follow_up"
+    if _QUESTION.search(low):
+        return "future", "question"
     return "unknown", "unknown"
 
 
