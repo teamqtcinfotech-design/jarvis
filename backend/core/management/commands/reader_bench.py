@@ -64,7 +64,10 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         cases = BENCH[: opts["only"]] if opts["only"] else BENCH
-        self.stdout.write(f"Model {ollama.model_name()} at {ollama.base_url()}; {len(cases)} sentences, reading only.\n")
+        from core import brains  # noqa: PLC0415
+        from django.conf import settings  # noqa: PLC0415
+        where = f"{ollama.model_name()} at {ollama.base_url()}" if brains.local() else f"{settings.JARVIS_READER_MODEL} ({brains.provider()})"
+        self.stdout.write(f"Reader model {where}; {len(cases)} sentences, reading only.\n")
         right, times, acts = 0, [], 0
         for said, good, holds in cases:
             started = monotonic()
