@@ -2361,8 +2361,12 @@ def build_draft(user: User, text: str, previous: str = "", history: list | None 
     # The act path (core/act.py, 25 Nov 2026): a sentence with no card waiting on the phone is read and done by the
     # model with the day's thread, and so is the answer to what JARVIS asked when the phone says what that was
     # (`asked`); this engine reads it only when the model cannot be reached (or a card is open and nothing says so).
-    from . import act
+    from . import act, hinglish  # noqa: PLC0415
     from . import lanes as lanes_mod  # noqa: PLC0415 — act and the lanes build on this module
+    # His phone's spellings read as the words they are before anything reads the sentence (10 Dec 2026: "meri cal kitni
+    # meeting hai" — the recogniser's "cal" for कल — reached the brain as is, was read as the calendar, and today was
+    # answered for tomorrow; the day reading never saw a day word). Lanes, reader, brain and day reading all get it.
+    text = hinglish.normalise(text or "")
     plain = (lanes and getattr(settings, "JARVIS_LANES", True) and cmd is None and not engine_only and (text or "").strip()
              and not awaiting and not (choices or {}).get("items") and not asked and not pending)
     if plain:

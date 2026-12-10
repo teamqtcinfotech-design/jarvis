@@ -67,8 +67,9 @@ intent:
 - pending: what is pending or late
 - plan: show today's plan
 - team: show the team or staff list
-- chat: a greeting, small talk, thanks. say = a short warm reply in the speaker's language (Devanagari for Hindi or Hinglish), e.g. "Hi Sir, main theek hoon, aap kaise hain?"
+- chat: a greeting, small talk, thanks. say = JARVIS's own short warm reply in the speaker's language (Devanagari for Hindi or Hinglish) — an answer, never the speaker's words repeated
 - other: anything else: an opinion, an analysis, several different things at once, a question about the past, unclear words
+Small talk before a request ("main bhi theek hun, ...") is not the request: read the request. "How many and at what time" about one day is one list.
 
 who = the person's name only, nothing after it ("aakash k satg meeting" -> who "aakash"; "Sharma ji ke saath" -> who "Sharma ji").
 say = "" for every intent except chat.
@@ -81,6 +82,8 @@ Examples:
 "usko parso 11 baje kar do" -> {"intent":"move","target":"isko","when":"parso 11 baje"}
 "Mansi ke kitne kaam baaki hain" -> {"intent":"person_work","who":"Mansi"}
 "Mehta ji ko whatsapp pe bol do ki file aa gayi" -> {"intent":"whatsapp","who":"Mehta ji","what":"file aa gayi"}
+"kaise ho tum" -> {"intent":"chat","say":"मैं ठीक हूँ सर, आप कैसे हैं?"}
+"main bhi theek hun, meri kal kitni meeting hai aur kis time, detail mein batao" -> {"intent":"list","day":"kal","what":"meetings"}
 "Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun" -> {"intent":"other"}"""
 
 # A change must say so, and must not say "don't".
@@ -154,8 +157,9 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
 
 # ------------------------------------------------------------------------------------------------- the model's call
 def _ask(said: str) -> dict | None:
-    """The one call: the sentence alone (what "isko" points at is the lanes' to find, from the server's own record)."""
-    text = f"Said: {' '.join(said.split())[:400]}"
+    """The one call: the sentence alone (what "isko" points at is the lanes' to find, from the server's own record),
+    with his phone's spellings read as the words they are ("cal" = kal, not the calendar)."""
+    text = f"Said: {' '.join(hinglish.normalise(said).split())[:400]}"
     try:
         response = ollama.client(TIMEOUT_SECONDS).messages.create(
             model=ollama.model_name(), max_tokens=MAX_TOKENS, system=PROMPT, messages=[{"role": "user", "content": text}],
@@ -278,8 +282,18 @@ def canonical(intent: str, s: dict) -> str:
 
 
 # ------------------------------------------------------------------------------------------------- small talk
+def _echo(say: str, said: str) -> bool:
+    """The reply is his own words back (10 Dec 2026: "kaise ho tum" answered "कैसे हो तुम"): the same words, in either script."""
+    a = [evidence.sounds(w) for w in re.findall(r"[A-Za-zऀ-ॿ]+", say or "")]
+    b = [evidence.sounds(w) for w in re.findall(r"[A-Za-zऀ-ॿ]+", said or "")]
+    return len(a) >= 2 and (a == b or (len(a) <= len(b) + 1 and set(a) <= set(b)))  # "Hi" for "Hi" is a fine reply
+
+
 def _chat(user, said: str, say: str, include_private: bool) -> dict | None:
     if not say:
+        return None
+    if _echo(say, said):
+        log.info("reader: the reply was his own words back (%r); the full brain answers", say[:60])
         return None
     from . import ai_brain  # noqa: PLC0415
     hindi = bool(ai_brain._DEVANAGARI.search(say))  # noqa: SLF001

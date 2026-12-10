@@ -10,7 +10,8 @@ import re
 # word as the phone writes it -> the word
 WORDS = {
     # days and times
-    "kl": "kal", "aj": "aaj", "prso": "parso", "abi": "abhi", "subh": "subah", "dophar": "dopahar", "bje": "baje",
+    # "cal" is how the recogniser writes कल (10 Dec 2026: "meri cal kitni meeting hai" was read as the calendar, today)
+    "kl": "kal", "cal": "kal", "aj": "aaj", "prso": "parso", "abi": "abhi", "subh": "subah", "dophar": "dopahar", "bje": "baje",
     # verbs
     "kro": "karo", "krdo": "kar do", "kardo": "kar do", "krna": "karna", "kr": "kar", "krke": "karke",
     "rkho": "rakho", "rkh": "rakh", "rakhdo": "rakh do", "rkhdo": "rakh do", "rkhna": "rakhna",

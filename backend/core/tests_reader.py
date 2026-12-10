@@ -61,6 +61,21 @@ class ReaderTests(BaseCase):
             d = reader.read(self.md, "haan woh wala ho gaya hai")
         self.assertEqual(PrivateTask.objects.get(pk=self.demat.pk).status, Status.COMPLETED)  # "isko" = the one just moved
 
+    def test_his_words_back_are_never_the_reply_and_cal_is_kal(self):
+        # 10 Dec 2026, his phone: "kaise ho tum" was answered "कैसे हो तुम"; "meri cal kitni meeting hai" was read as
+        # the calendar and today was answered for tomorrow.
+        with _reads({"intent": "chat", "say": "कैसे हो तुम"}):
+            self.assertIsNone(reader.read(self.md, "kaise ho tum"))  # the full brain answers instead
+        with _reads({"intent": "chat", "say": "Hello"}):
+            self.assertEqual(reader.read(self.md, "Hello")["reply_en"], "Hello")  # one word back is a fine reply
+        from core import hinglish  # noqa: PLC0415
+        self.assertEqual(hinglish.normalise("main bhi theek hun Meri cal Kitni meeting hai"), "main bhi theek hoon Meri kal Kitni meeting hai")
+        with _reads({"intent": "list", "day": "kal", "what": "meetings", "say": ""}) as read, mock.patch("core.act.run") as brain:
+            d = assistant.build_draft(self.md, "main bhi theek hun Meri cal Kitni meeting hai aur kis time hai sab Mujhe Batao detail mein")
+        brain.assert_not_called()
+        self.assertIn("kal", read.call_args.args[0])  # the reader got "kal", never "cal"
+        self.assertEqual(d["engine"], "reader")
+
     def test_small_talk_is_answered_in_the_same_call(self):
         with _reads({"intent": "chat", "say": "Hi Sir, main theek hoon, aap kaise hain?"}):
             d = reader.read(self.md, "hi jarvis kaise ho")
