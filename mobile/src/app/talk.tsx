@@ -39,7 +39,9 @@ function TalkScreen() {
       hide.remove();
     };
   }, []);
-  const keyboardPad = keyboard > 0 && rootH > fullH - 80 ? keyboard : 0;
+  // React Native's keyboard height leaves out the navigation bar under the keyboard (10 Dec 2026): added back, or the
+  // box sits under the keyboard's top on a phone with the three-button bar.
+  const keyboardPad = keyboard > 0 && rootH > fullH - 80 ? keyboard + insets.bottom : 0;
 
   // The mic by the type box (8 Dec 2026): what it hears lands in the box after whatever was typed before the tap,
   // and stays there when it stops; he taps Send himself. Only the box that started it follows it.

@@ -11,9 +11,9 @@
  * The small orb in the home screen's corner opens the same place the chat way ("docked"): the conversation above,
  * a type box at the bottom, and the orb sitting just above the type box, listening from the first moment.
  */
-import { useRouter } from 'expo-router';
+import { useIsFocused, useRouter } from 'expo-router';
 import React, { useEffect, useRef, useState } from 'react';
-import { Animated, Easing, Keyboard, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, TextInput, View, useWindowDimensions } from 'react-native';
+import { Animated, BackHandler, Easing, Keyboard, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, TextInput, View, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Svg, { Circle, Defs, RadialGradient, Stop } from 'react-native-svg';
 
@@ -178,9 +178,27 @@ export function AssistantStage() {
   const compact = Boolean(shown || conv.draft || typing || keyboard > 0);
   // Opened from the home orb: the chat way, orb docked above the type box, everything else above it.
   const docked = conv.talkMode === 'dock';
-  // Some phones resize the window for the keyboard and some do not: pad by hand only when it did not shrink.
-  const keyboardPad = keyboard > 0 && rootH > fullH - 80 ? keyboard : 0;
-  const bottomPad = keyboardPad + (keyboardPad ? 8 : insets.bottom + 10); // under the type box in the chat layout
+  // Some phones resize the window for the keyboard and some do not: pad by hand only when it did not shrink. React
+  // Native's keyboard height leaves out the navigation bar under the keyboard (10 Dec 2026: on his three-button bar
+  // the box sat about 40 dp under the keyboard's top), so the bar is added back.
+  const keyboardPad = keyboard > 0 && rootH > fullH - 80 ? keyboard + insets.bottom : 0;
+  const bottomPad = keyboardPad ? keyboardPad + 8 : insets.bottom + 10; // under the type box in the chat layout
+  // In the app's own window while the home screen is in front (10 Dec 2026): React Native 0.88 makes a Modal's window
+  // translucent whenever the app is edge-to-edge (always, on Expo 58), and such a window neither shrinks for the
+  // keyboard nor tells us its height — the type box sat under the keyboard. In the app's window the keyboard's height
+  // is told (useKeyboardHeight) and the pad above puts the box over it. With another screen in front (Hey JARVIS from
+  // the staff list), the Modal still lays it over everything; there it is the voice, not the type box.
+  const homeFocused = useIsFocused();
+  const inWindow = homeFocused;
+  const closeTalk = conv.closeTalk;
+  useEffect(() => {
+    if (!mounted || !inWindow) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      closeTalk();
+      return true;
+    });
+    return () => sub.remove();
+  }, [mounted, inWindow, closeTalk]);
 
   // Where the orb sits. It is one orb the whole time: it only moves and changes size.
   const bigTop = Math.round(height * 0.3 - BIG / 2);
@@ -290,10 +308,7 @@ export function AssistantStage() {
       </View>
     );
 
-  return (
-    // Not statusBarTranslucent: with it, Android neither shrinks this window for the keyboard nor tells us its
-    // height, so the type box sat under the keyboard. Without it the window shrinks and the box stays above.
-    <Modal visible transparent animationType="none" onRequestClose={conv.closeTalk}>
+  const stage = (
       <Animated.View style={[StyleSheet.absoluteFill, { opacity: fade }]} onLayout={(e) => setRootH(e.nativeEvent.layout.height)}>
         {/* frost + drifting colours over the (blurred) home; a tap on empty space leaves */}
         <View style={[StyleSheet.absoluteFill, { backgroundColor: CAN_BLUR ? 'rgba(248,248,253,0.72)' : 'rgba(248,248,253,0.93)' }]} />
@@ -509,11 +524,16 @@ export function AssistantStage() {
           </View>
         ) : null}
       </Animated.View>
-    </Modal>
+  );
+  return inWindow ? (
+    <View style={[StyleSheet.absoluteFill, s.layer]}>{stage}</View>
+  ) : (
+    <Modal visible transparent animationType="none" onRequestClose={conv.closeTalk}>{stage}</Modal>
   );
 }
 
 const s = StyleSheet.create({
+  layer: { zIndex: 50, elevation: 50 }, // over the home screen's bar and cards, in the same window
   blob: { position: 'absolute' },
   arrived: { flexDirection: 'row', alignItems: 'center', alignSelf: 'center', maxWidth: '92%', paddingVertical: 5, paddingHorizontal: 12, borderRadius: 999, backgroundColor: colors.accentSoft, marginBottom: 6 },
   orb: { position: 'absolute', top: 0, width: BIG, height: BIG },
