@@ -39,6 +39,17 @@ class ReaderTests(BaseCase):
         self.assertIn(said, row.messages_json)                          # his words in the thread
         self.assertNotIn("ke saath meeting rakh do", row.messages_json)  # not the lane's
 
+    def test_his_typo_after_the_name_does_not_stop_the_booking(self):
+        said = f"{self.day:%A} 10 bje aakash k satg meeting rkhdo"
+        with _reads({"intent": "meeting", "who": "aakash k satg", "when": f"{self.day:%A} 10 baje", "kind": "meeting", "say": ""}):
+            d = reader.read(self.md, f"{self.day:%A} 4 bje aakash k satg meeting rkhdo".replace("4 bje", "4 bje"))
+        self.assertIsNone(d)  # the time read (10) is not the time said (4): refused
+        with _reads({"intent": "meeting", "who": "aakash k satg", "when": f"{self.day:%A} 11 baje", "kind": "meeting", "say": ""}):
+            d = reader.read(self.md, said.replace("10 bje", "11 bje"))
+        self.assertEqual(d["engine"], "reader")
+        self.assertTrue(any(m.title == "Meeting with aakash" or m.title.lower() == "meeting with aakash"
+                            for m in PrivateTask.objects.filter(owner=self.md, kind=Kind.MEETING, due_date=self.day)))
+
     def test_item_questions_moves_and_done_through_the_lanes(self):
         with _reads({"intent": "item_question", "target": "Sharma ji", "ask": "when"}):
             d = reader.read(self.md, "woh Sharma ji wali meeting kitne bje ki h yaar")
@@ -88,6 +99,21 @@ class ReaderTests(BaseCase):
             assistant.build_draft(self.md, "kal kitni meetings hain")  # a lane's sentence: the reader is not asked
         read.assert_not_called()
 
+    def test_a_model_out_of_reach_gets_the_honest_line_at_once_and_is_not_waited_on_again(self):
+        # 10 Dec 2026: the Mac slept, the tunnel stayed half open, every call waited out its timeout.
+        import httpx  # noqa: PLC0415
+        ollama._DOWN["until"] = 0.0  # noqa: SLF001
+        with mock.patch("core.ollama._send", side_effect=httpx.ReadTimeout("no answer")) as send, mock.patch("core.act.run") as brain:
+            d = reader.read(self.md, "hi jarvis")
+            d2 = reader.read(self.md, "hello")
+        self.assertEqual(send.call_count, 1)  # the second call failed at once, no wait
+        brain.assert_not_called()
+        for draft in (d, d2):
+            self.assertIn("मॉडल से जुड़ नहीं पा रहा", draft["reply_hi"])
+            self.assertEqual(draft["engine"], "reader")
+        self.assertTrue(ollama.down())
+        ollama._DOWN["until"] = 0.0  # noqa: SLF001
+
     @override_settings(JARVIS_AI_PROVIDER="openai")
     def test_off_unless_the_brain_is_local(self):
         with _reads({"intent": "chat", "say": "x"}) as read:
@@ -96,6 +122,14 @@ class ReaderTests(BaseCase):
 
 
 class CanonicalTests(SimpleTestCase):
+    def test_a_name_ends_where_the_small_words_begin_and_a_reply_is_always_asked_for(self):
+        # 10 Dec 2026, his phone: "Kal 10 bje aakash k satg meeting rkhdo" came back with who = "aakash k satg";
+        # "Hi" came back as {"intent": "chat"} with no reply.
+        b = reader._bare_name  # noqa: SLF001
+        self.assertEqual([b(w) for w in ("aakash k satg", "Sharma ji ke saath", "Mehta ji", "R K Sharma", "मानसी के साथ", "98765 43210")],
+                         ["aakash", "Sharma ji", "Mehta ji", "R K Sharma", "मानसी", "98765 43210"])
+        self.assertIn("say", reader.SCHEMA["required"])
+
     def test_the_readings_become_the_lanes_sentences(self):
         c = reader.canonical
         self.assertEqual(c("meeting", {"who": "Mansi", "when": "kal subah 10 baje", "kind": ""}), "kal subah 10 baje Mansi ke saath meeting rakh do")

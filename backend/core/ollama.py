@@ -101,18 +101,39 @@ def _send(url: str, body: dict, timeout: float) -> httpx.Response:
                       content=json.dumps(body, ensure_ascii=False, default=str).encode("utf-8"), timeout=timeout)
 
 
+# The model out of reach (10 Dec 2026: the Mac slept, its tunnel into the VPS stayed half open, and every call waited
+# out its whole timeout — the reader's 25 s, then the brain's 300 s — while the phone re-sent "Hi" every 20 s and the
+# one gunicorn worker sat blocked). After a call that timed out or could not connect, calls fail at once for
+# DOWN_SECONDS; the first call after that tries the model again.
+DOWN_SECONDS = 30
+_DOWN = {"until": 0.0}
+
+
+def down() -> bool:
+    return time.monotonic() < _DOWN["until"]
+
+
 def _post(path: str, body: dict, timeout: float | None = None) -> dict:
     """POST to Ollama: the JSON answer, or OllamaError with the status, the message and the HTTP objects."""
     url = f"{base_url()}{path}"
     started = time.monotonic()
+    if down():
+        _remember(started, error="down")
+        raise OllamaError(0, "The local model is out of reach (a call just failed); not tried again for a few seconds.",
+                          request=httpx.Request("POST", url))
     try:
         resp = _send(url, body, timeout or settings.OLLAMA_TIMEOUT_SECONDS)
     except httpx.TimeoutException as err:
         _remember(started, error="timeout")
+        _DOWN["until"] = time.monotonic() + DOWN_SECONDS
+        log.warning("ollama: no answer in %.0f s from %s; calls fail at once for %d s", time.monotonic() - started, base_url(), DOWN_SECONDS)
         raise OllamaError(0, "The local model did not answer in time.", request=_request_of(err, url), timeout=True) from err
     except httpx.HTTPError as err:
         _remember(started, error=type(err).__name__)
+        _DOWN["until"] = time.monotonic() + DOWN_SECONDS
+        log.warning("ollama: %s could not be reached (%s); calls fail at once for %d s", base_url(), type(err).__name__, DOWN_SECONDS)
         raise OllamaError(0, f"The local model could not be reached ({type(err).__name__}).", request=_request_of(err, url)) from err
+    _DOWN["until"] = 0.0
     try:
         data = resp.json()
     except ValueError:

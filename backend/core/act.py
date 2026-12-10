@@ -490,6 +490,23 @@ def _clash(t: _Turn, review: dict, tool: str, args: dict, target: dict | None) -
     return fact
 
 
+# "Put it there anyway" in his own words (a clash he settles in the same breath): only then, after a clash question he
+# is answering, or after make_room this turn, does a model's force=true skip the clash check (10 Dec 2026: the local
+# model booked Aakash at 10 on top of Mansi at 10 — a clash the check would have caught).
+_FORCE_WORDS = re.compile(r"\b(?:wahin|wahi|wahan hi|phir bhi|fir bhi|tab bhi|anyway|force|same time|usi time|usi samay|ek saath|dono rakh|"
+                          r"overlap|clash hone do|chalega|chal jayega|aage kar|aage khisk|baaki|baki|push)\b"
+                          r"|वहीं|वहीँ|फिर भी|तब भी|उसी टाइम|उसी समय|एक साथ|आगे कर|बाकी|चलेगा", re.IGNORECASE)
+
+
+def _force_allowed(t: _Turn, a: dict) -> bool:
+    if not a.get("force"):
+        return False
+    if t.ask_row is not None or getattr(t, "made_room", False) or _FORCE_WORDS.search(t.text or ""):
+        return True
+    log.warning("act: force=true from the model with no clash settled and no words for it: the clash check runs")
+    return False
+
+
 def _create_item(t: _Turn, a: dict) -> dict:
     title = " ".join(str(a.get("title") or "").split())[:200]
     if not title:
@@ -498,7 +515,7 @@ def _create_item(t: _Turn, a: dict) -> dict:
     d, tm = assistant._safe_date(str(a.get("date") or "")), assistant._safe_time(str(a.get("time") or ""))  # noqa: SLF001
     minutes = int(a["minutes"]) if isinstance(a.get("minutes"), int) and 0 < a["minutes"] <= 1440 else None
     prefs = services.get_prefs(t.user)
-    if kind in (Kind.MEETING, Kind.CALL) and d and tm and not a.get("force"):
+    if kind in (Kind.MEETING, Kind.CALL) and d and tm and not _force_allowed(t, a):
         review = scheduling.review(t.user, kind=kind, due_date=d, due_time=tm, minutes=minutes, prefs=prefs)
         if review["clashes"]:
             return _clash(t, review, "create_item", a, None)
@@ -535,7 +552,7 @@ def _move_item(t: _Turn, a: dict) -> dict:
     local = tu.to_local(task.due_at) if task.due_at else None
     d = assistant._safe_date(str(a.get("date") or "")) or (local.date().isoformat() if local else task.due_date.isoformat() if task.due_date else tu.today_local().isoformat())  # noqa: SLF001
     tm = assistant._safe_time(str(a.get("time") or "")) or (local.strftime("%H:%M") if local else "")  # noqa: SLF001
-    if item.get("kind") in (Kind.MEETING, Kind.CALL) and tm and not a.get("force"):
+    if item.get("kind") in (Kind.MEETING, Kind.CALL) and tm and not _force_allowed(t, a):
         minutes = int(task.estimated_minutes or 0) or None
         review = scheduling.review(t.user, kind=item["kind"], due_date=d, due_time=tm, minutes=minutes,
                                    prefs=services.get_prefs(t.user), exclude_ids=[str(task.id)])
@@ -676,6 +693,7 @@ def _make_room(t: _Turn, a: dict) -> dict:
                        "before": {"due_date": old.date().isoformat() if old else "", "due_time": old.strftime("%H:%M") if old else ""}})
         moved.append({"id": m["id"], "title": m["title"], **_when(m["due_date"], m["due_time"])})
     t.writes += len(moved)
+    t.made_room = True  # the speaker's "baaki aage kar do": the item that wanted the slot may now take it (force)
     return {"moved": moved, "failed": failed}
 
 

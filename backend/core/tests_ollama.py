@@ -34,6 +34,9 @@ def _reply(url: str, content: str = "", tool_calls: list | None = None, done_rea
 
 @override_settings(**LOCAL)
 class OllamaBrainTests(SimpleTestCase):
+    def setUp(self):
+        ollama._DOWN["until"] = 0.0  # noqa: SLF001 — a failure in one test must not rest the model for the next
+
     def test_the_brain_call_is_carried_to_ollama_and_comes_back_in_anthropics_shape(self):
         sent: dict = {}
 
@@ -132,9 +135,19 @@ class OllamaBrainTests(SimpleTestCase):
                     raise outcome
                 return outcome
 
+            ollama._DOWN["until"] = 0.0  # noqa: SLF001 — each case on its own (a failure rests the model, see below)
             with mock.patch("core.ollama._send", side_effect=send), self.assertRaises(expected):
                 ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}])
         self.assertIn("terminated", ollama.LAST["error"])
+        # Out of reach (10 Dec 2026): after a timeout the next call fails at once, with no wait; an answer clears it.
+        ollama._DOWN["until"] = 0.0  # noqa: SLF001
+        with mock.patch("core.ollama._send", side_effect=httpx.ReadTimeout("slow", request=httpx.Request("POST", URL))) as send:
+            for _ in range(2):
+                with self.assertRaises((anthropic.APITimeoutError, anthropic.APIConnectionError)):
+                    ollama.client().messages.create(model="x", messages=[{"role": "user", "content": "a"}])
+        self.assertEqual(send.call_count, 1)
+        self.assertTrue(ollama.down())
+        ollama._DOWN["until"] = 0.0  # noqa: SLF001
 
     def test_brains_picks_the_provider_and_the_local_brain_needs_no_key(self):
         self.assertIsInstance(brains.client(5), ollama._Client)  # noqa: SLF001
@@ -169,6 +182,7 @@ class OllamaBrainTests(SimpleTestCase):
         with mock.patch("core.ollama._send", side_effect=httpx.ConnectError("down", request=httpx.Request("POST", URL))), \
                 self.assertRaises(xai.XaiError):
             xai.responses(model="grok-4.3", input="x")
+        ollama._DOWN["until"] = 0.0  # noqa: SLF001 — the failure above rested the model
         # tool calls in the Responses shape, for the checks that read function_calls
         with mock.patch("core.ollama._send", side_effect=lambda url, body, timeout: _reply(
                 url, tool_calls=[{"id": "c1", "function": {"name": "find_person", "arguments": {"name": "Mansi"}}}])):

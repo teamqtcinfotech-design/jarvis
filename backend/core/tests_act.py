@@ -367,6 +367,23 @@ class ActPathTests(BaseCase):  # the model's own reading: the lanes (core/lanes.
             self.say("staff list dikhao", model2)
         self.assertTrue(any("same line as the last turn" in line for line in logs.output), logs.output)
 
+    def test_a_force_the_speaker_never_said_does_not_skip_the_clash_check(self):
+        # 10 Dec 2026, the local model: "Aakash ke saath kal 10 baje meeting" was booked on top of Mansi's 10 o'clock.
+        mid = str(self.mehta.id)
+        day = tu.to_local(self.mehta.due_at).date().isoformat()
+        at = tu.to_local(self.mehta.due_at).strftime("%H:%M")
+        model = _FakeModel([("create_item", {"title": "Meeting with Aakash", "kind": "MEETING", "date": day, "time": at, "force": True})],
+                           lambda r: {"say_en": "Mehta ji is at that time.", "say_hi": "", "about": [mid]})
+        before = PrivateTask.objects.filter(owner=self.md).count()
+        d = self.say(f"Aakash ke saath meeting rakh do {at} baje", model)
+        self.assertEqual(PrivateTask.objects.filter(owner=self.md).count(), before, d["spoken_reply"])  # nothing booked on top
+        self.assertIn("clash", json.dumps(model.requests[-1]["messages"][-1], ensure_ascii=False))
+        # Said in his own words, the slot is taken anyway.
+        model = _FakeModel([("create_item", {"title": "Meeting with Aakash", "kind": "MEETING", "date": day, "time": at, "force": True,
+                                             "said_if_done": "Rakh di."})])
+        self.say(f"Aakash ke saath {at} baje meeting rakh do, wahin rakho phir bhi", model)
+        self.assertEqual(PrivateTask.objects.filter(owner=self.md).count(), before + 1)
+
     def test_a_clash_question_is_kept_on_the_server_and_haan_runs_the_plan_it_offered(self):
         # 28 Nov 2026: the clash's plan lives in a PendingAsk row, so "haan" applies exactly what was offered, after a
         # reconnect or a thread restart too, and never the same question twice.

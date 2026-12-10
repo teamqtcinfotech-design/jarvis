@@ -20,13 +20,15 @@ import logging
 import re
 from time import monotonic
 
+import anthropic
 from django.conf import settings
 
 from . import evidence, hinglish, ollama
 
 log = logging.getLogger("jarvis.reader")
 
-TIMEOUT_SECONDS = 25
+TIMEOUT_SECONDS = 15  # the Mac answers in 1-3 s; a longer wait is a model out of reach
+_UNREACHABLE = "unreachable"
 MAX_TOKENS = 160
 
 INTENTS = ("meeting", "work", "remind", "whatsapp", "done", "cancel", "move", "item_question", "number", "person_work",
@@ -39,7 +41,9 @@ SCHEMA = {
         "day": {"type": "string"}, "kind": {"type": "string", "enum": ["meeting", "call", ""]},
         "ask": {"type": "string", "enum": ["when", "with", "about", ""]}, "say": {"type": "string"},
     },
-    "required": ["intent"],
+    # "say" is required (10 Dec 2026: "Hi" came back as {"intent": "chat"} with no reply and went to the full brain for
+    # 8.7 s): an empty string for every other intent costs three tokens.
+    "required": ["intent", "say"],
 }
 
 PROMPT = """You read ONE sentence said to JARVIS, an office assistant, and return only a JSON object. The sentence may be Hindi, English or Hinglish, with phone spellings (kl = kal, bje = baje, kro = karo, h = hai, k = ke).
@@ -66,6 +70,8 @@ intent:
 - chat: a greeting, small talk, thanks. say = a short warm reply in the speaker's language (Devanagari for Hindi or Hinglish), e.g. "Hi Sir, main theek hoon, aap kaise hain?"
 - other: anything else: an opinion, an analysis, several different things at once, a question about the past, unclear words
 
+who = the person's name only, nothing after it ("aakash k satg meeting" -> who "aakash"; "Sharma ji ke saath" -> who "Sharma ji").
+say = "" for every intent except chat.
 target = the words that name the item ("Demat", "Sharma ji wali meeting"), or "isko" when the sentence points at the item just discussed (isko, ye, wo meeting, jo abhi rakhi).
 day = aaj, kal, parso, a weekday, "is hafte", "agle hafte" or a month name.
 
@@ -109,10 +115,16 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
     started = monotonic()
     reading = _ask(said)
     secs = monotonic() - started
+    if reading == _UNREACHABLE:
+        # The model is out of reach (the Mac asleep, its tunnel down): the full brain would wait on it too. The honest
+        # line now; the lanes (pure code) keep working all the while.
+        return _line(user, said, include_private, "Sir, I can't reach the model right now. Please say it again in a moment.",
+                     "अभी मॉडल से जुड़ नहीं पा रहा। थोड़ी देर में फिर बोलिए।", "unreachable")
     if reading is None:
         return None
     intent = reading.get("intent")
     slots = {k: _clean(reading.get(k)) for k in ("who", "what", "when", "target", "day", "kind", "ask")}
+    slots["who"] = _bare_name(slots["who"])
     slots["say"] = " ".join(str(reading.get("say") or "").split())[:300]  # a reply keeps its question mark
     stats = dict(ollama.LAST)
     log.info("reader: %r -> %s %s in %.1f s (prompt %s, cached %s, out %s)", " ".join(said.split())[:100], intent,
@@ -148,8 +160,11 @@ def _ask(said: str) -> dict | None:
         response = ollama.client(TIMEOUT_SECONDS).messages.create(
             model=ollama.model_name(), max_tokens=MAX_TOKENS, system=PROMPT, messages=[{"role": "user", "content": text}],
             output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
+    except (anthropic.APITimeoutError, anthropic.APIConnectionError) as err:
+        log.warning("reader: the model could not be reached (%s): the honest line, no wait on the full brain", type(err).__name__)
+        return _UNREACHABLE
     except Exception as err:  # noqa: BLE001 — the reader is a shortcut; the full brain is the road
-        log.warning("reader: the model could not be reached (%s); the full brain reads it", type(err).__name__)
+        log.warning("reader: the model's call failed (%s); the full brain reads it", type(err).__name__)
         return None
     raw = "".join(getattr(b, "text", "") or "" for b in response.content if getattr(b, "type", "") == "text").strip()
     try:
@@ -166,6 +181,17 @@ def _ask(said: str) -> dict | None:
 def _clean(value) -> str:
     text = " ".join(str(value or "").replace("\n", " ").split())
     return text.strip("\"'“”`.,;:!?।")[:160]
+
+
+# A name ends where a small word of the sentence begins (10 Dec 2026: "aakash k satg" — the phone's "k saath" — came
+# back as the person). Lower case only: "R K Sharma" keeps its initial.
+_NAME_END = re.compile(r"\s+(?:k|ke|ki|ka|ko|se|ne|sath|saath|satg|sang|wale|wali|wala|aur|or|के|की|का|को|से|ने|साथ)(?=\s|$).*$")
+
+
+def _bare_name(who: str) -> str:
+    if re.fullmatch(r"\+?[\d\s-]{10,16}", who or ""):
+        return who
+    return _NAME_END.sub("", who or "").strip()
 
 
 def _words(text: str) -> list[str]:
@@ -255,10 +281,19 @@ def canonical(intent: str, s: dict) -> str:
 def _chat(user, said: str, say: str, include_private: bool) -> dict | None:
     if not say:
         return None
-    from . import ai_brain, lanes  # noqa: PLC0415
-    act, t = lanes._turn(user, said, include_private)  # noqa: SLF001
+    from . import ai_brain  # noqa: PLC0415
     hindi = bool(ai_brain._DEVANAGARI.search(say))  # noqa: SLF001
-    draft = lanes._finish(act, t, user, said, "" if hindi else say, say if hindi else "", "chat")  # noqa: SLF001
+    return _line(user, said, include_private, "" if hindi else say, say if hindi else "", "chat")
+
+
+def _line(user, said: str, include_private: bool, en: str, hi: str, name: str) -> dict:
+    """A line said for the sentence, with the lanes' own bookkeeping (the thread knows it)."""
+    from . import lanes, services  # noqa: PLC0415
+    act, t = lanes._turn(user, said, include_private)  # noqa: SLF001
+    if name == "unreachable":
+        en = en.replace("Sir", services.address_of(user), 1)
+        hi = f"{services.address_hi_of(user)}, {hi}"
+    draft = lanes._finish(act, t, user, said, en, hi, name)  # noqa: SLF001
     draft["engine"] = "reader"
     return draft
 
