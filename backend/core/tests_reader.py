@@ -2,7 +2,7 @@
 by the lanes. The model is replaced here by its reading (reader._ask), so these run with no Ollama: what code does with
 a reading, what it refuses to do, and that only what needs judgment reaches the full brain."""
 import logging
-from datetime import time
+from datetime import time, timedelta
 from unittest import mock
 
 from django.test import SimpleTestCase, override_settings
@@ -128,6 +128,50 @@ class ReaderTests(BaseCase):
             self.assertEqual(draft["engine"], "reader")
         self.assertTrue(ollama.down())
         ollama._DOWN["until"] = 0.0  # noqa: SLF001
+
+    def test_several_questions_in_one_sentence_one_reply_one_exchange(self):
+        services.add_contact(self.md, "Aakash", "designer", "70561 23456")
+        reading = {"intent": "number", "who": "Aakash", "say": "",
+                   "also": [{"intent": "item_question", "target": "Sharma ji", "ask": "when"}]}
+        said = "Aakash ka number batao aur Sharma ji wali meeting kab hai"
+        with _reads(reading), mock.patch("core.act.run") as brain:
+            d = reader.read(self.md, said)
+        brain.assert_not_called()
+        self.assertIn("70561 23456", d["reply_en"])
+        self.assertIn("Meeting with Sharma ji", d["reply_en"])
+        row = BrainThread.objects.get(user=self.md, day=tu.today_local())
+        self.assertEqual(row.messages_json.count("<said>"), 1)  # one exchange, his words
+        # A change among several parts: the full brain, nothing done.
+        with _reads({"intent": "number", "who": "Aakash", "say": "", "also": [{"intent": "cancel", "target": "Sharma ji"}]}):
+            self.assertIsNone(reader.read(self.md, "Aakash ka number batao aur Sharma ji wali cancel kar do"))
+        self.assertNotEqual(PrivateTask.objects.get(pk=self.sharma.pk).status, Status.CANCELLED)
+
+    def test_two_meetings_at_once_are_said_and_haan_moves_one_by_code(self):
+        clash = services.create_private_task(self.md, {"title": "Meeting with Aakash", "kind": Kind.MEETING, "priority": Priority.NORMAL,
+                                                      "due_date": self.day, "due_time": time(10, 0), "duration_minutes": 30})
+        with mock.patch("core.act.run") as brain:
+            d = assistant.build_draft(self.md, f"{self.day:%A} ki meetings batao")
+            self.assertIn("both at", d["reply_en"])
+            self.assertIn("Shall I move", d["reply_en"])
+            r = assistant.build_draft(self.md, "haan")
+        brain.assert_not_called()
+        self.assertIn("Done:", r["reply_en"])
+        moved = [m for m in (self.sharma, clash) if tu.to_local(PrivateTask.objects.get(pk=m.pk).due_at).strftime("%H:%M") != "10:00"]
+        self.assertEqual(len(moved), 1)  # exactly one of the two moved, to the free time offered
+        # And "nahi" leaves things as they were.
+        services.create_private_task(self.md, {"title": "Meeting with Gupta ji", "kind": Kind.MEETING, "priority": Priority.NORMAL,
+                                               "due_date": self.day, "due_time": time(10, 0), "duration_minutes": 30})
+        with mock.patch("core.act.run"):
+            assistant.build_draft(self.md, f"{self.day:%A} ki meetings batao")
+            n = assistant.build_draft(self.md, "nahi rehne do")
+        self.assertIn("left as it was", n["reply_en"])
+
+    def test_the_reader_never_answers_haan_as_small_talk_while_a_question_waits(self):
+        from core.models import PendingAsk  # noqa: PLC0415
+        PendingAsk.objects.create(user=self.md, kind="which", spoken="kaunsi?", options=[], plan={}, expires_at=tu.now_local() + timedelta(minutes=5))
+        with _reads({"intent": "chat", "say": "Ji Sir"}) as read:
+            self.assertIsNone(reader.read(self.md, "pehli wali"))
+        read.assert_not_called()
 
     @override_settings(JARVIS_AI_PROVIDER="openai")
     def test_off_unless_the_brain_is_local(self):

@@ -40,6 +40,12 @@ SCHEMA = {
         "who": {"type": "string"}, "what": {"type": "string"}, "when": {"type": "string"}, "target": {"type": "string"},
         "day": {"type": "string"}, "kind": {"type": "string", "enum": ["meeting", "call", ""]},
         "ask": {"type": "string", "enum": ["when", "with", "about", ""]}, "say": {"type": "string"},
+        # Up to two more questions in the same sentence (10 Dec 2026, his "getting things at once"): read together, each
+        # answered by code, one reply. Questions only; a change is always one to a sentence.
+        "also": {"type": "array", "maxItems": 2, "items": {"type": "object", "properties": {
+            "intent": {"type": "string", "enum": ["list", "count", "next", "free", "pending", "number", "person_work", "item_question"]},
+            "who": {"type": "string"}, "what": {"type": "string"}, "target": {"type": "string"}, "day": {"type": "string"},
+            "ask": {"type": "string", "enum": ["when", "with", "about", ""]}}, "required": ["intent"]}},
     },
     # "say" is required (10 Dec 2026: "Hi" came back as {"intent": "chat"} with no reply and went to the full brain for
     # 8.7 s): an empty string for every other intent costs three tokens.
@@ -70,6 +76,7 @@ intent:
 - chat: a greeting, small talk, thanks. say = JARVIS's own short warm reply in the speaker's language (Devanagari for Hindi or Hinglish) — an answer, never the speaker's words repeated
 - other: anything else: an opinion, an analysis, several different things at once, a question about the past, unclear words
 Small talk before a request ("main bhi theek hun, ...") is not the request: read the request. "How many and at what time" about one day is one list.
+Two or three QUESTIONS in one sentence: the first in the main fields, the others in "also" (list, count, next, free, pending, number, person_work, item_question only). A change together with anything else: intent "other".
 
 who = the person's name only, nothing after it ("aakash k satg meeting" -> who "aakash"; "Sharma ji ke saath" -> who "Sharma ji").
 say = "" for every intent except chat.
@@ -84,7 +91,19 @@ Examples:
 "Mehta ji ko whatsapp pe bol do ki file aa gayi" -> {"intent":"whatsapp","who":"Mehta ji","what":"file aa gayi"}
 "kaise ho tum" -> {"intent":"chat","say":"मैं ठीक हूँ सर, आप कैसे हैं?"}
 "main bhi theek hun, meri kal kitni meeting hai aur kis time, detail mein batao" -> {"intent":"list","day":"kal","what":"meetings"}
-"Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun" -> {"intent":"other"}"""
+"Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun" -> {"intent":"other"}
+"Aakash ka number batao aur Nikki ke pending kaam bhi" -> {"intent":"number","who":"Aakash","also":[{"intent":"person_work","who":"Nikki"}]}
+"aaj kya kya hai aur kal kitni meetings hain" -> {"intent":"list","day":"aaj","what":"all","also":[{"intent":"count","day":"kal","what":"meetings"}]}
+"Sharma ji wali meeting kab hai aur kiske saath hai Verma ji wali" -> {"intent":"item_question","target":"Sharma ji","ask":"when","also":[{"intent":"item_question","target":"Verma ji","ask":"with"}]}
+"Okay kl subah 10 bje ki mansi k saath meeting schedule kro" -> {"intent":"meeting","who":"mansi","when":"kal subah 10 baje","kind":"meeting"}
+"7404119892 is number pr watsapp kro hi" -> {"intent":"whatsapp","who":"7404119892","what":"hi"}
+"Aakash k pass hi ka whatsap bhrjo" -> {"intent":"whatsapp","who":"Aakash","what":"hi"}
+"Ok mansi ko kl subah 12:30 bje aane ka task behjo" -> {"intent":"work","who":"mansi","what":"aane","when":"kal subah 12:30 baje"}
+"Ankur sir ka number btao" -> {"intent":"number","who":"Ankur"}
+"To kal 10 bje kiske saath meeting h" -> {"intent":"list","day":"kal","what":"meetings"}
+"Tumhara naam kya h" -> {"intent":"chat","say":"मेरा नाम JARVIS है सर।"}
+"Tumne kaha watsapp bhej diya lekin vah gaya nhi check kro kyu" -> {"intent":"other"}
+"To mansi aur akash k sath ek sath meeting kaise ho skti h" -> {"intent":"other"}"""
 
 # A change must say so, and must not say "don't".
 _ACTION = re.compile(r"\b(?:rakh|rakho|rakhna|rakhdo|laga|lagao|lagana|fix|set|schedule|book|kar|karo|karna|karne|kardo|krdo|kro|kr|de|do|dena|dedo|"
@@ -115,6 +134,10 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
     """The draft for a sentence the reader understood and the lanes then did; None for the full brain."""
     if not enabled() or not (said or "").strip():
         return None
+    from . import lanes  # noqa: PLC0415 — lanes builds on this module's neighbours
+    asked = lanes.open_ask(user)
+    if asked is not None and asked.kind != "clash":
+        return None  # a which-one or a yes JARVIS waits on: the full brain reads the answer with the question in front of it
     started = monotonic()
     reading = _ask(said)
     secs = monotonic() - started
@@ -133,6 +156,8 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
     log.info("reader: %r -> %s %s in %.1f s (prompt %s, cached %s, out %s)", " ".join(said.split())[:100], intent,
              {k: v for k, v in slots.items() if v and k != "say"}, secs, stats.get("prompt_tokens"), stats.get("cached_tokens"), stats.get("output_tokens"))
     if intent == "chat":
+        if asked is not None:
+            return None  # a clash question is open: an answer that is not "haan" / "nahi" is the full brain's to read
         return _chat(user, said, slots["say"], include_private)
     why = _doubt(intent, slots, said)
     if why:
@@ -141,7 +166,10 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
     sentence = canonical(intent, slots)
     if not sentence:
         return None
-    from . import act, lanes  # noqa: PLC0415 — both build on this module's neighbours
+    also = [a for a in (reading.get("also") or []) if isinstance(a, dict)][:2]
+    if also:
+        return _several(user, said, include_private, intent, slots, also, started)
+    from . import act  # noqa: PLC0415 — act builds on this module's neighbours
     token = act.HEARD.set(" ".join(said.split()))  # the thread keeps his words, not the lane's
     try:
         draft = lanes.try_lanes(user, sentence, include_private)
@@ -152,6 +180,48 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
         return None
     draft["engine"] = "reader"
     log.info("reader: %r done as %r in %.1f s", " ".join(said.split())[:80], sentence, monotonic() - started)
+    return draft
+
+
+_READS = ("list", "count", "next", "free", "pending", "number", "person_work", "item_question")
+
+
+def _several(user, said: str, include_private: bool, intent: str, slots: dict, also: list, started: float) -> dict | None:
+    """Two or three questions in one sentence ("Aakash ka number batao aur Nikki ke pending kaam bhi"): each read by
+    code through its lane, one reply made of their lines, one exchange in the thread. Questions only: a reading that
+    mixes in a change, or any part a check or a lane refuses, goes to the full brain whole."""
+    parts = [(intent, slots)]
+    for a in also:
+        s = {k: _clean(a.get(k)) for k in ("who", "what", "when", "target", "day", "kind", "ask")}
+        s["who"], s["say"] = _bare_name(s["who"]), ""
+        parts.append((str(a.get("intent") or ""), s))
+    sentences = []
+    for part_intent, part in parts:
+        if part_intent not in _READS:
+            log.info("reader: several parts with a change among them (%s) — the full brain reads it", part_intent)
+            return None
+        why = _doubt(part_intent, part, said)
+        sentence = canonical(part_intent, part)
+        if why or not sentence:
+            log.info("reader: one of several parts refused (%s: %s) — the full brain reads it", part_intent, why or "no sentence")
+            return None
+        sentences.append(sentence)
+    from . import act, lanes  # noqa: PLC0415 — both build on this module's neighbours
+    lines_en, lines_hi = [], []
+    quiet = act.NO_RECORD.set(True)  # each part answers; the thread keeps the one exchange below
+    try:
+        for sentence in sentences:
+            draft = lanes.try_lanes(user, sentence, include_private)
+            if draft is None:
+                log.info("reader: the lanes stepped aside for the part %r — the full brain reads it", sentence)
+                return None
+            en, hi = str(draft.get("reply_en") or ""), str(draft.get("reply_hi") or "")
+            lines_en.append(en or hi)
+            lines_hi.append(hi or en)
+    finally:
+        act.NO_RECORD.reset(quiet)
+    draft = _line(user, said, include_private, " ".join(x for x in lines_en if x), " ".join(x for x in lines_hi if x), "several")
+    log.info("reader: %r done as %s in %.1f s", " ".join(said.split())[:80], sentences, monotonic() - started)
     return draft
 
 

@@ -1943,12 +1943,17 @@ def _check_reply(t: _Turn, data: dict, thread: list | None) -> None:
 # The words as he said them, while the reader (core/reader.py) has a lane do its reading: the thread keeps his
 # sentence, not the lane's ("kal subah 10 baje mansi ke saath meeting rakh do" for "kl subah 10 bje mansi k saath ...").
 HEARD: contextvars.ContextVar[str] = contextvars.ContextVar("jarvis_heard", default="")
+# The parts of one sentence answered one by one (core/reader.py, several questions at once): the thread keeps the one
+# exchange the reader records after them, not one per part.
+NO_RECORD: contextvars.ContextVar[bool] = contextvars.ContextVar("jarvis_no_record", default=False)
 
 
 def record_exchange(user: User, text: str, say_en: str, say_hi: str = "") -> None:
     """A sentence answered without the model (core/quick.py: the clock, a number, a count, the next meeting): the
     exchange still goes into the day's thread, so the next turn knows what was just asked and said ("usko WhatsApp
     karo" after "Aakash ka number") — exactly as if the model had answered it (1 Dec 2026)."""
+    if NO_RECORD.get():
+        return
     text = HEARD.get() or text
     with _lock_for(user.id):
         row, full, _thread, _recap_text = _load_thread(user, tu.today_local())

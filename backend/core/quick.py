@@ -473,6 +473,20 @@ def lookup(user, said: str, include_private: bool = True) -> tuple[str, str, dic
     return None
 
 
+def _clash_offer_for(user, said: str, include_private: bool) -> tuple[str, str] | None:
+    """For a day's list or count of meetings: the clash on that day, said and offered (core/lanes.py clash_offer)."""
+    s = _plain(said)
+    m = _match(_DAYLIST, s) or _match(_COUNT, s)
+    if not m or (m.group("what") or "").startswith(("task", "kaam", "काम", "टास्क")):
+        return None
+    try:
+        from . import lanes  # noqa: PLC0415 — lanes builds on this module
+        return lanes.clash_offer(user, said, include_private, _day_for(m.group("day"), tu.today_local()))
+    except Exception:  # noqa: BLE001 — the list stands without the offer
+        log.exception("clash offer failed")
+        return None
+
+
 def _draft(user, said: str, en: str, hi: str) -> dict:
     lang = organise.language_of(user, said)
     speak_hi = lang == "hi"
@@ -500,6 +514,11 @@ def answer(user, said: str, include_private: bool = True) -> dict | None:
     if not found:
         return None
     en, hi, focus = found
+    # A day's meetings read out with two at once: said, and a move of one offered (10 Dec 2026: "dono 10 baje hain" was
+    # left at that). The offer opens the clash question, so his "haan" next moves it (core/lanes.py _clash_answer).
+    offer = _clash_offer_for(user, said, include_private)
+    if offer:
+        en, hi = en + offer[0], hi + offer[1]
     draft = _draft(user, said, en, hi)
     from . import act  # noqa: PLC0415 — act builds on this module's neighbours
 

@@ -75,6 +75,13 @@ class TaskLaneTests(BaseCase):
         row = PendingAsk.objects.get(user=self.md, status=PendingAsk.Status.OPEN)
         self.assertEqual((row.kind, row.plan["tool"], row.plan["target"]), (PendingAsk.Kind.CLASH, "move_item", str(self.verma.pk)))
         self.assertEqual(BrainRefs.objects.get(user=self.md).secondary["id"], str(self.sharma.pk))  # "usko" = the one in the way
+        # "haan": the time offered, by code (10 Dec 2026), no model.
+        with mock.patch("core.act.run") as brain:
+            d = lanes.try_lanes(self.md, "haan theek hai")
+        brain.assert_not_called()
+        self.assertIn("Done: Meeting with Verma ji", d["reply_en"])
+        self.assertEqual(tu.to_local(_task(self.verma.pk).due_at).strftime("%H:%M"), row.plan["suggested"]["time"])
+        self.assertEqual(PendingAsk.objects.get(pk=row.pk).status, PendingAsk.Status.ANSWERED)
 
     def test_two_matches_become_the_which_one_question(self):
         services.create_private_task(self.md, {"title": "Meeting with Sharma ji", "kind": Kind.MEETING, "priority": Priority.NORMAL,

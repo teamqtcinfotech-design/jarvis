@@ -34,7 +34,7 @@ from datetime import date, time as dtime, timedelta
 
 from . import dayresolve, orders, quick, services
 from . import timeutils as tu
-from .models import BrainRefs, Contact, Kind, Priority, PrivateTask, Status
+from .models import BrainRefs, Contact, Kind, PendingAsk, Priority, PrivateTask, Status
 
 log = logging.getLogger("jarvis.lanes")
 
@@ -164,6 +164,13 @@ def try_lanes(user, said: str, include_private: bool = True) -> dict | None:
 
 def try_task(user, said: str, include_private: bool = True) -> dict | None:
     """The shapes of this module; None when the sentence is not one of them or the item meant is not clear."""
+    try:
+        # Before the leading words are stripped: "haan", "theek hai", "ji" ARE the answer here.
+        got = _clash_answer(user, said, include_private)
+        if got is not None:
+            return got
+    except Exception:  # noqa: BLE001 — a lane that breaks is a lane that steps aside
+        log.exception("clash answer lane failed for %r", said[:80])
     s = orders._plain(said)  # noqa: SLF001 — the same leading and trailing words stripped
     if not s or len(s.split()) > MAX_WORDS:
         return None
@@ -564,6 +571,103 @@ def _about(user, said: str, include_private: bool, s: str) -> dict | None:
         else:
             en, hi = f"{title}: {when}.", f"{title}: {when_hi}।"
     return _finish(act, t, user, said, en, hi, "about", about=[item["id"]])
+
+
+# ---------------------------------------------------------------------------------------------------- clashes
+# The answer to a clash JARVIS just asked about, read by code (10 Dec 2026): "haan" takes the time it offered, "nahi"
+# leaves things as they are, "wahin rakho" / "phir bhi" keeps the asked time, "baaki aage kar do" moves the others on.
+# The plan stored with the question is run with its own checks (the versions, the clash check after making room).
+_ANS_YES = re.compile(r"^(?:haan|haa|ha|han|hn|hmm+|ji|ji haan|haan ji|yes|yeah|yep|ok|okay|theek hai|thik hai|theek|chalega|kar do|kardo|rakh do|"
+                      r"done|sure|bilkul|हाँ|हां|हा|जी|जी हाँ|ठीक है|चलेगा|कर दो|रख दो|बिल्कुल)(?:[\s,]+(?:ji|sir|please|kar do|rakh do|haan|theek hai|"
+                      r"chalega|जी|सर|कर दो|रख दो))*$", re.IGNORECASE)
+_ANS_NO = re.compile(r"^(?:nahi|nahin|nhi|nai|no|nope|mat|rehne do|rahne do|chhodo|chodo|jane do|jaane do|nahi rehne do|koi baat nahi|"
+                     r"नहीं|नही|रहने दो|छोड़ो|जाने दो|मत)(?:[\s,]+(?:ji|sir|rehne do|jaane do|रहने दो|जी|सर))*$", re.IGNORECASE)
+_ANS_ROOM = re.compile(r"\b(?:aage kar do|aage karo|aage khisak|aage khiska|baaki aage|baki aage|dusri aage|doosri aage|baaki shift|"
+                       r"baaki ko aage)\b|आगे कर दो|बाकी आगे", re.IGNORECASE)
+
+
+def open_ask(user) -> PendingAsk | None:
+    """The brain's question still waiting on an answer, if any."""
+    return PendingAsk.objects.filter(user=user, status=PendingAsk.Status.OPEN, expires_at__gt=tu.now_local()).order_by("-created_at").first()
+
+
+def _clash_answer(user, said: str, include_private: bool) -> dict | None:
+    row = open_ask(user)
+    if row is None or row.kind != PendingAsk.Kind.CLASH:
+        return None
+    from . import act, hinglish  # noqa: PLC0415 — act builds on this module's neighbours
+    words = " ".join(re.sub(r"[,.!?।]", " ", hinglish.normalise(said or "")).split())
+    if re.search(r"\d", words):
+        return None  # a time of his own ("nahi, 12 baje kar do"): the brain reads it with the question in front of it
+    if _ANS_NO.match(words):
+        answer = {"decision": "no"}
+    elif _ANS_ROOM.search(words):
+        answer = {"decision": "yes", "option": "make_room"}
+    elif act._FORCE_WORDS.search(words) and len(words.split()) <= 6:  # noqa: SLF001
+        answer = {"decision": "yes", "option": "force"}
+    elif _ANS_YES.match(words):
+        answer = {"decision": "yes", "option": "suggested"}
+    else:
+        return None
+    act_mod, t = _turn(user, said, include_private)
+    if t.ask_row is None or t.ask_row.kind != PendingAsk.Kind.CLASH:
+        return None
+    # The plan's items are taken as seen at their versions now: the plan itself checks that none of them moved since
+    # the question was asked (act._plan_changed), so nothing acts on an old picture.
+    plan = t.ask_row.plan or {}
+    for sid in [plan.get("target")] + list(plan.get("blockers") or []):
+        item = t.item(str(sid)) if sid else None
+        if item:
+            _seen(t, item)
+    facts = act_mod._answer_asked(t, answer)  # noqa: SLF001
+    if not isinstance(facts, dict) or facts.get("error") or facts.get("changed") or facts.get("clash"):
+        log.info("task lane clash answer stepped aside: %s", (facts or {}).get("error") or (facts or {}).get("note") if isinstance(facts, dict) else "no facts")
+        return None
+    if answer["decision"] == "no":
+        en, hi = "Okay, left as it was.", "ठीक है, जैसा था वैसा रहने दिया।"
+    else:
+        title, when, when_hi = facts.get("title") or "it", facts.get("when") or "", facts.get("when_hi") or ""
+        en = f"Done: {title}{', ' + when if when else ''}."
+        hi = f"हो गया: {title}{', ' + when_hi if when_hi else ''}।"
+    return _finish(act_mod, t, user, said, en, hi, "clash_answer", about=[str(facts["id"])] if facts.get("id") else [])
+
+
+def clash_offer(user, said: str, include_private: bool, day: date) -> tuple[str, str] | None:
+    """Two meetings at once on `day` (10 Dec 2026: "dono 10 baje hain" was said and left there): a line that says so
+    and offers to move the second to the next free time, with the clash question opened on that plan, so "haan" next
+    does it (_clash_answer). None when the day has no clash, or nothing free is found."""
+    from . import scheduling  # noqa: PLC0415
+    prefs = services.get_prefs(user)
+    pairs = [(a, b) for a, b in scheduling.overlapping_pairs(user, day, prefs)
+             if a.get("id") and b.get("id") and not a.get("routine") and not b.get("routine")
+             and a.get("kind") in (Kind.MEETING, Kind.CALL) and b.get("kind") in (Kind.MEETING, Kind.CALL)]
+    if not pairs:
+        return None
+    a, b = pairs[0]
+    act_mod, t = _turn(user, said, include_private)
+    item = t.item(b["id"])
+    if item is None or t.item(a["id"]) is None:
+        return None  # one of them is private and the phone is locked: never named
+    start = tu.to_local(b["start"])
+    minutes = max(5, int((b["end"] - b["start"]).total_seconds() // 60))
+    review = scheduling.review(user, kind=b["kind"], due_date=start.date().isoformat(), due_time=start.strftime("%H:%M"), minutes=minutes,
+                               prefs=prefs, exclude_ids=[b["id"]])
+    if not review.get("clashes") or not review.get("suggested"):
+        return None
+    _seen(t, item)
+    fact = act_mod._clash(t, review, "move_item", {"id": b["id"], "date": start.date().isoformat(), "time": start.strftime("%H:%M")}, item)  # noqa: SLF001
+    sug = fact.get("suggested") or {}
+    at, at_hi = tu.fmt_time(start), tu.fmt_time_hi(start)
+    en = f" {a['title']} and {b['title']} are both at {at}. Shall I move {b['title']} to {sug.get('when', '')}?"
+    hi = f" {a['title']} और {b['title']} दोनों {at_hi} हैं। {b['title']} को {sug.get('when_hi', '')} कर दूँ?"
+    try:
+        act_mod._settle_asks(t, {"say": hi.strip()})  # noqa: SLF001 — the clash question, with its plan, is now open
+        act_mod._save_state(t, {"about": [str(b["id"])]})  # noqa: SLF001 — "isko" = the one offered to move
+    except Exception:  # noqa: BLE001 — the list stands even when the offer cannot be kept
+        log.exception("clash offer could not be kept")
+        return None
+    log.info("clash offer on %s: %r and %r", day.isoformat(), a["title"], b["title"])
+    return en, hi
 
 
 def _end(user, said: str, include_private: bool) -> dict | None:
