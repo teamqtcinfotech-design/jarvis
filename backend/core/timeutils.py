@@ -52,14 +52,21 @@ _HI_MONTHS = ["जनवरी", "फ़रवरी", "मार्च", "अ�
 
 
 def fmt_time_hi(dt: datetime) -> str:
-    """For the Hindi voice: '4 बजे', 'साढ़े 4 बजे', '4:15 बजे' (12-hour, as people say it)."""
+    """For the Hindi voice, as people say a time (10 Dec 2026, his ask: "साढ़े 10, सवा 11, पौने 12 — not '11:25 बजे',
+    not '25 बजे'"): '4 बजे', 'सवा 4 बजे', 'साढ़े 4 बजे', 'डेढ़ बजे', 'ढाई बजे', 'पौने 5 बजे', '4 बजकर 25 मिनट'
+    (12-hour)."""
     local = to_local(dt)
     hour = local.hour % 12 or 12
-    if local.minute == 0:
+    minute = local.minute
+    if minute == 0:
         return f"{hour} बजे"
-    if local.minute == 30:
-        return f"साढ़े {hour} बजे"
-    return f"{hour}:{local.minute:02d} बजे"
+    if minute == 15:
+        return f"सवा {hour} बजे"
+    if minute == 30:
+        return {1: "डेढ़ बजे", 2: "ढाई बजे"}.get(hour, f"साढ़े {hour} बजे")
+    if minute == 45:
+        return f"पौने {hour % 12 + 1} बजे"
+    return f"{hour} बजकर {minute} मिनट"
 
 
 def fmt_day_hi(d: date) -> str:

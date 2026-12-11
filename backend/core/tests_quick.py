@@ -40,8 +40,12 @@ class LineTests(TestCase):
         at = datetime(2026, 11, 30, 15, 12)
         self.assertEqual(quick.lines_for("date", at), ("Today is Monday, 30 November 2026.", "आज 30 नवंबर 2026, सोमवार है।"))
         self.assertEqual(quick.lines_for("day", at), ("Today is Monday.", "आज सोमवार है।"))
-        self.assertEqual(quick.lines_for("time", at), ("It is 3:12 pm.", "अभी 3:12 बजे हैं।"))
+        self.assertEqual(quick.lines_for("time", at), ("It is 3:12 pm.", "अभी 3 बजकर 12 मिनट हुए हैं।"))
         self.assertEqual(quick.lines_for("time", datetime(2026, 11, 30, 10, 30))[1], "अभी साढ़े 10 बजे हैं।")
+        # His ask, 10 Dec 2026: the quarter hours as people say them, never "11:25 बजे" or "25 बजे".
+        from core import timeutils as tu  # noqa: PLC0415
+        said = [tu.fmt_time_hi(datetime(2026, 12, 11, h, m)) for h, m in ((10, 0), (11, 15), (10, 30), (13, 30), (14, 30), (11, 45), (0, 45), (11, 25))]
+        self.assertEqual(said, ["10 बजे", "सवा 11 बजे", "साढ़े 10 बजे", "डेढ़ बजे", "ढाई बजे", "पौने 12 बजे", "पौने 1 बजे", "11 बजकर 25 मिनट"])
 
     def test_the_draft_speaks_his_language(self):
         md = User.objects.create_user(username="md_q", password="x", role=User.Role.MD)
@@ -154,14 +158,16 @@ class LookupAnswerTests(BaseCase):
         services.create_private_task(self.md, {"title": "Meeting with Sharma ji", "kind": Kind.MEETING, "due_date": tomorrow, "due_time": time(10, 30)})
         services.create_private_task(self.md, {"title": "Meeting with Mehta ji", "kind": Kind.MEETING, "due_date": tomorrow, "due_time": time(16, 0)})
         services.create_private_task(self.md, {"title": "Call the CA", "kind": Kind.CALL, "due_date": tomorrow, "due_time": time(12, 0)})
+        # The list first, as it is; free time and what fits may follow it (core/suggest.py, 11 Dec 2026).
         d = quick.answer(self.md, "kal ki meetings batao")
-        self.assertEqual((d["engine"], d["reply_hi"]), ("quick", "कल 2 मीटिंग हैं: साढ़े 10 बजे Meeting with Sharma ji, 4 बजे Meeting with Mehta ji।"))
-        self.assertEqual(d["reply_en"], "2 meetings tomorrow: 10:30 AM Meeting with Sharma ji, 4 PM Meeting with Mehta ji.")
+        self.assertEqual(d["engine"], "quick")
+        self.assertTrue(d["reply_hi"].startswith("कल 2 मीटिंग हैं: साढ़े 10 बजे Meeting with Sharma ji, 4 बजे Meeting with Mehta ji।"), d["reply_hi"])
+        self.assertTrue(d["reply_en"].startswith("2 meetings tomorrow: 10:30 AM Meeting with Sharma ji, 4 PM Meeting with Mehta ji."), d["reply_en"])
         d = quick.answer(self.md, "कल क्या है")
         self.assertTrue(d["reply_hi"].startswith("कल 2 मीटिंग और 1 कॉल हैं: "), d["reply_hi"])
         self.assertIn("12 बजे Call the CA", d["reply_hi"])
-        self.assertEqual(quick.answer(self.md, "kal ke task batao")["reply_hi"], "कल कोई काम नहीं है।")
-        self.assertEqual(quick.answer(self.md, "what are my calls tomorrow")["reply_en"], "1 call tomorrow: 12 PM Call the CA.")
+        self.assertTrue(quick.answer(self.md, "kal ke task batao")["reply_hi"].startswith("कल कोई काम नहीं है।"))
+        self.assertTrue(quick.answer(self.md, "what are my calls tomorrow")["reply_en"].startswith("1 call tomorrow: 12 PM Call the CA."))
         # a person's work: a team member with nothing pending, a stranger for the brain
         services.team_add(self.md, {"name": "Nikki", "title": "Accountant", "username": "nikki", "password": "nikki1"})
         self.assertEqual(quick.answer(self.md, "Nikki ke task kya hain")["reply_hi"], "Nikki का कोई काम pending नहीं है।")

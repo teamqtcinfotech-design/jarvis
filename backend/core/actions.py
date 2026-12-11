@@ -203,7 +203,7 @@ def run_item(user: User, p: dict) -> dict:
         who, who_hi = services.names_phrase(people), services.names_phrase(people, hindi=True)
         if when:
             en = f"I'll send it to {who} at {tu.fmt_time(when)}."
-            hi = f"{tu.fmt_time_hi(when)} बजे {who_hi} को भेज दूँगा।"
+            hi = f"{tu.fmt_time_hi(when)} {who_hi} को भेज दूँगा।"  # the time already says बजे (10 Dec 2026: "4 बजे बजे")
         else:
             en, hi = f"The message has gone to {who}.", f"ये मैसेज {who_hi} को भेज दिया है।"
         return {"en": en, "hi": hi, "undo": [{"type": "alerts", "ids": [str(a.id) for a in alerts]}],

@@ -234,7 +234,7 @@ def jobs(t) -> list[tuple[str, str, object, bool]]:
             out.append((f"person:{name}", name, (lambda n=name: ask._person(f, {"name": n})), True))  # noqa: SLF001
     for r in getattr(t, "days", None) or []:
         iso = r.date.isoformat()
-        out.append((f"diary:{r.word}", r.word, (lambda d=iso: ask._diary(f, {"day": d})), False))  # noqa: SLF001
+        out.append((f"diary:{r.word}", r.word, (lambda d=iso: ask.diary_for_brain(f, {"day": d})), False))
     if _STAFF_WORDS.search(text):
         out.append(("staff", "staff", (lambda: ask._staff(f, {})), False))  # noqa: SLF001
     if _WAITING_WORDS.search(text):

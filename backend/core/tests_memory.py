@@ -300,9 +300,14 @@ class RelaxLineTests(BaseCase):
 class SilenceNowTests(BaseCase):
     def test_a_meeting_or_quiet_hours_means_silent(self):
         day_prefs = {"quietHoursEnabled": False, "meetingMode": False}
-        self.assertEqual(services.silence_now(self.md, day_prefs, tu.combine_local(tu.today_local(), time(12, 0))), {"silent": False, "why": ""})
-        self.assertEqual(services.silence_now(self.md, {**day_prefs, "meetingMode": True})["why"], "meeting")
         start = self.private.scheduled_start  # the fixture's meeting, in an hour
+        # A moment clear of it: noon, else 4 PM when the meeting is near noon (a run at 10:45 AM put it at 11:45 to
+        # 12:15 and noon was rightly "meeting", 11 Dec 2026).
+        clear = tu.combine_local(tu.today_local(), time(12, 0))
+        if abs(tu.to_local(start) - clear) < timedelta(hours=1):
+            clear = tu.combine_local(tu.today_local(), time(16, 0))
+        self.assertEqual(services.silence_now(self.md, day_prefs, clear), {"silent": False, "why": ""})
+        self.assertEqual(services.silence_now(self.md, {**day_prefs, "meetingMode": True})["why"], "meeting")
         self.assertEqual(services.silence_now(self.md, day_prefs, start + timedelta(minutes=5))["why"], "meeting")
         override = {**day_prefs, "meetingOverrideUntil": (start + timedelta(hours=2)).isoformat()}
         self.assertFalse(services.silence_now(self.md, override, start + timedelta(minutes=5))["silent"])
@@ -310,7 +315,7 @@ class SilenceNowTests(BaseCase):
         # 2 AM tomorrow: inside the quiet hours whatever the clock says now, and never inside the fixture's meeting (an
         # hour from now, 30 minutes: a run at 10:30 PM put it over 11:30 PM and "meeting" won, 8 Dec 2026)
         self.assertEqual(services.silence_now(self.md, night, tu.combine_local(tu.today_local() + timedelta(days=1), time(2, 0)))["why"], "quiet_hours")
-        self.assertFalse(services.silence_now(self.md, night, tu.combine_local(tu.today_local(), time(12, 0)))["silent"])
+        self.assertFalse(services.silence_now(self.md, night, clear)["silent"])
 
     def test_the_reminder_list_and_the_push_carry_it(self):
         out = reminders_for(self.md, hours=1)

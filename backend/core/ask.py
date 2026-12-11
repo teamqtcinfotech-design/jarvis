@@ -217,10 +217,13 @@ def _diary(f: _Facts, a: dict) -> dict:
         if not scheduling.is_off_day(prefs, d):
             cursor = max(office_start, f.now) if d == f.today else office_start
             for span in scheduling.busy_on(f.user, d, prefs):
-                if span["start"] > cursor + timedelta(minutes=15):
-                    free.append({"from": cursor.strftime("%H:%M"), "to": span["start"].strftime("%H:%M"),
-                                 "minutes": int((span["start"] - cursor).total_seconds() // 60)})
-                cursor = max(cursor, span["end"])
+                # The diary's spans come from the database in UTC: read in local time, or 11:15 was written "05:45"
+                # and the free window said "free until पौने 6" (11 Dec 2026).
+                start, end = tu.to_local(span["start"]), tu.to_local(span["end"])
+                if start > cursor + timedelta(minutes=15):
+                    free.append({"from": cursor.strftime("%H:%M"), "to": start.strftime("%H:%M"),
+                                 "minutes": int((start - cursor).total_seconds() // 60)})
+                cursor = max(cursor, end)
             if office_end > cursor + timedelta(minutes=15):
                 free.append({"from": cursor.strftime("%H:%M"), "to": office_end.strftime("%H:%M"),
                              "minutes": int((office_end - cursor).total_seconds() // 60)})
@@ -529,8 +532,26 @@ def _staff(f: _Facts, a: dict) -> dict:
             "note": "the staff card's own list: the panel's directory plus the team members with JARVIS accounts" if not dept else ""}
 
 
-_LOOKUPS = {"diary": _diary, "next_up": _next_up, "person": _person, "waiting": _waiting, "item": _item,
+_LOOKUPS = {"diary": lambda f, a: diary_for_brain(f, a), "next_up": _next_up, "person": _person, "waiting": _waiting, "item": _item,
             "search": _search, "panel": _panel, "counts": _counts, "staff": _staff}
+
+
+def diary_for_brain(f: _Facts, a: dict) -> dict:
+    """The diary as the brain reads it: the first day also carries the one or two suggestion lines JARVIS adds after a
+    day's list (core/suggest.py: free time and what fits in it; today, the one thing that needs him), so a schedule
+    asked in any words gets the same help as "aaj ka schedule" (11 Dec 2026, his ask)."""
+    out = _diary(f, a)
+    days = out.get("days") or []
+    if days:
+        try:
+            from . import suggest  # noqa: PLC0415 — suggest reads what this module gives
+
+            tip = suggest.for_day(f, date.fromisoformat(days[0]["day"]), days[0])
+            if tip:
+                days[0]["suggestion_en"], days[0]["suggestion_hi"] = tip.en, tip.hi
+        except Exception:  # noqa: BLE001 — the diary stands without it
+            log.exception("diary suggestion failed")
+    return out
 
 
 def run_lookup(f: _Facts, name: str, args: dict) -> dict:

@@ -153,7 +153,8 @@ def lines_for(kind: str, now=None) -> tuple[str, str]:
         return (f"Today is {d:%A}.", f"आज {_HI_DAYS[d.weekday()]} है।")
     hour = now.hour % 12 or 12
     en = f"It is {hour}:{now.minute:02d} {'am' if now.hour < 12 else 'pm'}."
-    return (en, f"अभी {tu.fmt_time_hi(now)} हैं।")
+    said = tu.fmt_time_hi(now)
+    return (en, f"अभी {said} हुए हैं।" if said.endswith("मिनट") else f"अभी {said} हैं।")  # "अभी 3 बजकर 12 मिनट हुए हैं।"
 
 
 def _match(shapes, s: str):
@@ -432,8 +433,22 @@ def _latest(f) -> tuple[str, str]:
     return en, hi
 
 
-def lookup(user, said: str, include_private: bool = True) -> tuple[str, str, dict | None] | None:
-    """(English line, Hindi line, the item to focus on or None) for a sentence one of the shapes answers; None otherwise."""
+def _day_tip(f, day_word: str):
+    """After a day's list: free time and what fits in it, and today the one thing that needs him (core/suggest.py)."""
+    from . import suggest  # noqa: PLC0415
+
+    try:
+        day = _day_for(day_word, f.today)
+        facts = ask._diary(f, {"day": day.isoformat()})["days"][0]  # noqa: SLF001 — f.dash is already read: no second fetch
+        return suggest.for_day(f, day, facts)
+    except Exception:  # noqa: BLE001 — the list stands without the suggestion
+        log.exception("day suggestion failed")
+        return None
+
+
+def lookup(user, said: str, include_private: bool = True) -> tuple[str, str, dict | None, object] | None:
+    """(English line, Hindi line, the item to focus on or None, a suggestion to add or None) for a sentence one of the
+    shapes answers; None otherwise."""
     s = _plain(said)
     if not s or len(s.split()) > 9:
         return None
@@ -443,33 +458,34 @@ def lookup(user, said: str, include_private: bool = True) -> tuple[str, str, dic
         if not name:
             return None
         lines = _number(user, name)
-        return (*lines, None) if lines else None
+        return (*lines, None, None) if lines else None
     if _match(_LATEST, s):
-        return (*_latest(ask._Facts(user, include_private)), None)  # noqa: SLF001
+        return (*_latest(ask._Facts(user, include_private)), None, None)  # noqa: SLF001
     m = _match(_DAYLIST, s)
     if m:
-        return (*_day_list(ask._Facts(user, include_private), m.group("day"), m.group("what") or ""), None)  # noqa: SLF001
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        return (*_day_list(f, m.group("day"), m.group("what") or ""), None, _day_tip(f, m.group("day")))
     m = _match(_PERSON_ITEMS, s)
     if m:
         name = _name_of(m)
         if not name:
             return None
         lines = _person_items(ask._Facts(user, include_private), name)  # noqa: SLF001
-        return (*lines, None) if lines else None
+        return (*lines, None, None) if lines else None
     if _match(_STAFF, s):
-        return (*_staff_count(ask._Facts(user, include_private)), None)  # noqa: SLF001
+        return (*_staff_count(ask._Facts(user, include_private)), None, None)  # noqa: SLF001
     m = _match(_COUNT, s)
     if m:
-        return (*_count(ask._Facts(user, include_private), m.group("day"), m.group("what")), None)  # noqa: SLF001
+        return (*_count(ask._Facts(user, include_private), m.group("day"), m.group("what")), None, None)  # noqa: SLF001
     m = _match(_NEXT, s)
     if m:
-        return _next(ask._Facts(user, include_private), m.group("what") or "")  # noqa: SLF001
+        return (*_next(ask._Facts(user, include_private), m.group("what") or ""), None)  # noqa: SLF001
     if _match(_FREE_NOW, s):
         lines = _free_now(ask._Facts(user, include_private))  # noqa: SLF001
-        return (*lines, None) if lines else None
+        return (*lines, None, None) if lines else None
     m = _match(_FREE_DAY, s)
     if m:
-        return (*_free_day(ask._Facts(user, include_private), m.group("day")), None)  # noqa: SLF001
+        return (*_free_day(ask._Facts(user, include_private), m.group("day")), None, None)  # noqa: SLF001
     return None
 
 
@@ -513,19 +529,25 @@ def answer(user, said: str, include_private: bool = True) -> dict | None:
         return None
     if not found:
         return None
-    en, hi, focus = found
+    en, hi, focus, tip = found
     # A day's meetings read out with two at once: said, and a move of one offered (10 Dec 2026: "dono 10 baje hain" was
     # left at that). The offer opens the clash question, so his "haan" next moves it (core/lanes.py _clash_answer).
     offer = _clash_offer_for(user, said, include_private)
     if offer:
         en, hi = en + offer[0], hi + offer[1]
+    elif tip:
+        # No clash to ask about: free time and what fits in it, and the one thing that needs him (11 Dec 2026, his ask).
+        # A clash question is never followed by more words, so his "haan" next still answers it.
+        en, hi = f"{en} {tip.en}", f"{hi} {tip.hi}"
     draft = _draft(user, said, en, hi)
-    from . import act  # noqa: PLC0415 — act builds on this module's neighbours
+    from . import act, suggest  # noqa: PLC0415 — act builds on this module's neighbours
 
     try:
         act.record_exchange(user, said, en, hi)  # the thread knows what was just asked and said
         if focus:
             act.set_focus(user, focus["id"], focus["scope"], focus["title"])  # "isko 11 baje kar do" next means it
+        if tip and not offer:
+            suggest.remember(user, tip)
     except Exception:  # noqa: BLE001 — the answer stands even when the bookkeeping fails
         log.exception("quick answer could not be recorded")
     log.info("quick answer (%s): %r", shape_of(said), draft["speak_text"][:100])

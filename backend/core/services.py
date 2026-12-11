@@ -883,9 +883,15 @@ def moment_label(at: datetime) -> str:
 
 
 def moment_label_hi(at: datetime) -> str:
+    """"4 बजे", "कल साढ़े 10 बजे", "10 बजकर 18 मिनट पर": the moment as it is said before "फिर बताऊँगा" or "याद दिला
+    दूँगा" (11 Dec 2026, his ask: "dus baj ke athara minute", never "10:18 बजे" read out as "das athara baje"). A time
+    with minutes takes "पर" the way people say it; "4 बजे" needs nothing."""
     local = tu.to_local(at)
     day = tu.fmt_day_hi(local.date())
-    return tu.fmt_time_hi(local) if day == "आज" else f"{day} {tu.fmt_time_hi(local)}"
+    said = tu.fmt_time_hi(local)
+    if said.endswith("मिनट"):
+        said += " पर"
+    return said if day == "आज" else f"{day} {said}"
 
 
 def snooze_reminder(user: User, key: str, until: datetime) -> None:
