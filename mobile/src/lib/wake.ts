@@ -97,6 +97,8 @@ type Native = {
   pause: () => void;
   resume: () => void;
   consumePendingWake: () => boolean;
+  /** How the last wake came: 'tap' (the floating button, the Talk button) or 'word' ("Hey JARVIS"). From APK 2.15.0. */
+  lastWakeKind?: () => string;
   consumePendingOpen?: () => string | null;
   consumePendingShare?: () => string | null;
   noteEmptyWake?: () => void;
@@ -131,10 +133,13 @@ type Native = {
   liveAck?: (language: string) => void;
   liveInterrupt?: () => void;
   liveStatus?: () => string;
+  // the chat's type box rides with the keyboard (2.15.0 and later)
+  keyboardFollow?: (on: boolean) => boolean;
   addListener: ((event: 'wake' | 'push' | 'barge', listener: () => void) => { remove: () => void }) &
     ((event: 'tts', listener: (e: TtsEvent) => void) => { remove: () => void }) &
     ((event: 'walkie', listener: (e: WalkieEvent) => void) => { remove: () => void }) &
-    ((event: 'live', listener: (e: LiveEvent) => void) => { remove: () => void });
+    ((event: 'live', listener: (e: LiveEvent) => void) => { remove: () => void }) &
+    ((event: 'keyboard', listener: (e: { height: number; duration: number }) => void) => { remove: () => void });
 };
 
 /** What the native live line needs to open (from /assistant/live/session/, see src/lib/liveVoice.ts). */
@@ -294,6 +299,17 @@ export function wakeConsumeShare(): SharedIn | null {
 }
 
 /** Woken by "Hey JARVIS", greeted, and nothing was said: counted, so Settings can show how often that happens. */
+/** How the last wake came: 'tap' (the floating button or the notification's Talk button: he meant it, never a false
+ *  wake), 'word' ("Hey JARVIS": the room can set it off), or '' on an older app that cannot tell. */
+export function wakeKind(): 'tap' | 'word' | '' {
+  try {
+    const kind = native?.lastWakeKind?.();
+    return kind === 'tap' || kind === 'word' ? kind : '';
+  } catch {
+    return '';
+  }
+}
+
 export function wakeNoteEmpty() {
   try {
     native?.noteEmptyWake?.();
@@ -338,6 +354,29 @@ export function onBarge(listener: () => void): () => void {
   if (!native) return () => undefined;
   try {
     const sub = native.addListener('barge', listener);
+    return () => sub.remove();
+  } catch {
+    return () => undefined;
+  }
+}
+
+/** The chat's type box rides with the keyboard (11 Dec 2026): while on, the window does not slide by itself, and
+ *  onKeyboard tells, when the keyboard starts to move, its final height (dp, above the navigation bar) and how long
+ *  the move takes. False on an app whose native part does not have it yet: Android's own slide stays. */
+export function keyboardFollow(on: boolean): boolean {
+  if (!native?.keyboardFollow) return false;
+  try {
+    native.keyboardFollow(on);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function onKeyboard(listener: (e: { height: number; duration: number }) => void): () => void {
+  if (!native) return () => undefined;
+  try {
+    const sub = native.addListener('keyboard', listener);
     return () => sub.remove();
   } catch {
     return () => undefined;

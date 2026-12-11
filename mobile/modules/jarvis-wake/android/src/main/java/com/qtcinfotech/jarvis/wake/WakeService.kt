@@ -1,6 +1,7 @@
 package com.qtcinfotech.jarvis.wake
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -110,7 +111,10 @@ class WakeService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_TALK) {
-            // The notification's "Talk to JARVIS" (the lock screen too) or the floating button: the same as "Hey JARVIS".
+            // The notification's "Talk to JARVIS" (the lock screen too) or the floating button: the same as "Hey JARVIS",
+            // but a tap: he meant it.
+            WakeBus.wakeKind = "tap"
+            WakeBus.notePresent(this)
             if (!WakeBus.running) WakeService.start(this)  // the service had died: come up properly first
             Handler(Looper.getMainLooper()).postDelayed({ onWakeWord() }, if (WakeBus.running) 0L else 600L)
             return START_STICKY
@@ -523,6 +527,7 @@ class WakeService : Service() {
                             phrase, score, was, run, envelope, gain))
                         WakeBus.countWake(this)
                         WakeBus.notePresent(this)  // he called: he is here
+                        WakeBus.wakeKind = "word"
                         onWakeWord()
                     }
                 }
@@ -605,7 +610,7 @@ class WakeService : Service() {
         // Xiaomi (MIUI) silently aborts pop-ups from the background unless its own switch is on.
         // If the app is still not in front after a moment: answer by voice and offer one tap to continue.
         Handler(Looper.getMainLooper()).postDelayed({
-            if (!WakeBus.appInForeground && WakeBus.pendingWake) {
+            if (!appInFront() && WakeBus.pendingWake) {
                 Log.w(TAG, "App did not come to the front (MIUI background pop-up blocked?)")
                 val address = WakeBus.prefs(this).getString(WakeBus.KEY_ADDRESS, "Sir") ?: "Sir"
                 val sir = WakeBus.prefs(this).getString(WakeBus.KEY_ADDRESS_HI, address) ?: address
@@ -637,18 +642,37 @@ class WakeService : Service() {
      *  heard, the answer and any card. If the phone keeps the app from coming up (MIUI's pop-up switch), the
      *  conversation runs by voice right here instead, like "Hey JARVIS". */
     private fun onBubbleTap() {
+        WakeBus.wakeKind = "tap"
+        WakeBus.notePresent(this)  // he tapped: he is here
         if (!openApp()) {
             WakeBus.pendingWake = false
             onWakeWord()
             return
         }
+        // Only when the phone really kept the app from coming up does the conversation run by voice here instead.
+        // "Came up" is read from Android too: on a start from closed, the app's own word comes only once its code has
+        // loaded, and a voice conversation started here meanwhile ran against the app's own (11 Dec 2026).
         Handler(Looper.getMainLooper()).postDelayed({
-            if (!WakeBus.appInForeground && WakeBus.pendingWake) {
+            if (!appInFront() && WakeBus.pendingWake) {
                 Log.w(TAG, "App did not come to the front from the floating button: talking by voice instead")
                 WakeBus.pendingWake = false
                 onWakeWord()
             }
-        }, 1500)
+        }, 2000)
+    }
+
+    /** The JARVIS screen is in front: the app says so (WakeBus.appInForeground) or, while it is still starting and
+     *  cannot say so yet, Android does: this process holds the top activity. (The service and the floating button
+     *  alone never rank as "foreground" here; they are a foreground service and an overlay.) */
+    private fun appInFront(): Boolean {
+        if (WakeBus.appInForeground) return true
+        return try {
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /**

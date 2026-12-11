@@ -283,10 +283,16 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
     }
 
     // ------------------------------------------------------------------ the count-only offer (his rule, 26 Nov 2026)
+    /** A plain yes or no only, the app's own rule (src/lib/conversation.tsx offerAnswer): a few words, all of one kind;
+     *  a no needs a word that makes it a no ("nahi", "baad mein", "rehne do", "not now"), so a stray "me" or "na" from
+     *  the room never puts everything off (11 Dec 2026, his report: "dus baje … fir bataunga" again and again), and
+     *  "nahi nahi, batao" is not a no. Anything else is a sentence of its own. */
     private fun yesOrNo(said: String): Boolean? {
-        val s = said.lowercase()
-        if (NO.containsMatchIn(s)) return false
-        if (YES.containsMatchIn(s)) return true
+        val words = said.lowercase().replace(Regex("[.,!?।]"), " ").split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 5) return null
+        val joined = words.joinToString(" ")
+        if (words.all { it in NO_WORDS } && (words.any { it in NO_CORE } || joined == "not now" || joined == "na na" || joined == "ना ना")) return false
+        if (words.all { it in YES_WORDS } && words.any { it !in FILLER }) return true
         return null
     }
 
@@ -370,9 +376,16 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
         private const val TAG = "JarvisWake"
         /** Questions answered with free words (core/promises.py), not a yes or a no. */
         private val FREE_ANSWERS = setOf("promise", "unseen", "reassign")
-        /** A yes or a no to the count-only offer (Hinglish, English, Hindi); anything else is a sentence of its own. */
-        private val YES = Regex("^\\W*(haan|han|ha|haanji|hanji|ji|yes|yeah|ok|okay|sure|batao|bataiye|bata do|bolo|boliye|sunao|sunaiye|padho|padhiye|theek hai|thik hai|हाँ|हां|जी|बताओ|बताइए|बता दो|बोलो|सुनाओ|सुनाइए|पढ़ो|ठीक है)\\b")
-        private val NO = Regex("^\\W*(nahi|nhi|nahin|no|nope|not now|baad mein|baad me|rehne do|rahne do|chhodo|chhod do|abhi nahi|नहीं|नही|बाद में|रहने दो|छोड़ो|अभी नहीं)\\b")
+        /** The words of a yes or a no to the count-only offer (Hinglish, English, Hindi), the app's own lists. */
+        private val YES_WORDS = setOf("haan", "han", "ha", "haanji", "hanji", "ji", "yes", "yeah", "ok", "okay", "sure", "batao", "bataiye", "bata",
+            "do", "bolo", "boliye", "sunao", "sunaiye", "suna", "padho", "padhiye", "padh", "theek", "thik", "hai", "sir", "please",
+            "हाँ", "हां", "जी", "बताओ", "बताइए", "बता", "दो", "बोलो", "बोलिए", "सुनाओ", "सुनाइए", "सुना", "पढ़ो", "पढ़िए", "ठीक", "है", "सर")
+        private val NO_WORDS = setOf("nahi", "nahin", "nhi", "na", "no", "nope", "not", "now", "abhi", "baad", "mein", "me", "rehne", "rahne", "do",
+            "chhodo", "chhod", "chodo", "mat", "ji", "sir", "later", "नहीं", "नही", "ना", "बाद", "में", "रहने", "दो", "छोड़ो", "अभी", "मत", "जी", "सर")
+        /** The words that make it a no; the others only ride along with one of these. */
+        private val NO_CORE = setOf("nahi", "nahin", "nhi", "no", "nope", "later", "baad", "rehne", "rahne", "chhodo", "chhod", "chodo",
+            "नहीं", "नही", "बाद", "रहने", "छोड़ो")
+        private val FILLER = setOf("ji", "sir", "do", "hai", "जी", "सर", "दो", "है")
         /** Drafts that become a card waiting for a yes (src/lib/drafts.ts CONFIRMABLE). */
         private val CONFIRMABLE = setOf("private_task", "md_request", "delegation", "team_delegation", "pa_task", "pa_meeting",
             "pa_self_task", "mg_task", "person_task", "person_meeting", "own_task",

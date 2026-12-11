@@ -7,6 +7,10 @@ import android.content.SharedPreferences
 object WakeBus {
     @Volatile var listener: (() -> Unit)? = null
     @Volatile var pendingWake = false
+    /** How the last wake came: "tap" (the floating button, the notification's Talk button: he meant it) or "word"
+     *  ("Hey JARVIS": the room can set it off). After a tap a lone "hello" / "haan" is answered, never taken for a false
+     *  wake and closed quietly (11 Dec 2026, his report: "I say hello, it stops, says Tap and speak"). */
+    @Volatile var wakeKind = "word"
     /** Told whenever the app comes to the front or goes behind, or a voice-only conversation starts or ends (the
      *  floating button shows and hides on these). */
     @Volatile var stateListener: (() -> Unit)? = null

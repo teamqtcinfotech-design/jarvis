@@ -37,7 +37,7 @@ import { onSpeakingChange, say, setSpeechQuiet, stopSpeaking, type SpeakLang, re
 import type { AlertAnswer, AskAnswer, AskedNow, ContactItem, DataView, Draft, DraftAction, StaffOption } from './types';
 import { SILENCE_CODES, useVoiceCapture } from './voice';
 import { useDictation } from './dictation';
-import { onBarge, onWake, pushToken, wakeConsumePending, wakeNoteEmpty, wakePause, wakeResume, wakeSetListening, wakeStart, wakeStatus, wakeSupported } from './wake';
+import { onBarge, onWake, pushToken, wakeConsumePending, wakeKind, wakeNoteEmpty, wakePause, wakeResume, wakeSetListening, wakeStart, wakeStatus, wakeSupported } from './wake';
 
 export interface Msg {
   id: string;
@@ -140,10 +140,15 @@ const REST_AFTER_ROUNDS = 3;
 const FILLER = new Set(['ok', 'okay', 'k', 'haan', 'ha', 'han', 'hmm', 'hm', 'mm', 'yes', 'no', 'nah', 'hello', 'hi', 'hey', 'achha', 'accha',
   'acha', 'theek', 'thik', 'hai', 'ji', 'kya', 'what', 'oh', 'ah', 'um', 'uh', 'yeah', 'yep', 'huh', 'so', 'ठीक', 'हाँ', 'हां', 'जी',
   'अच्छा', 'क्या', 'हैं', 'है', 'नहीं']);
+const fillerWords = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, ' ').split(/\s+/).filter(Boolean);
 const isFiller = (text: string) => {
-  const words = text.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, ' ').split(/\s+/).filter(Boolean);
+  const words = fillerWords(text);
   return words.length > 0 && words.length <= 2 && words.every((w) => FILLER.has(w));
 };
+/** "Hello", "hi", "hey": he is greeting JARVIS back, never a sound from the room (11 Dec 2026, his report: after the
+ *  floating button "I say hello, it stops, says Tap and speak"). */
+const GREETING_WORDS = new Set(['hello', 'helo', 'hi', 'hii', 'hey', 'हेलो', 'हैलो', 'हाय']);
+const isGreeting = (text: string) => fillerWords(text).some((w) => GREETING_WORDS.has(w));
 
 let seq = 0;
 const newId = () => `m${Date.now()}-${seq++}`;
@@ -198,10 +203,15 @@ const OFFER_YES = new Set(['haan', 'han', 'ha', 'haanji', 'hanji', 'ji', 'yes', 
 const OFFER_NO = new Set(['nahi', 'nahin', 'nhi', 'na', 'no', 'nope', 'not', 'now', 'abhi', 'baad', 'mein', 'me', 'rehne', 'rahne', 'do',
   'chhodo', 'chhod', 'chodo', 'mat', 'ji', 'sir', 'later', 'नहीं', 'नही', 'ना', 'बाद', 'में', 'रहने', 'दो', 'छोड़ो', 'अभी', 'मत', 'जी', 'सर']);
 const OFFER_FILLER = new Set(['ji', 'sir', 'do', 'hai', 'जी', 'सर', 'दो', 'है']);
+// The words that MAKE it a no (11 Dec 2026, his report: "dus baje … fir bataunga" again and again): a stray word from
+// the room ("me", "na", "now", "abhi", "mat") only rides along with one of these, never counts as a no by itself.
+const OFFER_NO_CORE = new Set(['nahi', 'nahin', 'nhi', 'no', 'nope', 'later', 'baad', 'rehne', 'rahne', 'chhodo', 'chhod', 'chodo',
+  'नहीं', 'नही', 'बाद', 'रहने', 'छोड़ो']);
 function offerAnswer(text: string): 'yes' | 'no' | null {
   const words = text.toLowerCase().replace(/[.,!?।]/g, ' ').split(/\s+/).filter(Boolean);
   if (!words.length || words.length > 5) return null;
-  if (words.every((w) => OFFER_NO.has(w)) && words.some((w) => !OFFER_FILLER.has(w))) return 'no';
+  const clearNo = words.some((w) => OFFER_NO_CORE.has(w)) || /^(?:not now|na na|ना ना)$/.test(words.join(' '));
+  if (words.every((w) => OFFER_NO.has(w)) && clearNo) return 'no';
   if (words.every((w) => OFFER_YES.has(w)) && words.some((w) => !OFFER_FILLER.has(w))) return 'yes';
   return null;
 }
@@ -379,6 +389,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const offerRef = useRef<HeldOffer | null>(null); // "shall I read them?" is waiting for an answer
   const presentedOffer = useRef(0);
   const wokeAtRef = useRef(0);
+  /** The last wake was a tap (the floating button, the Talk button): he meant it, it is never a false wake. */
+  const wokeByTapRef = useRef(false);
   const calledRef = useRef(false); // he has just called JARVIS ("Ji Sir?") and has not said anything yet
   const longNextRef = useRef(false); // he said "lamba message hai": the next listening keeps going until "bas"
   // JARVIS just spoke an alert and asked its question ("Accept it?", "Done, or later?"): the next words answer it.
@@ -841,9 +853,17 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       greet();
       return;
     }
-    // Just called, and all that followed was a stray word from the room ("okay", "haan"): the wake was false.
-    // Close quietly instead of answering it.
+    // Just called, and all that followed was one or two small words. A greeting back ("hello") or a call he made by
+    // tapping (the floating button, the Talk button) is him: JARVIS answers and keeps listening for what he wants
+    // (11 Dec 2026, his report: "I say hello, it stops, says Tap and speak"). Only after "Hey JARVIS", which the
+    // room can set off, is a stray "okay" / "haan" a false wake, closed quietly.
     if (calledRef.current && !questionRef.current && isFiller(text)) {
+      if (wokeByTapRef.current || isGreeting(text)) {
+        push('user', text);
+        const t = twin(`Yes ${address}, tell me.`, isMD ? `जी ${addressHi}, बताइए।` : 'जी, बताइए।');
+        reply(t.fallback, t.lang === 'hi' ? t.text : undefined, t.lang, true);
+        return; // still called: he has not said what he wants yet, so the quiet rounds then rest as after the greeting
+      }
       calledRef.current = false;
       expectingRef.current = false;
       wakeNoteEmpty();
@@ -957,7 +977,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
           silenceRef.current = 0;
           expectingRef.current = false;
           calledRef.current = false;
-          wakeNoteEmpty();
+          if (!wokeByTapRef.current) wakeNoteEmpty(); // a tap with nothing said is not a false "Hey JARVIS"
         }
         return;
       }
@@ -2445,6 +2465,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     if (!wakeSupported) return;
     const fire = () => {
       wokeAtRef.current = Date.now();
+      wokeByTapRef.current = wakeKind() === 'tap';
       fns.current.wake();
     };
     const off = onWake(fire);

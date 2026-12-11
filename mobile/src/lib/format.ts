@@ -55,15 +55,18 @@ export function dayLabelHi(dateStr: string): string {
   return `${DAYS_HI[date.getDay()]} ${date.getDate()} ${MONTHS_HI[date.getMonth()]}`;
 }
 
-/** The Hindi twin of timeLabel, as people say it: '4 बजे', 'साढ़े 4 बजे', '4:15 बजे'. */
+/** The Hindi twin of timeLabel, as people say it (his rule, 10 Dec 2026, the same as the server's fmt_time_hi):
+ *  '4 बजे', 'सवा 4 बजे', 'साढ़े 4 बजे', 'डेढ़ बजे', 'ढाई बजे', 'पौने 5 बजे', '4 बजकर 25 मिनट'. */
 export function timeLabelHi(hhmm: string | null | undefined): string {
   if (!hhmm) return '';
   const [h, m] = hhmm.split(':').map(Number);
   if (Number.isNaN(h)) return hhmm;
   const hour = h % 12 || 12;
   if (!m) return `${hour} बजे`;
-  if (m === 30) return `साढ़े ${hour} बजे`;
-  return `${hour}:${String(m).padStart(2, '0')} बजे`;
+  if (m === 15) return `सवा ${hour} बजे`;
+  if (m === 30) return hour === 1 ? 'डेढ़ बजे' : hour === 2 ? 'ढाई बजे' : `साढ़े ${hour} बजे`;
+  if (m === 45) return `पौने ${(hour % 12) + 1} बजे`;
+  return `${hour} बजकर ${m} मिनट`;
 }
 
 export function greeting(): string {

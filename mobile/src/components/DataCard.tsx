@@ -14,7 +14,7 @@ import { useLayout } from '@/lib/layout';
 import { addressOf } from '@/lib/names';
 import { useSession } from '@/lib/session';
 import { say } from '@/lib/speech';
-import { colors, priorityColor, radius, shadow, tone } from '@/lib/theme';
+import { colors, glass, priorityColor, radius, tone } from '@/lib/theme';
 import type { DataView, TaskItem, ViewRow, ViewTimelineItem } from '@/lib/types';
 import { useDashboard } from '@/lib/useDashboard';
 
@@ -529,7 +529,7 @@ export function DataCard({ view, extraText, onRemove, compact, fit }: DataCardPr
 }
 
 const s = StyleSheet.create({
-  card: { backgroundColor: colors.surface, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.line, padding: 16, marginBottom: 14, ...shadow },
+  card: { backgroundColor: glass.fill, borderRadius: 22, borderWidth: 1, borderColor: glass.edge, padding: 16, marginBottom: 14, boxShadow: glass.shadow },
   cardFit: { flex: 1, minHeight: 0, padding: 14, marginBottom: 0 },
   fitBody: { flex: 1, minHeight: 0, marginTop: 2 },
   headBtn: { width: 38, height: 38, borderRadius: 19, alignItems: 'center', justifyContent: 'center', marginLeft: 6, backgroundColor: colors.surfaceAlt },

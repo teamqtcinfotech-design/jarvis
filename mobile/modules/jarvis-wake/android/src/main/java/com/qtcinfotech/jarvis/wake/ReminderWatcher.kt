@@ -352,7 +352,6 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         }
         val lines = ArrayList<String>()
         val speakable = ArrayList<Item>()
-        var ask: Item? = null  // the one item whose question JARVIS asks aloud, then listens for the answer
         for (item in items) {
             val generic = if (DEVANAGARI.containsMatchIn(item.spoken)) "$addressHi, आपका एक प्राइवेट रिमाइंडर है।"
                           else "$address, you have a private reminder."
@@ -366,9 +365,6 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
                 speakable.add(if (line == item.spoken) item else Item(item.key, item.reminderKey, item.alertId, item.title, line,
                     item.isPrivate, item.urgent, null, item.ring, item.quiet, item.seenLabel, item.priority, item.kind))
             }
-            // A question is asked only when it is him for sure (unlocked), one at a time, and never for a
-            // private item spoken as "a private reminder".
-            if (unlocked && ask == null && item.question != null && line == item.spoken) ask = item
         }
         if (lines.isEmpty()) return emptyList()
         val listener = onAsk
@@ -380,15 +376,10 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
             speakThen(line) { listener(offerAbout(speakable, line)) }
             return emptyList()
         }
-        var text = if (lines.size == 1) lines[0] else combined(lines, address, addressHi)
-        val asked = ask
-        if (asked != null && lines.size == 1) {
-            val q = asked.question!!
-            val hindi = DEVANAGARI.containsMatchIn(text)
-            val question = if (hindi) q.optString("hi") else q.optString("en")
-            if (question.isNotBlank()) text = "$text $question"
-        }
-        speak(text)
+        // No conversation possible here (the phone locked and "speak when locked" on, or no voice line on this phone):
+        // still only the count, never the details (his rule, 10 Dec 2026: "don't let anything speak detail, just say a
+        // reminder"; the old one-sentence read-out spoke his staff's pending tasks aloud). The rest is in the app.
+        speak(countLine(speakable, address, addressHi, back, ask = false))
         return emptyList()
     }
 
@@ -406,8 +397,9 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         return System.currentTimeMillis() - since > timeout + 15_000
     }
 
-    /** "Sir, ek reminder hai. Kya main bataun?" / "Sir, while you were away: 2 reminders and 1 message came. Shall I tell you?" */
-    private fun countLine(items: List<Item>, address: String, addressHi: String, back: Boolean): String {
+    /** "Sir, ek reminder hai. Kya main bataun?" / "Sir, while you were away: 2 reminders and 1 message came. Shall I tell you?"
+     *  With [ask] false (nobody can answer by voice): "Sir, ek reminder hai. JARVIS में देख लीजिए।" — the count, no details. */
+    private fun countLine(items: List<Item>, address: String, addressHi: String, back: Boolean, ask: Boolean = true): String {
         val hindi = prefs.getString(WakeBus.KEY_REPLY_LANG, "") == "hi" || items.any { DEVANAGARI.containsMatchIn(it.spoken) }
         val order = listOf("reminder", "message", "approval", "request", "task", "update")
         val counts = items.groupingBy { if (it.kind in order) it.kind else "update" }.eachCount()
@@ -423,12 +415,14 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         }
         val joined = if (hindi) parts.joinToString(" और ") else (if (parts.size > 1) parts.dropLast(1).joinToString(", ") + " and " + parts.last() else parts[0])
         val also = if (urgent && items.size > 1) (if (hindi) ", एक ज़रूरी भी" else ", one of them urgent") else ""
+        val tailHi = if (ask) "क्या मैं बताऊँ?" else "JARVIS में देख लीजिए।"
+        val tailEn = if (ask) "Shall I tell you?" else "It's in JARVIS."
         return if (hindi) {
-            if (back) "$addressHi, जब आप दूर थे: $joined$also आए हैं। क्या मैं बताऊँ?"
-            else "$addressHi, $joined$also ${if (items.size == 1) "है" else "हैं"}। क्या मैं बताऊँ?"
+            if (back) "$addressHi, जब आप दूर थे: $joined$also आए हैं। $tailHi"
+            else "$addressHi, $joined$also ${if (items.size == 1) "है" else "हैं"}। $tailHi"
         } else {
-            if (back) "$address, while you were away: $joined$also came. Shall I tell you?"
-            else "$address, $joined$also. Shall I tell you?"
+            if (back) "$address, while you were away: $joined$also came. $tailEn"
+            else "$address, $joined$also. $tailEn"
         }
     }
 
@@ -447,25 +441,6 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         if (text.isBlank() || WakeBus.appInForeground) return
         val lang = if (DEVANAGARI.containsMatchIn(text)) "hi-IN" else (prefs.getString(WakeBus.KEY_VOICE_ACCENT, "hi-IN") ?: "hi-IN")
         TtsEngine.speakThen(TtsEngine.Request("bg-" + System.nanoTime(), text, null, lang, 0.95f)) { onDone() }
-    }
-
-    /** "Sir, 3 things. Your meeting starts in 15 minutes. Mansi has completed: Book flights. …" (or the Hindi twin). */
-    private fun combined(lines: List<String>, address: String, addressHi: String): String {
-        val hindi = lines.any { DEVANAGARI.containsMatchIn(it) }
-        val parts = lines.map { raw ->
-            var s = raw.trim()
-            val low = s.lowercase(Locale.ROOT)
-            for (a in listOf(address, addressHi)) {
-                val al = a.lowercase(Locale.ROOT)
-                if (al.isNotEmpty() && (low.startsWith("$al, ") || low.startsWith("$al "))) {
-                    s = s.substring(a.length + 1).trim()
-                    break
-                }
-            }
-            if (!s.endsWith(".") && !s.endsWith("!") && !s.endsWith("?") && !s.endsWith("।")) s + (if (hindi) "।" else ".") else s
-        }
-        return if (hindi) "$addressHi, ${lines.size} बातें। " + parts.joinToString(" ")
-               else "$address, ${lines.size} things. " + parts.joinToString(" ")
     }
 
     private fun speak(text: String) {

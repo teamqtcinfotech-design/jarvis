@@ -6,22 +6,24 @@ import { Appearance } from 'react-native';
 
 export const isDark = Appearance.getColorScheme() === 'dark';
 
+// 11 Dec 2026 (his ask: "the colour scheme … not looking good … modern, a little glassmorphism"): the warm beige gave
+// way to cool, clean neutrals (slate), the same deep teal; cards and the bar are frosted glass over soft colour.
 const LIGHT = {
-  bg: '#F8F6F1',
+  bg: '#F3F6F8',
   surface: '#FFFFFF',
-  surfaceAlt: '#F1EEE7',
-  ink: '#141A2A', // primary: buttons, headings
+  surfaceAlt: '#EEF2F5',
+  ink: '#0F172A', // primary: buttons, headings
   onInk: '#FFFFFF', // text on an ink button
-  inkSoft: '#3B4256',
-  text: '#1C2233',
-  muted: '#6B7284',
-  faint: '#9AA0B0',
-  line: '#E6E2D9',
+  inkSoft: '#334155',
+  text: '#1E293B',
+  muted: '#64748B',
+  faint: '#94A3B8',
+  line: '#E2E8F0',
   // The accent (kept under its old name too, so every screen picks it up): deep teal.
   gold: '#0F8A7E',
-  goldSoft: '#E3F3F0',
+  goldSoft: '#E1F4F1',
   accent: '#0F8A7E',
-  accentSoft: '#E3F3F0',
+  accentSoft: '#E1F4F1',
   accentDeep: '#0B6B62',
   accentGlow: '#5FC9BC',
   success: '#1F7A4D',
@@ -66,6 +68,15 @@ const DARK: typeof LIGHT = {
 };
 
 export const colors = isDark ? DARK : LIGHT;
+
+/** Frosted glass (11 Dec 2026): a see-through white with a bright edge and a soft, wide shadow, over soft colour. */
+export const glass = {
+  fill: isDark ? 'rgba(18,26,46,0.72)' : 'rgba(255,255,255,0.72)',
+  fillStrong: isDark ? 'rgba(18,26,46,0.9)' : 'rgba(255,255,255,0.9)',
+  edge: isDark ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.95)',
+  shadow: isDark ? '0px 8px 24px rgba(0,0,0,0.35)' : '0px 8px 24px rgba(15,23,42,0.07)',
+  shadowLift: isDark ? '0px 12px 32px rgba(0,0,0,0.45)' : '0px 12px 32px rgba(15,23,42,0.12)',
+};
 
 /** Gradients used by the orb and the hero cards. */
 export const gradients = {

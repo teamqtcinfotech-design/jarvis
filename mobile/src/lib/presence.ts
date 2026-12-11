@@ -158,11 +158,12 @@ export function usePresence(inputs: PresenceInputs) {
   };
 }
 
+// Plain words (his ask, 10 Dec 2026): what JARVIS will do right now, the way a child would say it.
 export const presenceLabel: Record<PresenceState, { title: string; detail: string }> = {
-  present: { title: 'With you', detail: 'Alerts will be spoken' },
-  idle: { title: 'Nearby', detail: 'Shown and buzzed, said once you touch or speak' },
-  away: { title: 'Away', detail: 'Holding alerts until you return' },
-  facedown: { title: 'Face down', detail: 'Silent — urgent alerts vibrate only' },
-  meeting: { title: 'In a meeting', detail: 'Silent — urgent alerts vibrate only' },
-  quiet: { title: 'Quiet hours', detail: 'Only urgent alerts, silently' },
+  present: { title: 'Ready', detail: 'Off · JARVIS speaks reminders' },
+  idle: { title: 'Ready', detail: 'Off · shows and buzzes till you touch or speak' },
+  away: { title: 'Away', detail: 'Off · saving reminders till you are back' },
+  facedown: { title: 'Face down · silent', detail: 'Phone is face down · buzz only' },
+  meeting: { title: 'In a meeting · silent', detail: 'Silent · reminders only buzz' },
+  quiet: { title: 'Quiet hours', detail: 'Off · quiet hours are on, buzz only' },
 };

@@ -34,6 +34,9 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     private var patient = true
     /** He has said something real in this conversation. Until then a quiet room ends it silently (a false wake). */
     private var heardAnything = false
+    /** This conversation began with a tap (the floating button, the Talk button), not "Hey JARVIS": he meant it, so a
+     *  small word after the greeting is answered, never taken for a false wake. */
+    private var byTap = false
     /** Changes every time listening starts or ends, so a late safety timer knows it is out of date. */
     private var listenRound = 0
     /** He talked over the reply (the service stopped the voice): listen when it ends, whatever the reply was. */
@@ -57,6 +60,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         retries = 0
         patient = true
         heardAnything = false
+        byTap = WakeBus.wakeKind == "tap"
         overlay.show("…", "thinking")
         main.post {
             ensureRecognizer()
@@ -76,6 +80,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         retries = 0
         patient = true
         heardAnything = true  // a quiet room after a question is "no answer", not a false wake
+        byTap = false
         overlay.show(about.optString("question").ifEmpty { "…" }, "listening")
         main.post {
             ensureRecognizer()
@@ -92,6 +97,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         retries = 0
         patient = true
         heardAnything = false  // a stray sound that stopped the voice, then quiet: close without a word
+        byTap = false
         overlay.show("…", "listening")
         main.post {
             ensureRecognizer()
@@ -288,8 +294,14 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
                 speakThen(if (isMd) "जी $addressHi?" else "जी?", "Ji $address?", "hi-IN") { listen() }
                 return
             }
-            // A stray word from the room right after a wake ("okay", "haan", "hmm") is not an instruction: the
-            // wake was most likely false. Close quietly rather than answer it.
+            // One or two small words right after the greeting. A greeting back ("hello") or a call he made by tapping
+            // is him: answer and keep listening for what he wants (11 Dec 2026, his report: "I say hello, it stops").
+            // Only after "Hey JARVIS", which the room can set off, is a stray "okay" / "haan" a false wake.
+            if (!heardAnything && isFiller(text) && (byTap || isGreeting(text))) {
+                patient = true
+                sayOwn("Yes $address, tell me.", if (isMd) "जी $addressHi, बताइए।" else "जी, बताइए।") { listen() }
+                return
+            }
             if (!heardAnything && isFiller(text)) {
                 Log.i(TAG, "only a stray word after the wake; closing quietly")
                 WakeBus.countEmptyWake(context)
@@ -331,7 +343,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
             !patient -> end()
             // Woken, greeted, and nothing said: most likely a false wake. Two quiet rounds, then close without a word.
             !heardAnything -> if (silenceRounds < 2) listen() else {
-                WakeBus.countEmptyWake(context)
+                if (!byTap) WakeBus.countEmptyWake(context)  // a tap with nothing said is not a false "Hey JARVIS"
                 end()
             }
             silenceRounds < 2 -> listen()
@@ -346,6 +358,10 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         return words.isNotEmpty() && words.size <= 2 && words.all { it in FILLER }
     }
 
+    /** "Hello", "hi", "hey": he is greeting JARVIS back, never a sound from the room. */
+    private fun isGreeting(text: String): Boolean =
+        text.lowercase().replace(Regex("[^\\p{L}\\p{N} ]"), " ").split(Regex("\\s+")).any { it in GREETINGS }
+
     companion object {
         private const val TAG = "JarvisWake"
         private const val LISTEN_TIMEOUT_MS = 15_000L   // nothing heard and no word from the speech service
@@ -356,6 +372,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         private val FILLER = setOf("ok", "okay", "k", "haan", "ha", "han", "hmm", "hm", "mm", "yes", "no", "nah", "hello", "hi", "hey",
             "achha", "accha", "acha", "theek", "thik", "hai", "ji", "kya", "what", "oh", "ah", "um", "uh", "yeah", "yep", "huh", "so",
             "ok ok", "ठीक", "हाँ", "हां", "जी", "अच्छा", "क्या", "हैं", "है", "नहीं")
+        private val GREETINGS = setOf("hello", "helo", "hi", "hii", "hey", "हेलो", "हैलो", "हाय")
         /** The wake phrase as the phone's speech recogniser tends to write it, at the start of what was heard: every
          *  word the phone can listen for (Hey JARVIS, Hey Billy, Hey Honey, OK Boss, Alfred, Computer, Hey Luna). */
         private val WAKE_PHRASE = Regex(

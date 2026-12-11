@@ -24,6 +24,7 @@ import { useSession } from '@/lib/session';
 import { colors, fonts, radius } from '@/lib/theme';
 import { useDashboard } from '@/lib/useDashboard';
 import { joinText } from '@/lib/voice';
+import { keyboardFollow, onKeyboard } from '@/lib/wake';
 
 import { DataCard } from './DataCard';
 import { DraftCard } from './DraftCard';
@@ -44,12 +45,15 @@ function ArrivedStrip() {
     engine.setAllGroup(chipOf(last));
     engine.setAllVisible(true);
   };
+  // One dark button, in words a child can read (11 Dec 2026): what came, and "Show". JARVIS never reads it out
+  // over the talk; it waits here until he taps it or the talk ends.
   return (
-    <Pressable onPress={open} style={s.arrived} accessibilityLabel="Open what just came">
-      <Icon name="notifications-outline" size={14} color={colors.accent} />
-      <Txt variant="caption" numberOfLines={1} style={{ color: colors.accent, marginLeft: 6, flex: 1 }}>
-        {items.length === 1 ? `${label} just came · tap to open` : `${items.length} came while we talked · tap to open`}
+    <Pressable onPress={open} style={({ pressed }) => [s.arrived, pressed && { opacity: 0.85 }]} accessibilityLabel="Show what came while we talked">
+      <Icon name="notifications-outline" size={14} color={colors.onInk} />
+      <Txt numberOfLines={1} style={s.arrivedText}>
+        {items.length === 1 ? `${label} came while we talked` : `${items.length} came while we talked`}
       </Txt>
+      <Txt style={[s.arrivedText, { fontFamily: fonts.semibold, marginLeft: 6 }]}>· Show</Txt>
     </Pressable>
   );
 }
@@ -178,18 +182,53 @@ export function AssistantStage() {
   const compact = Boolean(shown || conv.draft || typing || keyboard > 0);
   // Opened from the home orb: the chat way, orb docked above the type box, everything else above it.
   const docked = conv.talkMode === 'dock';
-  // Some phones resize the window for the keyboard and some do not: pad by hand only when it did not shrink. React
-  // Native's keyboard height leaves out the navigation bar under the keyboard (10 Dec 2026: on his three-button bar
-  // the box sat about 40 dp under the keyboard's top), so the bar is added back.
-  const keyboardPad = keyboard > 0 && rootH > fullH - 80 ? keyboard + insets.bottom : 0;
-  const bottomPad = keyboardPad ? keyboardPad + 8 : insets.bottom + 10; // under the type box in the chat layout
   // In the app's own window while the home screen is in front (10 Dec 2026): React Native 0.88 makes a Modal's window
   // translucent whenever the app is edge-to-edge (always, on Expo 58), and such a window neither shrinks for the
-  // keyboard nor tells us its height — the type box sat under the keyboard. In the app's window the keyboard's height
-  // is told (useKeyboardHeight) and the pad above puts the box over it. With another screen in front (Hey JARVIS from
-  // the staff list), the Modal still lays it over everything; there it is the voice, not the type box.
+  // keyboard nor tells us its height — the type box sat under the keyboard. With another screen in front (Hey JARVIS
+  // from the staff list), the Modal still lays it over everything; there it is the voice, not the type box.
   const homeFocused = useIsFocused();
   const inWindow = homeFocused;
+  // The app's window is "adjustPan": Android itself slides it up, with the keyboard, until the box is just above the
+  // keyboard. Lifting the box by hand as well lifted it twice — first the slide, then a jump of a whole keyboard's
+  // height once the keyboard had settled (11 Dec 2026, his phone: "the keyboard open in chat is still hanging, not
+  // smooth"; the box floated mid-screen). So in the app's window the box is left to Android; only the Modal (which
+  // does not slide) is padded by hand, and only when it did not shrink. React Native's keyboard height leaves out the
+  // navigation bar under the keyboard, so the bar is added back there.
+  const keyboardPad = !inWindow && keyboard > 0 && rootH > fullH - 80 ? keyboard + insets.bottom : 0;
+  const bottomPad = keyboardPad ? keyboardPad + 8 : insets.bottom + 10; // under the type box in the chat layout
+  // The box rides WITH the keyboard (11 Dec 2026): while the stage is up in the app's window, Android's own slide is
+  // off and the native side says, as the keyboard starts to move, how high it ends and how long it takes; the content
+  // moves up by that much in the same time and curve. An app whose native part lacks it keeps Android's slide.
+  const [lift] = useState(() => new Animated.Value(0));
+  const following = useRef(false);
+  const nativeMovedAt = useRef(0);
+  useEffect(() => {
+    if (!mounted || !inWindow) return undefined;
+    if (!keyboardFollow(true)) return undefined;
+    following.current = true;
+    const off = onKeyboard(({ height, duration }) => {
+      nativeMovedAt.current = Date.now();
+      Animated.timing(lift, {
+        toValue: Math.max(0, height),
+        duration: Math.min(Math.max(duration || 250, 120), 450),
+        easing: Easing.bezier(0.2, 0, 0, 1), // Android's own keyboard curve
+        useNativeDriver: true,
+      }).start();
+    });
+    return () => {
+      off();
+      keyboardFollow(false);
+      following.current = false;
+      lift.setValue(0);
+    };
+  }, [mounted, inWindow, lift]);
+  // An older phone that does not report the keyboard's move: follow React Native's keyboard events instead.
+  useEffect(() => {
+    if (!following.current || Date.now() - nativeMovedAt.current < 1500) return;
+    Animated.timing(lift, { toValue: keyboard, duration: 200, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start();
+  }, [keyboard, lift]);
+  const raise = Animated.multiply(lift, -1);
+
   const closeTalk = conv.closeTalk;
   useEffect(() => {
     if (!mounted || !inWindow) return undefined;
@@ -283,11 +322,14 @@ export function AssistantStage() {
       </View>
     ) : (
       <View key={m.id} style={s.jarvisRow}>
-        <View style={[s.avatar, m.tone === 'error' && { backgroundColor: colors.dangerSoft }, m.tone === 'saved' && { backgroundColor: colors.successSoft }]}>
-          <Icon name={m.tone === 'error' ? 'alert' : m.tone === 'saved' ? 'checkmark' : 'sparkles'} size={13} color={m.tone === 'error' ? colors.danger : m.tone === 'saved' ? colors.success : colors.accent} />
-        </View>
-        <View style={{ flex: 1 }}>
-          <Txt variant="body" style={[{ fontSize: 16, lineHeight: 24 }, m.tone === 'error' && { color: colors.danger }]}>{m.text}</Txt>
+        {/* JARVIS speaks in plain text, no icon (11 Dec 2026); only a saved thing or a problem carries a small mark. */}
+        {m.tone === 'error' || m.tone === 'saved' ? (
+          <View style={[s.avatar, { backgroundColor: m.tone === 'error' ? colors.dangerSoft : colors.successSoft }]}>
+            <Icon name={m.tone === 'error' ? 'alert' : 'checkmark'} size={13} color={m.tone === 'error' ? colors.danger : colors.success} />
+          </View>
+        ) : null}
+        <View style={{ flex: 1, paddingRight: 24 }}>
+          <Txt variant="body" style={[{ fontSize: 16, lineHeight: 25, color: colors.ink }, m.tone === 'error' && { color: colors.danger }]}>{m.text}</Txt>
           {m.sources?.length ? (
             <View style={[s.sources, { justifyContent: 'flex-start' }]}>
               {m.sources.map((src) => (
@@ -317,7 +359,7 @@ export function AssistantStage() {
 
         {/* the chat way: the conversation above, the type box below, the orb docked just above it */}
         {docked ? (
-          <View style={[s.content, { paddingTop: topInset + 58, paddingBottom: bottomPad }]} pointerEvents="box-none">
+          <Animated.View style={[s.content, { paddingTop: topInset + 58, paddingBottom: bottomPad, transform: [{ translateY: raise }] }]} pointerEvents="box-none">
             <ScrollView
               ref={scrollRef}
               style={s.fill}
@@ -374,7 +416,7 @@ export function AssistantStage() {
                 <Icon name="mic" size={20} color={colors.white} />
               </Pressable>
             </View>
-          </View>
+          </Animated.View>
         ) : null}
 
         {/* the words under the big orb */}
@@ -413,7 +455,7 @@ export function AssistantStage() {
 
         {/* something to show: it gets the screen under the small orb */}
         {compact && !docked ? (
-          <View style={[s.content, { paddingTop: headRoom, paddingBottom: keyboardPad }]} pointerEvents="box-none">
+          <Animated.View style={[s.content, { paddingTop: headRoom, paddingBottom: keyboardPad, transform: [{ translateY: raise }] }]} pointerEvents="box-none">
             <Txt numberOfLines={1} style={[s.status, { marginBottom: 6 }, (conv.listening || !!conv.partial) && { color: colors.accent }]}>
               {conv.partial ? conv.partial : conv.status}
             </Txt>
@@ -494,13 +536,17 @@ export function AssistantStage() {
                 </Pressable>
               </View>
             )}
-          </View>
+          </Animated.View>
         ) : null}
 
-        {/* the one orb: big in the middle, or small at the top when there is something to show */}
-        <Animated.View style={[s.orb, { left: (width - BIG) / 2, transform: [{ translateY: orbY }, { scale: orbScale }] }]} pointerEvents="box-none">
+        {/* the one orb: big in the middle, or small at the top when there is something to show (docked, it rides up
+            with the type box when the keyboard opens) */}
+        <Animated.View style={[s.orb, { left: (width - BIG) / 2, transform: [{ translateY: docked ? Animated.add(orbY, raise) : orbY }, { scale: orbScale }] }]} pointerEvents="box-none">
           <Orb state={conv.orb} size={BIG} level={conv.level} onPress={conv.micPress} shift />
         </Animated.View>
+
+        {/* the chat's glass header: the conversation slides under it when the keyboard lifts it */}
+        {docked ? <View style={[s.glassHead, { height: topInset + 62 }]} pointerEvents="none" /> : null}
 
         {/* always in the same two corners: the whole conversation, and the way out */}
         <Pressable onPress={() => { conv.closeTalk(); router.push('/talk'); }} hitSlop={10} accessibilityLabel="Whole conversation" style={({ pressed }) => [s.corner, { top: topInset + 10, left: 14 }, pressed && { opacity: 0.6 }]}>
@@ -509,6 +555,16 @@ export function AssistantStage() {
         <Pressable onPress={conv.closeTalk} hitSlop={10} accessibilityLabel="Close" style={({ pressed }) => [s.corner, { top: topInset + 10, right: 14 }, pressed && { opacity: 0.6 }]}>
           <Icon name="close" size={21} color={colors.inkSoft} />
         </Pressable>
+        {/* The chat's title (11 Dec 2026): who you are talking to, and what it is doing right now. */}
+        {docked ? (
+          <View style={[s.title, { top: topInset + 10 }]} pointerEvents="none">
+            <Txt style={s.titleText}>JARVIS</Txt>
+            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+              <View style={[s.titleDot, { backgroundColor: conv.listening ? colors.success : conv.speaking ? colors.info : conv.busy ? colors.warn : colors.faint }]} />
+              <Txt numberOfLines={1} style={s.titleSub}>{conv.listening ? 'Listening' : conv.speaking ? 'Speaking' : conv.busy ? 'Thinking' : 'Ready'}</Txt>
+            </View>
+          </View>
+        ) : null}
 
         {/* when it is only the orb: how to stop, and the pencil to type instead */}
         {!compact && !docked ? (
@@ -535,7 +591,8 @@ export function AssistantStage() {
 const s = StyleSheet.create({
   layer: { zIndex: 50, elevation: 50 }, // over the home screen's bar and cards, in the same window
   blob: { position: 'absolute' },
-  arrived: { flexDirection: 'row', alignItems: 'center', alignSelf: 'center', maxWidth: '92%', paddingVertical: 5, paddingHorizontal: 12, borderRadius: 999, backgroundColor: colors.accentSoft, marginBottom: 6 },
+  arrived: { flexDirection: 'row', alignItems: 'center', alignSelf: 'center', maxWidth: '94%', minHeight: 36, paddingHorizontal: 14, borderRadius: 18, backgroundColor: colors.ink, marginBottom: 8 },
+  arrivedText: { color: colors.onInk, fontFamily: fonts.medium, fontSize: 12, marginLeft: 6, flexShrink: 1 },
   orb: { position: 'absolute', top: 0, width: BIG, height: BIG },
   voice: { position: 'absolute', left: 24, right: 24, alignItems: 'center' },
   status: { fontSize: 13, lineHeight: 18, color: colors.muted, fontFamily: fonts.medium, textAlign: 'center' },
@@ -564,6 +621,11 @@ const s = StyleSheet.create({
   round: { width: 50, height: 50, borderRadius: 25, backgroundColor: 'rgba(255,255,255,0.92)', borderWidth: 1, borderColor: colors.line, alignItems: 'center', justifyContent: 'center' },
   roundDark: { backgroundColor: colors.ink, borderColor: colors.ink },
   roundWriting: { backgroundColor: colors.gold, borderColor: colors.gold }, // the box's mic is writing
+  glassHead: { position: 'absolute', top: 0, left: 0, right: 0, backgroundColor: 'rgba(244,246,248,0.88)', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: 'rgba(15,23,42,0.08)' },
+  title: { position: 'absolute', left: 70, right: 70, height: 42, alignItems: 'center', justifyContent: 'center' },
+  titleText: { fontFamily: fonts.semibold, fontSize: 16, lineHeight: 21, color: colors.ink },
+  titleDot: { width: 7, height: 7, borderRadius: 4, marginRight: 6 },
+  titleSub: { fontFamily: fonts.medium, fontSize: 12, lineHeight: 16, color: colors.muted },
   corner: { position: 'absolute', width: 42, height: 42, borderRadius: 21, backgroundColor: 'rgba(255,255,255,0.9)', borderWidth: 1, borderColor: colors.line, alignItems: 'center', justifyContent: 'center' },
   foot: { position: 'absolute', left: 0, right: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
   hint: { backgroundColor: 'rgba(255,255,255,0.9)', borderWidth: 1, borderColor: colors.line, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 9 },

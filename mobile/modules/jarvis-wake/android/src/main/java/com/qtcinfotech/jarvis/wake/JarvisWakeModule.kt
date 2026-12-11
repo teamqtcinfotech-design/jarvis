@@ -23,7 +23,7 @@ class JarvisWakeModule : Module() {
 
     override fun definition() = ModuleDefinition {
         Name("JarvisWake")
-        Events("wake", "tts", "push", "barge", "walkie", "live")
+        Events("wake", "tts", "push", "barge", "walkie", "live", "keyboard")
 
         OnCreate {
             WakeBus.listener = { sendEvent("wake", emptyMap<String, Any>()) }
@@ -69,6 +69,14 @@ class JarvisWakeModule : Module() {
             WalkieEngine.listener = null
             LiveVoice.listener = null
             LiveVoice.stop("destroyed")
+        }
+
+        // ---------------------------------------------------------------- the chat's type box rides with the keyboard
+        Function("keyboardFollow") { on: Boolean ->
+            KeyboardFollow.set(appContext.currentActivity, on) { height, duration ->
+                sendEvent("keyboard", mapOf("height" to height, "duration" to duration.toDouble()))
+            }
+            true
         }
 
         // ---------------------------------------------------------------- the live voice line (Grok realtime)
@@ -248,6 +256,9 @@ class JarvisWakeModule : Module() {
             pending
         }
 
+        /** "tap" or "word": how the last wake came (WakeBus.wakeKind). */
+        Function("lastWakeKind") { WakeBus.wakeKind }
+
         /** The reminder / alert key behind the notification that opened the app, once; null otherwise. */
         Function("consumePendingOpen") {
             val key = WakeBus.pendingOpenKey
@@ -304,7 +315,9 @@ class JarvisWakeModule : Module() {
     private fun takeExtras(intent: Intent) {
         if (intent.getBooleanExtra(WakeService.EXTRA_WAKE, false)) {
             intent.removeExtra(WakeService.EXTRA_WAKE)
-            WakeBus.pendingWake = true
+            // The service gave up waiting for the app and is already talking with him by voice (a slow start): the
+            // app does not start a second conversation over it (two listeners took the microphone from each other).
+            if (!WakeBus.inConversation) WakeBus.pendingWake = true
         }
         if (intent.action == Intent.ACTION_SEND && intent.type != null) {
             // "Share to JARVIS": the file's content URI (kept readable for this app by the sharing app's grant) and

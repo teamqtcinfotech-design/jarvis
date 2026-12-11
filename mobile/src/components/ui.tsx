@@ -12,7 +12,7 @@ import {
   ViewStyle,
 } from 'react-native';
 
-import { colors, fontFor, fonts, priorityColor, priorityLabel, prioritySoft, radius, shadow } from '@/lib/theme';
+import { colors, fontFor, fonts, glass, priorityColor, priorityLabel, prioritySoft, radius } from '@/lib/theme';
 
 type Variant = 'display' | 'title' | 'heading' | 'body' | 'small' | 'label' | 'caption' | 'number';
 
@@ -173,13 +173,14 @@ export function Empty({ text }: { text: string }) {
 
 export const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center' },
+  // Glass card for every screen (his ask, 11 Dec 2026): see-through white, bright edge, wide faint shadow.
   card: {
-    backgroundColor: colors.surface,
-    borderRadius: radius.lg,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
+    backgroundColor: glass.fillStrong,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: glass.edge,
     padding: 16,
-    ...shadow,
+    boxShadow: glass.shadow,
   },
   button: {
     minHeight: 50,
