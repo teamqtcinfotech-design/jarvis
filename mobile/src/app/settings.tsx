@@ -2,7 +2,7 @@ import Constants from 'expo-constants';
 import { Redirect, useLocalSearchParams, useRouter } from 'expo-router';
 import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
 import React, { useEffect, useState } from 'react';
-import { AppState, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
+import { Alert, AppState, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { DepartmentsPanel } from '@/components/DepartmentsPanel';
@@ -16,15 +16,17 @@ import {
   checkForUpdate, installApk, onUpdates, restartIntoUpdate, runningUpdateCode, runningUpdateDate, updatesSnapshot,
   type UpdatesSnapshot,
 } from '@/lib/appUpdates';
-import { timeLabel } from '@/lib/format';
+import { useConversation } from '@/lib/conversation';
+import { dayLabel, timeLabel } from '@/lib/format';
 import { addressHiOf, addressOf, mdWord } from '@/lib/names';
 import { usePrefs } from '@/lib/prefs';
 import { useSession } from '@/lib/session';
 import { say } from '@/lib/speech';
 import { colors } from '@/lib/theme';
-import type { ContactItem, HabitItem, MemoryItem } from '@/lib/types';
+import type { ContactItem, HabitItem, MemoryItem, TalkItem } from '@/lib/types';
 import { useDashboard } from '@/lib/useDashboard';
 import { liveAvailable } from '@/lib/liveVoice';
+import { THINK_CHOICES } from '@/lib/voice';
 import { type WakeStatus, wakeSetListening, wakeSetVoice, wakeSettings, wakeStart, wakeStatus, wakeSupported } from '@/lib/wake';
 import { WAKE_WORDS, wakeWordOf } from '@/lib/wakeWords';
 
@@ -473,6 +475,15 @@ function VoiceSection() {
         right={<Switch value={prefs.bargeIn} onValueChange={(v) => update({ bargeIn: v })} trackColor={{ true: colors.gold }} />}
       />
       <Row
+        title="Think time"
+        detail={`When the phone listens the usual way, JARVIS waits ${prefs.thinkSeconds} seconds after your last word before it sends, so a pause to think is not the end. Say “bas” or tap Send to send at once; “ek minute” waits up to half a minute.`}
+      />
+      <View style={s.chips}>
+        {THINK_CHOICES.map((n) => (
+          <Chip key={n} label={`${n} s`} selected={prefs.thinkSeconds === n} onPress={() => update({ thinkSeconds: n })} />
+        ))}
+      </View>
+      <Row
         title="Silent replies in a meeting"
         detail="In meeting mode (or a meeting in your diary) JARVIS still saves and sends, but answers on the screen with a vibration, not aloud."
         right={<Switch value={prefs.meetingQuietReplies} onValueChange={(v) => update({ meetingQuietReplies: v })} trackColor={{ true: colors.gold }} />}
@@ -754,15 +765,20 @@ function BackgroundSection() {
 }
 
 function MemorySection() {
+  const conv = useConversation();
   const [memories, setMemories] = useState<MemoryItem[] | null>(null);
   const [contacts, setContacts] = useState<ContactItem[] | null>(null);
   const [habits, setHabits] = useState<HabitItem[] | null>(null);
+  const [talks, setTalks] = useState<TalkItem[] | null>(null);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  const [note, setNote] = useState('');
 
   useEffect(() => {
     const kick = setTimeout(() => {
       api<{ results: MemoryItem[] }>('/memories/').then((r) => setMemories(r.data.results)).catch(() => setMemories([]));
       api<{ results: ContactItem[] }>('/contacts/').then((r) => setContacts(r.data.results)).catch(() => setContacts([]));
       api<{ results: HabitItem[] }>('/me/habits/').then((r) => setHabits(r.data.results)).catch(() => setHabits([]));
+      api<{ results: TalkItem[] }>('/talks/').then((r) => setTalks(r.data.results)).catch(() => setTalks([]));
     }, 0);
     return () => clearTimeout(kick);
   }, []);
@@ -770,6 +786,51 @@ function MemorySection() {
   const forget = async (id: string) => {
     setMemories((list) => (list ?? []).filter((m) => m.id !== id));
     await api(`/memories/${id}/`, { method: 'DELETE' }).catch(() => undefined);
+  };
+  // A note put right by hand: from then on it is his own words, which JARVIS's nightly reading never changes.
+  const saveEdit = async () => {
+    const e = editing;
+    if (!e) return;
+    const text = e.text.trim();
+    if (!text) return;
+    setEditing(null);
+    try {
+      const r = await api<MemoryItem>(`/memories/${e.id}/`, { method: 'PATCH', body: { text } });
+      setMemories((list) => (list ?? []).map((m) => (m.id === e.id ? r.data : m)));
+    } catch {
+      setNote('That note could not be saved just now. Try again in a moment.');
+    }
+  };
+  const forgetTalk = async (id: number) => {
+    setTalks((list) => (list ?? []).filter((t) => t.id !== id));
+    await api(`/talks/${id}/`, { method: 'DELETE' }).catch(() => undefined);
+  };
+  const forgetAllTalks = () => {
+    Alert.alert('Forget all conversations?', 'JARVIS will no longer remember what you talked about. The notes above stay; they are forgotten one by one.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Forget all', style: 'destructive', onPress: () => {
+          setTalks([]);
+          api('/talks/', { method: 'DELETE' }).catch(() => setNote('The conversations could not be forgotten just now. Try again in a moment.'));
+        },
+      },
+    ]);
+  };
+  const deleteChat = () => {
+    Alert.alert('Delete the chat history?', 'Every line of your chat with JARVIS is deleted from the server. This cannot be undone.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete', style: 'destructive', onPress: () => {
+          conv.forgetChat()
+            .then((n) => setNote(n ? `Chat history deleted (${n} lines).` : 'Chat history deleted.'))
+            .catch(() => setNote('The chat history could not be deleted just now. Try again in a moment.'));
+        },
+      },
+    ]);
+  };
+  const when = (t: TalkItem) => {
+    const at = new Date(t.started_at);
+    return `${dayLabel(t.day)} · ${timeLabel(`${at.getHours()}:${String(at.getMinutes()).padStart(2, '0')}`)}`;
   };
   const forgetContact = async (id: number) => {
     setContacts((list) => (list ?? []).filter((c) => c.id !== id));
@@ -790,19 +851,63 @@ function MemorySection() {
       <Card style={s.card}>
         {memories === null ? <Txt variant="small">Loading…</Txt> : null}
         {memories?.length === 0 ? <Txt variant="small">Nothing yet. Say “yaad rakhna ki…” and JARVIS keeps it here. What it learns by itself from your conversations, every night, is listed here too.</Txt> : null}
-        {memories?.map((m) => (
+        {memories?.map((m) => (editing?.id === m.id ? (
+          <View key={m.id} style={[s.memory, { alignItems: 'flex-start' }]}>
+            <TextInput value={editing.text} onChangeText={(text) => setEditing({ id: m.id, text })} style={s.input} multiline autoFocus maxLength={300} />
+            <View style={{ marginLeft: 8, rowGap: 8 }}>
+              <Pressable onPress={saveEdit} hitSlop={8} accessibilityLabel="Save the note">
+                <Icon name="checkmark" size={20} color={colors.success} />
+              </Pressable>
+              <Pressable onPress={() => setEditing(null)} hitSlop={8} accessibilityLabel="Cancel">
+                <Icon name="close" size={20} color={colors.muted} />
+              </Pressable>
+            </View>
+          </View>
+        ) : (
           <View key={m.id} style={s.memory}>
             <Icon name={m.source === 'learned' ? 'sparkles-outline' : 'bookmark-outline'} size={16} color={colors.gold} />
-            <View style={{ flex: 1, marginLeft: 8 }}>
+            <Pressable style={{ flex: 1, marginLeft: 8 }} onPress={() => setEditing({ id: m.id, text: m.text })} accessibilityLabel="Change this note">
               <Txt variant="body">{m.text}</Txt>
               {m.source === 'learned' ? <Txt variant="small">Learned{m.kind && m.kind !== 'note' ? ` · ${m.kind.charAt(0).toUpperCase()}${m.kind.slice(1)}` : ''}</Txt> : null}
-            </View>
+            </Pressable>
             <Pressable onPress={() => forget(m.id)} hitSlop={10} accessibilityLabel="Forget this">
               <Icon name="trash-outline" size={18} color={colors.muted} />
             </Pressable>
           </View>
-        ))}
+        )))}
+        {memories?.length ? <Txt variant="caption" style={{ marginTop: 8 }}>Tap a note to put it right. Or just say “ye bhool jao”.</Txt> : null}
       </Card>
+
+      <Txt variant="label" style={s.label}>Conversations</Txt>
+      <Card style={s.card}>
+        {talks === null ? <Txt variant="small">Loading…</Txt> : null}
+        {talks?.length === 0 ? <Txt variant="small">Nothing yet. After each conversation JARVIS keeps a short note of what you talked about and what was left open, so it can carry on later.</Txt> : null}
+        {talks?.map((t) => (
+          <View key={t.id} style={[s.memory, { alignItems: 'flex-start' }]}>
+            <View style={{ marginTop: 3 }}>
+              <Icon name="chatbubble-ellipses-outline" size={16} color={colors.gold} />
+            </View>
+            <View style={{ flex: 1, marginLeft: 8 }}>
+              <Txt variant="caption">{when(t)}</Txt>
+              <Txt variant="body">{t.text}</Txt>
+              {t.open ? <Txt variant="small" style={{ marginTop: 2 }}>Left open: {t.open}</Txt> : null}
+            </View>
+            <Pressable onPress={() => forgetTalk(t.id)} hitSlop={10} accessibilityLabel="Forget this conversation">
+              <Icon name="trash-outline" size={18} color={colors.muted} />
+            </Pressable>
+          </View>
+        ))}
+        {talks?.length ? (
+          <Button title="Forget all conversations" kind="secondary" icon="trash-outline" compact onPress={forgetAllTalks} style={{ alignSelf: 'flex-start', marginTop: 10 }} />
+        ) : null}
+      </Card>
+
+      <Txt variant="label" style={s.label}>Chat history</Txt>
+      <Card style={s.card}>
+        <Txt variant="small">Your chat with JARVIS is kept on the server, day by day, so you can scroll back. Clear in the chat only clears the screen.</Txt>
+        <Button title="Delete chat history" kind="secondary" icon="trash-outline" compact onPress={deleteChat} style={{ alignSelf: 'flex-start', marginTop: 10 }} />
+      </Card>
+      {note ? <Txt variant="small" style={{ marginTop: 10, color: colors.inkSoft }}>{note}</Txt> : null}
 
       <Txt variant="label" style={s.label}>Habits</Txt>
       <Card style={s.card}>

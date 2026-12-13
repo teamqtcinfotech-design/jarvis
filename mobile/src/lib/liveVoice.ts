@@ -30,6 +30,9 @@ export interface LiveSession {
   /** Short on-it lines per language, worded by the server's brain, that the line says word for word while a sentence
    *  runs; `failed`: the lines for a sentence that did not go through (the line never words a failure itself). */
   on_it?: { hi?: string[]; en?: string[]; failed?: { hi?: string[]; en?: string[] } };
+  /** How long a sentence may be with the brain before the on-it line is said (11 Dec 2026: 1.5 s on the GPT-Live
+   *  line, "एक second, देख रहा हूँ"); an older server sends none and the phone's own 6 s stands. */
+  on_it_after_ms?: number;
 }
 
 export type LineState = 'off' | 'connecting' | 'open';
@@ -66,6 +69,8 @@ let givenJustSpoken = false;
 let onIt: { hi: string[]; en: string[] } = { hi: [], en: [] };
 let notDone: { hi: string[]; en: string[] } = { hi: [], en: [] };
 let lastOnIt = '';
+const ON_IT_AFTER_MS = 6000;
+let onItAfter = ON_IT_AFTER_MS;
 /** While a form runs on the server, the lines the app would speak are collected into the tool's answer instead. */
 let collector: string[] | null = null;
 /** Something to do once the line has finished speaking (closing after "bas"). */
@@ -238,6 +243,7 @@ export async function openLine(h: LineHooks, opts: { greet: boolean; bargeIn: bo
   openedAt = Date.now();
   onIt = { hi: session.on_it?.hi ?? [], en: session.on_it?.en ?? [] };
   notDone = { hi: session.on_it?.failed?.hi ?? [], en: session.on_it?.failed?.en ?? [] };
+  onItAfter = Number(session.on_it_after_ms) > 0 ? Number(session.on_it_after_ms) : ON_IT_AFTER_MS;
   // The line is JARVIS's mouth from here: a line spoken while a form runs is the form's answer (the model reads it);
   // any other line is said by the line itself.
   setLiveSink({
@@ -309,6 +315,11 @@ export function sayOnLine(text: string) {
 /** The line tells him that JARVIS is on it (a slow server turn): one of the server's own on-it lines, said word for
  *  word, a different one each time. The line's own words are never asked for here: asked for an on-it line with the
  *  question still open, the voice model answered the question itself ("I can't show you the list", 28 Nov 2026). */
+/** How long a sentence may be with the brain before ackOnLine is said (the server's word for this line). */
+export function onItAfterMs() {
+  return onItAfter;
+}
+
 export function ackOnLine(language: 'hi' | 'en') {
   if (state !== 'open') return;
   const pool = onIt[language].filter((line) => line !== lastOnIt);

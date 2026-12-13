@@ -775,7 +775,9 @@ export function AlertEngineProvider({ children }: { children: React.ReactNode })
   const offerKind = useRef<'held' | 'news'>('held');
   const checkingRoom = useRef(false);
   const offerHeldIfBack = useCallback(() => {
-    if (presenceRef.current !== 'present' || checkingRoom.current || isLockedNow()) return;
+    // Never in the middle of a conversation (12 Dec 2026, his test: "जब आप दूर थे: 3 रिमाइंडर" went in over his long
+    // question and the answer was lost): tried again on every tick, so it comes once the conversation has ended.
+    if (presenceRef.current !== 'present' || checkingRoom.current || isLockedNow() || talkingRef.current) return;
     const items = heldRef.current;
     if (items.length <= announcedHeld.current) return;
     // The room first (his ask, 26 Nov 2026): a busy room keeps everything but the urgent for a quieter moment
@@ -784,7 +786,7 @@ export function AlertEngineProvider({ children }: { children: React.ReactNode })
     roomBusy().then((busy) => {
       checkingRoom.current = false;
       const now = heldRef.current;
-      if (presenceRef.current !== 'present' || now.length <= announcedHeld.current) return;
+      if (presenceRef.current !== 'present' || now.length <= announcedHeld.current || talkingRef.current) return;
       if (busy && !now.some((i) => i.priority === 'URGENT')) return;
       announcedHeld.current = now.length;
       const words = countOffer(now, address, addressHi, heldPhrase(now)); // by kind: "2 reminders and 1 message"
@@ -828,9 +830,18 @@ export function AlertEngineProvider({ children }: { children: React.ReactNode })
         const fresh = newsRef.current.filter((n) => currentRef.current?.key === n.key || queueRef.current.some((q) => q.key === n.key));
         newsRef.current = fresh;
         if (!fresh.length) return;
+        // Not in the middle of a conversation (12 Dec 2026, his rule): the count waits until it has ended.
+        if (talkingRef.current) {
+          newsTimer.current = setTimeout(announce, 3000);
+          return;
+        }
         // The room first (his ask, 26 Nov 2026): several voices or steady noise means he is busy, so the count
         // waits for a quieter moment (looked at again every few seconds); the urgent does not wait.
         roomBusy().then((busy) => {
+          if (talkingRef.current) {
+            if (!newsTimer.current) newsTimer.current = setTimeout(announce, 3000);
+            return;
+          }
           if (busy && !fresh.some((i) => i.priority === 'URGENT')) {
             if (!newsTimer.current) newsTimer.current = setTimeout(announce, 10_000);
             return;

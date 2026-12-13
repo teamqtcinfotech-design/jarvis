@@ -1,11 +1,14 @@
 package com.qtcinfotech.jarvis.wake
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.os.Build
 import android.os.Handler
@@ -88,7 +91,6 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
 
     /** Drag and tap on the orb: a small move is a tap, a longer one carries it and lets it settle on an edge. */
     private inner class OrbView(context: Context) : View(context) {
-        private val d = resources.displayMetrics.density
         private val began = SystemClock.uptimeMillis()
         private var running = false
         private val slop = ViewConfiguration.get(context).scaledTouchSlop
@@ -98,10 +100,16 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
         private var startY = 0
         private var dragging = false
         private val halo = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val core = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private var heart: Shader? = null
+        private val picture = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private var glow: Shader? = null
+        // The app's logo (12 Dec 2026, his logo): the teal orb with the wave, the same on the home screen, the splash
+        // and here.
+        private val orb: Bitmap? = try {
+            BitmapFactory.decodeResource(resources, R.drawable.jarvis_orb)
+        } catch (_: Throwable) {
+            null
+        }
+        private val orbBox = RectF()
 
         fun start() {
             running = true
@@ -114,36 +122,31 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             val r = w / 2f
-            heart = RadialGradient(r * 0.8f, r * 0.7f, r * 0.9f, intArrayOf(Color.rgb(170, 236, 255), Color.rgb(96, 110, 232), Color.rgb(44, 32, 140)),
-                floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
-            glow = RadialGradient(r, r, r, intArrayOf(Color.argb(120, 120, 200, 255), Color.argb(0, 120, 200, 255)), null, Shader.TileMode.CLAMP)
+            glow = RadialGradient(r, r, r, intArrayOf(Color.argb(130, 40, 210, 195), Color.argb(0, 40, 210, 195)), null, Shader.TileMode.CLAMP)
         }
 
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val cx = w / 2f
             val t = (SystemClock.uptimeMillis() - began) / 1000f
-            val pulse = 1f + 0.04f * sin(t * 1.6f)
+            // A soft teal glow that breathes behind the orb.
+            val pulse = 1f + 0.05f * sin(t * 1.6f)
             halo.shader = glow
             canvas.save()
             canvas.translate(cx, cx)
             canvas.scale(pulse, pulse)
             canvas.drawCircle(0f, 0f, cx, halo)
             canvas.restore()
-            core.shader = heart
-            canvas.drawCircle(cx, cx, cx * 0.68f, core)
-            // Two fine rings turning the other way from each other: the reactor of the app's own orb, in small.
-            ring.color = Color.argb(200, 160, 230, 255)
-            ring.strokeWidth = 1.2f * d
-            val r1 = cx * 0.8f
-            for (i in 0 until 3) canvas.drawArc(cx - r1, cx - r1, cx + r1, cx + r1, t * 60f + i * 120f, 70f, false, ring)
-            ring.color = Color.argb(170, 190, 160, 255)
-            ring.strokeWidth = 1.6f * d
-            val r2 = cx * 0.56f
-            for (i in 0 until 2) canvas.drawArc(cx - r2, cx - r2, cx + r2, cx + r2, -t * 90f + i * 180f, 110f, false, ring)
-            core.shader = null
-            core.color = Color.WHITE
-            canvas.drawCircle(cx, cx, cx * 0.16f, core)
+            val r = cx * 0.78f
+            val bmp = orb
+            if (bmp != null) {
+                orbBox.set(cx - r, cx - r, cx + r, cx + r)
+                canvas.drawBitmap(bmp, null, orbBox, picture)
+            } else {
+                halo.shader = null
+                halo.color = Color.rgb(15, 138, 126)
+                canvas.drawCircle(cx, cx, r, halo)
+            }
             if (running) postInvalidateOnAnimation()
         }
 

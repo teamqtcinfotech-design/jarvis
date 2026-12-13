@@ -58,6 +58,9 @@ export interface Prefs {
   reminderSound: 'default' | 'silent';
   /** Talking over JARVIS while it speaks stops it and it listens, like a person. Off if the room echoes. */
   bargeIn: boolean;
+  /** Think time (his ask, 11 Dec 2026): how many seconds JARVIS waits after his last word before it sends, when the
+   *  phone's own recogniser is listening (3 / 4 / 5 / 8). "Bas" or the Send button sends at once. This phone's own. */
+  thinkSeconds: number;
   /** The live conversation (Grok's realtime voice as ears and mouth; the server stays the brain): replies in about a
    *  second on one open line. Off: the usual turn by turn. This phone's own switch. */
   liveVoice: boolean;
@@ -121,6 +124,7 @@ const DEFAULTS: Prefs = {
   snoozeMinutes: 15,
   reminderSound: 'default',
   bargeIn: true,
+  thinkSeconds: 4,
   liveVoice: true,
   autoVoice: true,
   floatingButton: true,
@@ -159,7 +163,7 @@ function clean(data: Partial<Prefs> | null | undefined): Partial<Prefs> {
 
 /** Settings that belong to THIS phone, not to the person: never sent to the server, never taken from it.
  *  "Hey JARVIS" is a microphone on one device; switching it on here must not switch it on on the other phone. */
-const DEVICE_ONLY: (keyof Prefs)[] = ['wakeWordEnabled', 'liveVoice', 'autoVoice', 'floatingButton', 'speakOnlyWhenHere', 'checkRoomBeforeSpeaking'];
+const DEVICE_ONLY: (keyof Prefs)[] = ['wakeWordEnabled', 'liveVoice', 'autoVoice', 'floatingButton', 'speakOnlyWhenHere', 'checkRoomBeforeSpeaking', 'thinkSeconds'];
 
 function withoutDeviceOnly(patch: Partial<Prefs>): Partial<Prefs> {
   const out = { ...patch };

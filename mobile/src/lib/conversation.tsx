@@ -31,12 +31,13 @@ import { dayLabel, dayLabelHi, timeLabel, timeLabelHi } from './format';
 import { usePrefs } from './prefs';
 import { WAKE_PHRASE, WAKE_WORDS, wakeWordOf } from './wakeWords';
 import { useSession } from './session';
-import { ackOnLine, closeLine, hasCollected, type LineState, lineOpen, lineSpeaking, lineState, liveAvailable, notDoneLine, openLine, prefetchLine, sayOnLine, takeCollected } from './liveVoice';
+import { ackOnLine, closeLine, collecting, hasCollected, type LineState, lineOpen, lineSpeaking, lineState, liveAvailable, notDoneLine, onItAfterMs, openLine, prefetchLine, sayOnLine, takeCollected } from './liveVoice';
 import { enqueue, flush, queued } from './offlineQueue';
-import { onSpeakingChange, say, setSpeechQuiet, stopSpeaking, type SpeakLang, restOfCutShort } from './speech';
+import { onSpeakingChange, restAfter, say, setSpeechQuiet, stopSpeaking, type SpeakLang, restOfCutShort } from './speech';
 import type { AlertAnswer, AskAnswer, AskedNow, ContactItem, DataView, Draft, DraftAction, StaffOption } from './types';
-import { SILENCE_CODES, useVoiceCapture } from './voice';
+import { SILENCE_CODES, useVoiceCapture, type WaitKind } from './voice';
 import { useDictation } from './dictation';
+import { type ChatDay, useChatHistory } from './chatHistory';
 import { onBarge, onWake, pushToken, wakeConsumePending, wakeKind, wakeNoteEmpty, wakePause, wakeResume, wakeSetListening, wakeStart, wakeStatus, wakeSupported } from './wake';
 
 export interface Msg {
@@ -76,6 +77,15 @@ interface ConversationValue {
   status: string;
   /** 0..1 loudness while listening, for the orb. */
   level: Animated.Value;
+  /** Think time (11 Dec 2026): what the ring under his words counts down ('' none, 'think', 'hold' after "ek minute",
+   *  'long' in a long message), the ring itself (1 → 0, then it is sent), and the Send button that sends at once. */
+  waitKind: WaitKind;
+  wait: Animated.Value;
+  sendNow: () => void;
+  /** Pause (11 Dec 2026): everything off and free; Resume carries on where it stopped (see pauseTalk / resumeTalk). */
+  paused: boolean;
+  pause: () => void;
+  resume: () => void;
   answers: Answer[];
   removeAnswer: (id: string) => void;
   clearAnswers: () => void;
@@ -109,6 +119,14 @@ interface ConversationValue {
   clear: () => void;
   /** Used when JARVIS is woken by "Hey JARVIS": greets, then listens. */
   greet: () => void;
+  /** The chat kept on the server (11 Dec 2026): the days before this session's lines, oldest first, loaded as he
+   *  scrolls up; `loadEarlier` brings the next day. */
+  earlier: ChatDay[];
+  earlierMore: boolean;
+  earlierLoading: boolean;
+  loadEarlier: () => void;
+  /** Settings → delete the chat history: the kept lines go from the server and the screen is cleared. */
+  forgetChat: () => Promise<number>;
   /** The mic by the type box (8 Dec 2026): the phone's recogniser writes what he says into the box, in Hinglish,
    *  until he taps the mic again (or goes quiet for a while); nothing is sent until he taps Send. `dictated` is
    *  everything heard in the dictation that is running (or the last one), for the box to show. */
@@ -247,13 +265,16 @@ const QUIET_WORDS = /\b(bolo mat|mat bolo|bolo hi mat|bolna mat|chup raho|chup h
 // conversation and keeps it from starting again by itself for a while. With a time ("1 ghante tak bolo mat") the
 // quiet rule above applies instead.
 const VOICE_OFF_WORDS = /\b(suno mat|mat suno|sunna band|sunna bandh|sunna band karo|listening (?:off|band)|mic (?:off|band)|voice (?:mode )?(?:off|band)|bolo mat|mat bolo|chup raho|chup ho jao|stop listening|go to sleep|so jao)\b|सुनो मत|मत सुनो|सुनना बंद|बोलो मत|मत बोलो|चुप रहो|चुप हो जाओ/i;
-/** Voice mode: how long a quiet line stays open before it is closed and opened afresh, how long a line keeps coming
- *  back with nothing said at all, and how long "suno mat" or the X keeps it from starting by itself. */
-const VOICE_MODE_IDLE_SECONDS = 300;
+/** Voice mode: how long a quiet line stays open before it closes and rests (11 Dec 2026, his rule: "no cost, only while
+ *  listening and speaking": the wake word or a tap opens it again; it no longer reopens by itself), how long a line
+ *  keeps coming back with nothing said at all, and how long "suno mat" or the X keeps it from starting by itself. */
+const VOICE_MODE_IDLE_SECONDS = 30;
 const VOICE_MODE_SILENCE_MS = 30 * 60_000;
 const VOICE_OFF_FOR_MS = 10 * 60_000;
 /** He spoke this recently: a conversation is going on, and nothing new is said or shown over it. */
 const EXCHANGE_MS = 20_000;
+/** He spoke on the open line this recently: the count of what came waits for the line to close (12 Dec 2026). */
+const TALKED_ON_LINE_MS = 2 * 60_000;
 // With the live line open: nothing of JARVIS's own (a reminder, the count of what came) is said while a conversation is
 // going on, and a conversation is going on until a few seconds of quiet after the last word either way (his rule,
 // 1 Dec 2026: "no interruption of any kind; after the conversation, when the chat closes or I stop for a few seconds").
@@ -290,6 +311,32 @@ const QUALIFIED = /\d|\b(?:last|pichhle|pichle|minute|minutes|min|ghante|ghanta|
 
 /** What he talked over is offered back for three minutes. */
 const stillFresh = (at: number) => Date.now() - at < 3 * 60_000;
+
+/** Where the conversation was when he paused it: what Resume picks up. */
+interface PauseSnap {
+  at: number;
+  /** The part of JARVIS's line it had not said yet (it was mid-sentence). */
+  rest: { text: string; lang: SpeakLang } | null;
+  /** His words so far, when he was mid-sentence. */
+  half: string;
+  /** The question JARVIS had asked and was waiting on. */
+  asked: string;
+  /** What they were talking about (his last sentence), for "Hum X ki baat kar rahe the". */
+  topic: string;
+}
+/** Paused longer than this: Resume first asks whether to carry on with what they were talking about. */
+const RESUME_RECAP_MS = 10 * 60_000;
+/** His half-said words lead his next sentence only this soon after Resume. */
+const CARRY_FOR_MS = 2 * 60_000;
+/** A line this short is said again whole after a pause (a part of it from the middle sounded wrong, 12 Dec 2026). */
+const SHORT_LINE_CHARS = 160;
+/** The brain's line waits at most this long for the voice to start it before it is shown anyway. */
+const HELD_SHOW_MAX_MS = 6000;
+/** The first few words of what they were talking about, for the recap question. */
+const topicOf = (text: string) => {
+  const words = text.replace(/[?？!।.]+$/g, '').trim().split(/\s+/);
+  return words.length > 8 ? `${words.slice(0, 8).join(' ')}…` : words.join(' ');
+};
 
 export function ConversationProvider({ children }: { children: React.ReactNode }) {
   const { user } = useSession();
@@ -329,15 +376,31 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   // In a meeting with silent replies on: JARVIS still saves and sends, but answers on the screen (and a vibration),
   // never aloud; the live line (which speaks by itself) is not opened then.
   const quietReplies = inMeeting && prefs.meetingQuietReplies;
+  // Pause (his ask, 11 Dec 2026): the line closed (no cost), the mic, "Hey JARVIS" and every spoken word off, "Paused"
+  // on the screen; Resume carries on where it stopped (see pauseTalk / resumeTalk). pauseRef holds where that was.
+  const [paused, setPaused] = useState(false);
+  const pauseRef = useRef<PauseSnap | null>(null);
+  // His half-said words at the pause: they lead the next sentence he finishes after Resume (both ways of listening).
+  const carryRef = useRef<{ text: string; at: number } | null>(null);
   useEffect(() => {
-    setSpeechQuiet(quietReplies);
+    setSpeechQuiet(quietReplies || paused);
     return () => setSpeechQuiet(false);
-  }, [quietReplies]);
+  }, [quietReplies, paused]);
   // A server with no live line says so in /me/: the phone's own recogniser is the way then.
   const liveOnServer = user?.features?.live !== false;
-  const liveWanted = liveAvailable && liveOnServer && prefs.liveVoice && !!user && !quietReplies;
+  // The day the live minutes ran out (11 Dec 2026, his daily cap): the phone's own listener for the rest of that day.
+  const [liveCappedOn, setLiveCappedOn] = useState('');
+  const liveWanted = liveAvailable && liveOnServer && prefs.liveVoice && !!user && !quietReplies && liveCappedOn !== new Date().toDateString();
   const lastLiveSay = useRef('');       // the last line the server had the voice read (its transcript is not shown twice)
+  const liveSayAt = useRef(0);          // when that line was handed to the voice
+  const liveSpeakAt = useRef(0);        // when the line started speaking its current line (for the rest of it after a pause)
+  // The brain's line on the live line is shown when the voice starts saying it, not seconds before (12 Dec 2026, his
+  // test: the answer stood on the screen while the voice was still silent, and "देख रहा हूँ" came under it).
+  const heldShow = useRef<Msg[]>([]);
+  const heldShowTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showOnSpeak = useRef(false);
   const endAfterSpeech = useRef(false); // "bas": the line closes once its goodbye is said
+  const lineEndedBy = useRef('');       // the relay closed the line itself ("idle", "cap"): not a drop, never reopened
   const answersRef = useRef<Answer[]>([]); // what is on screen, for "is list ka PDF" and "pehla wala"
   const lastQuestion = useRef('');
   const lastCountAt = useRef(0); // when a count was last answered with a card ("20 tasks"): "kaun se?" points at it
@@ -427,6 +490,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   const listenLang = prefs.listenLang === 'hi-IN' ? 'hi-IN' : learnedHindi && !canSwitchByItself ? 'hi-IN' : 'auto';
   const voice = useVoiceCapture(listenLang, {
     hints,
+    thinkSeconds: prefs.thinkSeconds,
     onFinal: (text) => fns.current.heard(text),
     onError: (message, code) => fns.current.voiceError(message, code),
   });
@@ -472,10 +536,45 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, [user, address, paName, mdName, md]);
 
   // ---------------------------------------------------------------- helpers
+  // Every line shown is kept on the server, so the whole chat is there by day (11 Dec 2026, see chatHistory.ts).
+  const chat = useChatHistory(!!user);
   const push = (role: Msg['role'], text: string, extra: Partial<Msg> = {}) => {
-    messagesRef.current = [...messagesRef.current, { id: newId(), role, text, at: nowMs(), ...extra }];
-    setMessages(messagesRef.current);
+    const msg: Msg = { id: newId(), role, text, at: nowMs(), ...extra };
+    chat.keep({ id: msg.id, role: msg.role, text: msg.text, tone: msg.tone, at: msg.at });
     if (extra.undo) setTimeout(clearUndo, UNDO_FOR_MS); // the Undo button goes once the window has passed
+    if (role === 'jarvis' && extra.tone !== 'error' && collecting() && lineOpen()) {
+      heldShow.current = [...heldShow.current, msg]; // the voice is about to say it: shown when it does (showHeld)
+      return;
+    }
+    messagesRef.current = [...messagesRef.current, msg];
+    setMessages(messagesRef.current);
+  };
+  /** The held line goes on the screen: the voice has started saying it, or it never will (closed, paused, no voice). */
+  const showHeld = () => {
+    showOnSpeak.current = false;
+    if (heldShowTimer.current) clearTimeout(heldShowTimer.current);
+    heldShowTimer.current = null;
+    if (!heldShow.current.length) return;
+    messagesRef.current = [...messagesRef.current, ...heldShow.current];
+    heldShow.current = [];
+    setMessages(messagesRef.current);
+  };
+  /** The brain's run is over: what it had JARVIS say shows the moment the voice starts it (at most a few seconds on). */
+  const armHeldShow = (output: string) => {
+    if (!heldShow.current.length) return;
+    let spoken = false;
+    try {
+      spoken = !!(JSON.parse(output) as { say?: string }).say;
+    } catch {
+      spoken = false;
+    }
+    if (!spoken || !lineOpen()) {
+      showHeld();
+      return;
+    }
+    showOnSpeak.current = true;
+    if (heldShowTimer.current) clearTimeout(heldShowTimer.current);
+    heldShowTimer.current = setTimeout(showHeld, HELD_SHOW_MAX_MS);
   };
   const clearUndo = () => {
     if (!messagesRef.current.some((m) => m.undo)) return;
@@ -539,7 +638,11 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   // Closing the sheet ends the conversation too: the microphone and the voice stop, so nothing keeps running
   // out of sight (and "Hey JARVIS" is listening again at once).
   const closeTalk = () => {
+    showHeld();
     setTalkOpen(false);
+    pauseRef.current = null; // the X ends the conversation, a pause included: "Hey JARVIS" starts afresh
+    setPaused(false);
+    carryRef.current = null;
     expectingRef.current = false;
     silenceRef.current = 0;
     calledRef.current = false;
@@ -556,6 +659,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     messagesRef.current.filter((m) => m.tone !== 'error').slice(-8).map((m) => ({ role: m.role, text: m.text }));
   const listen = () => {
     if (!user) return;
+    if (pauseRef.current) return; // paused: the mic stays off until Resume
     if (dictation.isActive()) return; // the box's mic has the recogniser: he is writing, not talking to the orb
     if (lineOpen()) return; // the live line listens by itself, all the time
     // A short answer is expected only when JARVIS has just asked one thing (a card, a "which one?", an offer, an
@@ -848,7 +952,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     expectingRef.current = false;
     // "Hey JARVIS" said while JARVIS was already listening is a call, not an instruction: answer it here, at
     // once. With more after it ("Hey JARVIS, kal 5 baje…") only the rest is the instruction.
-    const text = withDictation(said.replace(WAKE_PHRASE, '').trim());
+    const text = withDictation(withCarry(said.replace(WAKE_PHRASE, '').trim()));
     if (!text) {
       greet();
       return;
@@ -1148,6 +1252,12 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       }
       return;
     }
+    if (pauseRef.current) {
+      // "Hey JARVIS" or the floating button while paused: he wants it back, and it carries on where it stopped.
+      openTalk();
+      resumeTalk();
+      return;
+    }
     setHeldVisible(false);
     noteHere('wake');
     markExchange(); // he called: a conversation is starting
@@ -1266,7 +1376,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
    *  would not open is tried again first, so the greeting comes through the line once it is connected (his ask,
    *  26 Nov 2026: "first make the voice connection, then say Namaste, Sir"). */
   const startLive = async (greet: boolean, opening?: string, tries = 1) => {
-    if (!user) return;
+    if (!user || pauseRef.current) return; // paused: the line stays closed until Resume
     let opened = false;
     const ok = await openLine({
       onHeard: (text, final) => {
@@ -1294,12 +1404,17 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         lastQuestion.current = text;
       },
       onSaid: (text) => {
+        showHeld(); // (a held line first, so the chat keeps the order things were said in)
         // The server's own line was shown when it was decided; the model's reading of it is not shown again.
         const norm = (s: string) => s.replace(/[\s.,!?।]+/g, ' ').trim().toLowerCase();
         if (lastLiveSay.current && norm(text) === norm(lastLiveSay.current)) return;
         push('jarvis', text);
       },
-      onTool: (callId, name, args, utterance) => fns.current.liveTool(name, args, utterance, callId),
+      onTool: (callId, name, args, utterance) => fns.current.liveTool(name, args, utterance, callId)
+        .then((output) => {
+          armHeldShow(output);
+          return output;
+        }),
       onCard: (view, label) => addAnswer(view as DataView, label || 'JARVIS'),
       onNote: (note) => {
         // The relay took a sentence back (he went on talking after the pause that sent it; the whole sentence follows
@@ -1309,6 +1424,18 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         // back with it done, it is shown as a notification with a chime, not spoken a second time.
         if (note.kind === 'acked') ackedTools.current.add(String(note.call_id || ''));
         if (note.kind === 'phase') setLivePhase(String(note.phase || ''));
+        // The relay closed the line itself (11 Dec 2026): quiet for half a minute (it rests; the wake word or a tap opens
+        // it again, and it costs nothing meanwhile), or the day's live minutes are used (his own listener from now on).
+        if (note.kind === 'line_end') {
+          lineEndedBy.current = String(note.why || 'idle');
+          voiceModeRef.current = false;
+          if (note.why === 'cap') {
+            setLiveCappedOn(new Date().toDateString());
+            push('jarvis', "Today's live voice time is used up; I'll listen the usual way till tomorrow.");
+          }
+        }
+        // His voice over JARVIS's ("बस, सुनो"): the voice was cut at the relay; the phone stops what it plays too.
+        if (note.kind === 'barge') stopSpeaking();
         if (note.kind === 'done') {
           // The session's own form did the work on the server (3 Dec 2026): the line goes into the chat, the lists
           // catch up, and when the relay had acked the order it is felt and seen rather than spoken.
@@ -1323,11 +1450,19 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
         setLive(s);
         if (s === 'open') opened = true;
         if (s === 'off') {
+          showHeld(); // nothing more will be said on this line: what it was going to say is shown
           setLiveSpeaking(false);
           setLivePhase('');
           if (reason !== 'no_session') prefetchLine(); // the next tap connects at once
           const wasEnding = endAfterSpeech.current;
           endAfterSpeech.current = false;
+          const endedBy = lineEndedBy.current;
+          lineEndedBy.current = '';
+          if (endedBy) {
+            // Closed on purpose by the relay: no "dropped" line, no reopening; "Hey JARVIS" listens again, the chat stays.
+            voiceModeRef.current = false;
+            return;
+          }
           // A line that dropped mid-conversation (the phone's network blinked) comes straight back by itself in voice
           // mode; only when that fails too is he told (his ask, 28 Nov 2026: never stuck).
           const dropped = reason === 'failed' && opened;
@@ -1337,18 +1472,21 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
             // (A line that never opened and is about to be tried again says nothing yet.)
             push('jarvis', 'The live line dropped. Tap the orb to carry on.', { tone: 'error' });
           }
-          // Voice mode: a line that closed only because it was quiet (or lived its full span) comes straight back,
-          // for as long as the app is in front and he has said something within the last while.
-          if ((reason === 'idle' || reason === 'expired') && !wasEnding && voiceModeRef.current && AppState.currentState === 'active'
+          // A line that lived its full span in the middle of a conversation comes straight back; one that closed because
+          // it was quiet rests (11 Dec 2026, his "no cost, only while listening and speaking"): the orb, a return to the
+          // app or "Hey JARVIS" bring it back.
+          if (reason === 'expired' && !wasEnding && voiceModeRef.current && AppState.currentState === 'active'
             && Date.now() - lastHeardAt.current < VOICE_MODE_SILENCE_MS) {
             setTimeout(() => fns.current.reopenLive(), 800);
           } else if (reason === 'idle' || reason === 'expired') {
-            voiceModeRef.current = false; // it rests now; the orb, a return to the app or "Hey JARVIS" bring it back
+            voiceModeRef.current = false;
           }
         }
       },
       onSpeaking: (on) => {
         setLiveSpeaking(on);
+        if (on) liveSpeakAt.current = nowMs();
+        if (on && showOnSpeak.current) showHeld(); // the voice has started the brain's line: now it is seen too
         // JARVIS has just finished a line: the conversation goes on for the quiet gap after it too (1 Dec 2026), so a
         // reminder or a count never lands the moment an answer ends; the gap does not count as him speaking.
         if (!on) markExchange(EXCHANGE_LIVE_MS, false);
@@ -1385,7 +1523,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
 
   /** Voice mode: the quiet line comes back without a word (he said nothing to answer). */
   const reopenLive = () => {
-    if (!user || !voiceModeRef.current || lineOpen() || live === 'connecting' || AppState.currentState !== 'active') return;
+    if (!user || pauseRef.current || !voiceModeRef.current || lineOpen() || live === 'connecting' || AppState.currentState !== 'active') return;
     if (!liveWanted) {
       voiceModeRef.current = false;
       return;
@@ -1404,7 +1542,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
    * silent replies; while JARVIS is only busy for a moment (speaking a reminder, thinking) the caller tries again.
    */
   const autoVoice = (greetFirst: boolean): 'started' | 'later' | 'no' => {
-    if (!user || !prefs.autoVoice || quietReplies) return 'no';
+    if (!user || !prefs.autoVoice || quietReplies || pauseRef.current) return 'no';
     if (nowMs() < voiceOffUntil.current || lineOpen() || live === 'connecting' || talkOpen) return 'no';
     if (nowMs() - wokeAtRef.current < 8000) return 'no'; // "Hey JARVIS" opened the app: that greeting is already on its way
     if (speaking || liveSpeaking || busy || voice.state === 'listening') return 'later';
@@ -1493,7 +1631,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
    *  handling show cards and decide what JARVIS says, and give the model that line to read back. */
   const liveTool = async (name: string, rawArgs: Record<string, unknown>, utterance = '', callId = ''): Promise<string> => {
     const heardSaid = String(rawArgs.said ?? '').trim();
-    const said = withDictation(heardSaid); // "Bol kar" on a message sheet: the sentence is the WhatsApp text for that person
+    // "Bol kar" on a message sheet: the sentence is the WhatsApp text for that person. Words he had half said before a
+    // pause lead it (11 Dec 2026).
+    const said = withDictation(withCarry(heardSaid));
     const args = said !== heardSaid ? { ...rawArgs, said } : rawArgs;
     // Every committed turn is forced into talk, so a cough, a half word or silence arrives too: nothing to do, and
     // nothing is said back (his go, 28 Nov 2026: no unasked speech).
@@ -1527,11 +1667,13 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     // so the silence never feels like a drop (his ask, 28 Nov 2026); the answer follows as soon as it is there.
     const startedAt = nowMs();
     const onIt = setTimeout(() => {
-      // One of the server's on-it lines ("Ji Sir, dekh raha hoon"), a different one each time; nothing about the answer
-      // itself. Only for a turn that is really taking a while: a one-round answer comes in 3-5 s and a PA says nothing
-      // for that long (his test, 28 Nov 2026: "ek pal… dekh raha hoon… boliye" before a 4 s answer was noise).
+      // One of the server's on-it lines, nothing about the answer itself, after the server's own wait for this line:
+      // on the GPT-Live line "एक second, देख रहा हूँ" past 1.5 s (his go, 11 Dec 2026); the older line keeps 6 s (his
+      // test, 28 Nov 2026: "ek pal… dekh raha hoon" before a 4 s answer was noise there). Never after the relay's own
+      // two-word ack of an order ("ठीक है, रख देता हूँ"): that already told him.
+      if (callId && ackedTools.current.has(callId)) return;
       if (lineOpen()) ackOnLine(replyLang() === 'hi' ? 'hi' : 'en');
-    }, 6000);
+    }, onItAfterMs());
     if (callId) toolRuns.current.add(callId);
     try {
       const card = waitingCard();
@@ -1569,6 +1711,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       while (!hasCollected() && nowMs() < until) await new Promise((r) => setTimeout(r, 60));
       const line = takeCollected() || d.say || '';
       lastLiveSay.current = line;
+      liveSayAt.current = nowMs();
       if (d.action === 'end') endAfterSpeech.current = true;
       if (acked || withdrawn) {
         const done = !!(d.booked || d.saved_now || d.reminder_saved);
@@ -2226,7 +2369,114 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     setDraft({ ...draftRef.current, ...patch });
   };
 
+  /**
+   * Pause (his ask, 11 Dec 2026): everything stops where it is and costs nothing: the line closes, the mic, "Hey
+   * JARVIS" and every spoken word are off, and the screen says "Paused". Where it was is kept for Resume: the part of
+   * JARVIS's line not yet said, his half-said words, a question JARVIS was waiting on, what they were talking about.
+   * What arrives meanwhile is kept on the strip, never said.
+   */
+  const pauseTalk = () => {
+    if (!user || pauseRef.current) return;
+    showHeld();
+    const lastJarvis = [...messagesRef.current].reverse().find((m) => m.role === 'jarvis' && m.tone !== 'error');
+    // JARVIS mid-sentence: the rest of that line (the phone's own voice keeps where it was cut; on the live line it
+    // is reckoned from when the voice started the brain's line). A short line is said again whole: a part of it
+    // from the middle sounded like JARVIS reading from nowhere (his test, 12 Dec 2026).
+    let rest: PauseSnap['rest'] = null;
+    if (speaking) {
+      stopSpeaking();
+      rest = restOfCutShort(60_000);
+    } else if (liveSpeaking && lastLiveSay.current) {
+      const line = lastLiveSay.current;
+      const lineMs = 600 + (line.length / 13) * 1000;
+      // Only while the voice can still be on that line: after it, what plays is a line of the voice's own.
+      if (nowMs() - liveSayAt.current < lineMs + 6000) {
+        const played = nowMs() - Math.max(liveSpeakAt.current, liveSayAt.current + 800);
+        const left = line.length <= SHORT_LINE_CHARS ? line : restAfter(line, Math.max(0, played - 1500));
+        rest = left ? { text: left, lang: langOfText(left) } : null;
+      }
+    }
+    const half = (voice.partial || livePartial).trim();
+    // A question of the brain's that is waiting on him (not the voice's own small talk, "What is the first thing
+    // today?", which it once asked again after a pause, 12 Dec 2026).
+    const waitingOnHim = !!draftRef.current || !!questionRef.current || !!choicesRef.current || !!offerRef.current
+      || (expectingRef.current && !!lastJarvis && (!liveWanted || lastJarvis.text === lastLiveSay.current));
+    pauseRef.current = {
+      at: nowMs(),
+      rest,
+      half,
+      asked: !rest && waitingOnHim && lastJarvis && /[?？]\s*$/.test(lastJarvis.text) ? lastJarvis.text : '',
+      topic: lastQuestion.current,
+    };
+    stopSpeaking();
+    cancelVoice();
+    dictation.cancel();
+    closeLine();
+    setLivePartial('');
+    voiceModeRef.current = false; // the quiet line is not reopened by itself while paused
+    setPaused(true);
+    Haptics.selectionAsync().catch(() => undefined);
+  };
+  /**
+   * Resume: carry on where it stopped. Paused for more than ten minutes,
+   * "Hum X ki baat kar rahe the, wahin se chalein?"; otherwise the rest of JARVIS's line, or its question asked again.
+   * His half-said words lead the sentence he finishes next. Then it listens, the line or the phone's own way.
+   */
+  const resumeTalk = () => {
+    const snap = pauseRef.current;
+    if (!snap) return;
+    pauseRef.current = null;
+    setPaused(false);
+    setSpeechQuiet(quietReplies); // at once: the line below is said before the effect catches up
+    noteHere('tap');
+    markExchange();
+    voiceOffUntil.current = 0;
+    carryRef.current = snap.half ? { text: snap.half, at: nowMs() } : null;
+    // What came meanwhile is not mentioned here (12 Dec 2026, his rule: nothing of the kind while we talk): it waits
+    // on the strip and is counted once the conversation ends.
+    let line = '';
+    let lang: SpeakLang = replyLang() === 'hi' ? 'hi' : 'en';
+    if (snap.topic && nowMs() - snap.at > RESUME_RECAP_MS) {
+      const t = twin(`We were talking about “${topicOf(snap.topic)}”. Shall we carry on from there?`,
+        `हम “${topicOf(snap.topic)}” की बात कर रहे थे, वहीं से चलें?`);
+      line = t.text;
+      lang = t.lang;
+    } else if (snap.rest) {
+      line = snap.rest.text;
+      lang = snap.rest.lang;
+    } else if (snap.asked) {
+      line = snap.asked;
+      lang = langOfText(snap.asked);
+    }
+    expectingRef.current = true;
+    silenceRef.current = 0;
+    voiceModeRef.current = prefs.autoVoice && liveWanted && AppState.currentState === 'active';
+    if (line) {
+      push('jarvis', line);
+      lastLiveSay.current = line;
+      liveSayAt.current = nowMs();
+    }
+    if (liveWanted) {
+      startLive(!!line, line || undefined).catch(() => (line ? say(line, { interrupt: true, lang, onDone: listen }) : listen()));
+      return;
+    }
+    if (line) say(line, { interrupt: true, lang, onDone: listen });
+    else listen();
+  };
+  /** His half-said words from before a pause lead the sentence he finishes after it (once, and only soon after). */
+  const withCarry = (text: string) => {
+    const c = carryRef.current;
+    if (!c || !text.trim()) return text; // nothing said (a cough on the line): the words wait for the real sentence
+    carryRef.current = null;
+    if (nowMs() - c.at > CARRY_FOR_MS) return text;
+    return text.toLowerCase().startsWith(c.text.toLowerCase()) ? text : `${c.text} ${text}`;
+  };
+
   const micPress = () => {
+    if (pauseRef.current) {
+      resumeTalk(); // a tap while paused carries on where it stopped
+      return;
+    }
     noteHere('tap');
     markExchange(); // he reached for JARVIS: a conversation is starting
     voiceOffUntil.current = 0; // a tap after "suno mat": he wants it back
@@ -2252,8 +2502,13 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
       startLive(false).catch(() => listen());
       return;
     }
+    if (voice.state === 'listening' && voice.partial.trim()) {
+      // A tap while his words are on the screen means "that's it": they go now, the think time not waited out.
+      voice.sendNow();
+      return;
+    }
     if (voice.state === 'listening') {
-      // A tap while listening means "stop": drop whatever was half-heard and rest until the next tap or "Hey JARVIS".
+      // A tap while listening, nothing said yet, means "stop": rest until the next tap or "Hey JARVIS".
       expectingRef.current = false;
       silenceRef.current = 0;
       cancelVoice();
@@ -2343,6 +2598,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     stopSpeaking();
     messagesRef.current = [];
     setMessages([]);
+    chat.hide(); // the screen only: the lines stay on the server, and scrolling up brings them back
     setDraft(null);
     previousRef.current = '';
     expectingRef.current = false;
@@ -2451,6 +2707,9 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     if (!offer || offer.id === presentedOffer.current || busy || speakingAny || live === 'connecting' || exchanging || locked || offersMuted) return;
     const justWoke = Date.now() - wokeAtRef.current < 8000 && !voice.partial;
     if (listening && !justWoke && !liveOn) return;
+    // On an open line where he has been talking, the count is never put between his sentences (12 Dec 2026, his rule):
+    // it is asked once the line has closed (this runs again then). At the start of a talk (the greeting) it may lead.
+    if (liveOn && !justWoke && Date.now() - lastHeardAt.current < TALKED_ON_LINE_MS) return;
     presentedOffer.current = offer.id;
     const kick = setTimeout(() => {
       if (listening && !liveOn) cancelVoice();
@@ -2486,7 +2745,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     // While JARVIS LISTENS (or is thinking), or the box's mic writes, the background microphone steps aside. While
     // JARVIS SPEAKS it stays on, only to hear whether he starts talking over the voice (barge-in); it does not judge
     // "Hey JARVIS" then.
-    if (listening || busy || dictation.active) {
+    // Paused by him (11 Dec 2026): "Hey JARVIS" is off too, for as long as the app is there to keep renewing it.
+    if (listening || busy || dictation.active || paused) {
       // The pause expires by itself after a minute (so a closed app can never leave "Hey JARVIS" deaf);
       // keep renewing it for as long as JARVIS really is listening.
       wakePause();
@@ -2495,7 +2755,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     }
     wakeResume();
     return undefined;
-  }, [listening, busy, dictation.active, prefs.wakeWordEnabled]);
+  }, [listening, busy, dictation.active, paused, prefs.wakeWordEnabled]);
 
   // The next line's session is kept fresh all the while the app is in front (every few minutes, and on each return),
   // so a tap on the orb connects at once instead of fetching a session first (his ask, 28 Nov 2026).
@@ -2515,15 +2775,17 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, [user, liveWanted]);
 
   // A conversation is going on while JARVIS speaks, thinks or has the recogniser open, and while he has spoken
-  // within the last moments or the opening greeting is on its way (an exchange): nothing new is said or shown over
-  // it, and it is counted once the conversation ends (his rule, 25 Nov 2026). In voice mode the line stays open
-  // behind the home all the while (26 Nov 2026), so an open line alone does not count: once he has been quiet for
-  // a while, reminders and messages come as they always did.
+  // within the last moments or the opening greeting is on its way (an exchange): nothing new is said over it, and
+  // what came is counted once the conversation ends (his rule, 25 Nov 2026). The live line counts the whole time it
+  // is open, between sentences too: it is listening, and it closes by itself after half a minute of quiet (12 Dec
+  // 2026, his test: "a reminder came in the middle of my long instruction… give it when I ended it, or when nobody
+  // is speaking or listening"). So does the chat while it is on screen.
   useEffect(() => {
     const micOpen = voice.state === 'listening';
-    // A mute ("nahi" to the count, mid-conversation) keeps the engine quiet the same way a conversation does.
-    setTalking(micOpen || speakingAny || busy !== '' || exchanging || offersMuted);
-  }, [voice.state, speakingAny, busy, exchanging, offersMuted, setTalking]);
+    // A mute ("nahi" to the count, mid-conversation) keeps the engine quiet the same way a conversation does, and so
+    // does a pause: what comes meanwhile is kept on the strip, counted at Resume, never said.
+    setTalking(micOpen || speakingAny || busy !== '' || exchanging || offersMuted || paused || live !== 'off' || talkOpen);
+  }, [voice.state, speakingAny, busy, exchanging, offersMuted, paused, live, talkOpen, setTalking]);
 
   // Voice mode when the app comes up (his ask, 26 Nov 2026): at a cold start, and again whenever the app comes back
   // to the front (the line is closed while it is away). The fingerprint lock, a tapped notification and "Hey JARVIS"
@@ -2676,7 +2938,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
   }, [user]);
 
   const orb: OrbState = busy ? 'thinking' : speakingAny ? 'speaking' : listening ? 'listening' : 'idle';
-  const status = dictation.active ? 'Writing what you say… tap the mic when done, then send'
+  const status = paused ? 'Paused · tap the orb or ▶ to carry on'
+    : dictation.active ? 'Writing what you say… tap the mic when done, then send'
     : quietReplies && listening ? 'In a meeting · listening, replies on screen only'
     : quietReplies && busy ? 'Thinking… (replies on screen only)'
     : live === 'connecting' ? 'Connecting…'
@@ -2685,6 +2948,8 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
     : liveOn && livePhase === 'hearing' ? 'Hearing you…'
     : liveOn ? 'Listening… just speak · say “bas” or tap ✕ to end'
     : listening && voice.longMode ? 'Listening… say “bas” when you’re done'
+    : listening && voice.waitKind === 'hold' ? 'Take your time… I’m listening'
+    : listening && voice.waitKind === 'think' ? 'Say more, or tap Send · “bas” sends now'
     : listening ? 'Listening…'
     : busy === 'searching' ? 'Searching the internet…'
     : busy === 'thinking' ? 'Thinking…'
@@ -2698,9 +2963,17 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
 
   const value: ConversationValue = {
     messages, draft, draftError, busy, speaking: speakingAny, listening, partial: voice.partial || livePartial, orb, status, level,
+    waitKind: voice.waitKind, wait: voice.wait, sendNow: voice.sendNow, paused, pause: pauseTalk, resume: resumeTalk,
     answers, removeAnswer, clearAnswers, showView, itemToOpen, clearItemToOpen, talkOpen, talkOpenedAt, talkMode, openTalk, closeTalk,
     micPress, focusItem, dictateTo, send, editDraft, cancelDraft, save, undo, clear, greet,
     dictating: dictation.active, dictated: dictation.text, startDictation, stopDictation: dictation.stop,
+    earlier: chat.days, earlierMore: chat.more, earlierLoading: chat.loading,
+    loadEarlier: () => void chat.loadOlder(new Set(messagesRef.current.map((m) => m.id))),
+    forgetChat: () => {
+      messagesRef.current = [];
+      setMessages([]);
+      return chat.forgetAll();
+    },
   };
   return <ConversationContext.Provider value={value}>{children}</ConversationContext.Provider>;
 }

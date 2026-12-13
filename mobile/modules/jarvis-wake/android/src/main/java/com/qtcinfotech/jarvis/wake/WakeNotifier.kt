@@ -103,7 +103,14 @@ class WakeNotifier(private val context: Context) {
         return PendingIntent.getActivity(context, code, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun icon(): Int = context.applicationInfo.icon
+    /** The bar's small icon: the logo's white outline (res/drawable/notification_icon, written by the notifications
+     *  plugin from assets/notification-icon.png); the app's own icon only if an older build lacks it. */
+    private val smallIcon: Int by lazy {
+        context.resources.getIdentifier("notification_icon", "drawable", context.packageName).takeIf { it != 0 }
+            ?: context.applicationInfo.icon
+    }
+
+    private fun icon(): Int = smallIcon
 
     private fun builder(channel: String): Notification.Builder =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(context, channel)

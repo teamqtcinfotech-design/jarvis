@@ -629,6 +629,17 @@ export interface MemoryItem {
   created_at: string;
 }
 
+/** One conversation as JARVIS remembers it (the diary, 11 Dec 2026): what was talked about, and what was left open. */
+export interface TalkItem {
+  id: number;
+  day: string;
+  started_at: string;
+  ended_at: string;
+  text: string;
+  open: string;
+  topics: string;
+}
+
 /** One thing JARVIS has learned (or been told) about how this person works, in plain words. */
 export interface HabitItem {
   key: string;

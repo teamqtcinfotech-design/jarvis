@@ -33,18 +33,21 @@ import kotlin.math.sin
  * Not a card: a strip of dark glass rises from the bottom edge and fades out upwards. In it, a small reactor
  * core with rings turning around it throws beams of light up across the screen, and glowing voice waves run
  * from edge to edge through it. The waves move with his voice while JARVIS listens, ripple fast while it
- * thinks, and roll while it speaks. The line being said sits underneath. A tap anywhere on it stops JARVIS.
+ * thinks, and roll while it speaks. The line being said sits underneath. A tap anywhere on it stops JARVIS;
+ * its Pause button (11 Dec 2026, his ask) holds the conversation where it is, at no cost, until "Carry on".
  *
  * Needs "Display over other apps". It cannot appear over the lock screen (Android forbids it); there the
  * voice alone carries on.
  */
-class OverlayOrb(private val context: Context, private val onStop: () -> Unit) {
+class OverlayOrb(private val context: Context, private val onPause: (() -> Unit)? = null, private val onStop: () -> Unit) {
     private val main = Handler(Looper.getMainLooper())
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var root: FrameLayout? = null
     private var hud: HudView? = null
     private var status: TextView? = null
     private var line: TextView? = null
+    private var pauseButton: TextView? = null
+    private var isPaused = false
     private var shown = false
 
     private fun dp(v: Float): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, context.resources.displayMetrics).toInt()
@@ -84,6 +87,8 @@ class OverlayOrb(private val context: Context, private val onStop: () -> Unit) {
 
     fun hide() {
         main.post {
+            isPaused = false
+            pauseButton?.text = "❚❚  Pause"
             if (!shown) return@post
             shown = false
             try {
@@ -95,7 +100,22 @@ class OverlayOrb(private val context: Context, private val onStop: () -> Unit) {
         }
     }
 
+    /** Paused (the line closed, nothing heard or said) or carrying on: the strip says which, the button the other. */
+    fun paused(on: Boolean) {
+        main.post {
+            isPaused = on
+            pauseButton?.text = if (on) "▶  Carry on" else "❚❚  Pause"
+            if (on) {
+                hud?.state = "idle"
+                hud?.voice = 0f
+                status?.text = "PAUSED"
+                line?.text = "Paused. Tap Carry on when you're ready."
+            }
+        }
+    }
+
     private fun apply(text: String?, state: String?) {
+        if (isPaused) return // nothing a closing line still reports changes the paused strip
         if (text != null) line?.text = if (text == "…") "" else text
         if (state != null) {
             hud?.state = state
@@ -167,8 +187,28 @@ class OverlayOrb(private val context: Context, private val onStop: () -> Unit) {
             bottomMargin = dp(12f)
         })
 
+        // Pause / Carry on, bottom left: its own tap (the rest of the strip still stops JARVIS).
+        val pauseView = onPause?.let { toggle ->
+            TextView(context).apply {
+                text = "❚❚  Pause"
+                setTextColor(Color.rgb(143, 233, 255))
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+                contentDescription = "Pause or carry on"
+                setOnClickListener { toggle() }
+            }.also {
+                frame.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                    gravity = Gravity.BOTTOM or Gravity.START
+                    leftMargin = dp(10f)
+                    bottomMargin = dp(4f)
+                })
+            }
+        }
+
         frame.setOnClickListener { onStop() }  // "to stop, tap it"
         root = frame
+        pauseButton = pauseView
         hud = view
         status = statusView
         line = lineView

@@ -50,11 +50,36 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     private val accent: String get() = prefs.getString(WakeBus.KEY_VOICE_ACCENT, "hi-IN") ?: "hi-IN"
     /** The language JARVIS is speaking to him: the server says so with every reply; before the first, the app's last word. */
     private var replyLang: String = prefs.getString(WakeBus.KEY_REPLY_LANG, "en") ?: "en"
-    private val overlay = OverlayOrb(context) { end() }
+    private val overlay = OverlayOrb(context, onPause = { main.post { if (paused) resume() else pause() } }) { end() }
+    // Pause (his ask, 11 Dec 2026): nothing heard or said until "Carry on"; where it was is kept (see Resume.kt).
+    @Volatile private var paused = false
+    private var pausedAt = 0L
+    private var pauseToken = 0
+    private var rest = ""
+    private var restLang = "hi-IN"
+    private var asked = ""
+    /** The line being spoken right now (for the rest of it after a pause), and his last sentence (the recap's topic). */
+    private var speakingText = ""
+    private var speakingLang = "hi-IN"
+    private var speakingSince = 0L
+    private var speakingNow = false
+    private var lastSay = ""
+    private var lastHeard = ""
+
+    private fun freshPause() {
+        paused = false
+        pauseToken += 1
+        rest = ""
+        asked = ""
+        lastSay = ""
+        lastHeard = ""
+        speakingNow = false
+    }
 
     fun start() {
         if (active) return
         active = true
+        freshPause()
         WakeBus.inConversation = true
         silenceRounds = 0
         retries = 0
@@ -75,6 +100,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     fun startAbout(about: JSONObject) {
         if (active) return
         active = true
+        freshPause()
         WakeBus.inConversation = true
         silenceRounds = 0
         retries = 0
@@ -92,6 +118,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     fun startListening() {
         if (active) return
         active = true
+        freshPause()
         WakeBus.inConversation = true
         silenceRounds = 0
         retries = 0
@@ -111,9 +138,57 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         patient = true
     }
 
+    /** Pause: the recogniser and the voice stop where they are, "Hey JARVIS" stays off, and where it was is kept.
+     *  Nobody back within Resume.PAUSE_MAX_MS: the conversation ends, so "Hey JARVIS" listens again. */
+    private fun pause() {
+        if (!active || paused) return
+        paused = true
+        pausedAt = System.currentTimeMillis()
+        rest = if (speakingNow && speakingText.isNotBlank()) Resume.restAfter(speakingText, pausedAt - speakingSince) else ""
+        restLang = speakingLang
+        asked = if (rest.isEmpty() && patient && lastSay.trim().endsWith("?")) lastSay.trim() else ""
+        listenRound += 1  // the safety timer of the round being heard is void
+        try {
+            recognizer?.cancel()
+        } catch (_: Throwable) {
+        }
+        if (speakingNow) TtsEngine.stop()  // its "done" is not the end of the line while paused (speakThen)
+        speakingNow = false
+        overlay.paused(true)
+        notifier.showConversation("Paused")
+        val token = ++pauseToken
+        main.postDelayed({ if (paused && token == pauseToken) end() }, Resume.PAUSE_MAX_MS)
+    }
+
+    /** Carry on: what was left is said first (after a long pause, "wahin se chalein?"), then it listens. */
+    private fun resume() {
+        if (!active || !paused) return
+        paused = false
+        pauseToken += 1
+        overlay.paused(false)
+        val hindi = replyLang == "hi"
+        val (line, lang) = when {
+            lastHeard.isNotEmpty() && System.currentTimeMillis() - pausedAt > Resume.RECAP_AFTER_MS ->
+                Resume.recap(lastHeard, hindi) to (if (hindi) "hi-IN" else accent)
+            rest.isNotEmpty() -> rest to restLang
+            asked.isNotEmpty() -> asked to (if (Resume.isHindi(asked)) "hi-IN" else accent)
+            else -> "" to accent
+        }
+        rest = ""
+        asked = ""
+        silenceRounds = 0
+        retries = 0
+        patient = true
+        overlay.show(line.ifEmpty { "…" }, if (line.isEmpty()) "listening" else "speaking")
+        notifier.showConversation(if (line.isEmpty()) "Listening…" else "JARVIS: $line")
+        speakThen(line, null, lang) { listen() }
+    }
+
     fun end() {
         if (!active) return
         active = false
+        paused = false
+        pauseToken += 1
         WakeBus.inConversation = false  // "Hey JARVIS" listens again from this moment
         overlay.hide()
         main.post {
@@ -158,6 +233,21 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
 
     private fun handle(resp: JSONObject?) {
         if (!active) return
+        if (paused) {
+            // Paused while the server worked: its line was never said; carrying on says it whole.
+            if (resp != null) {
+                val say = resp.optString("say", resp.optString("show")).trim()
+                if (say.isNotEmpty()) {
+                    val hindi = resp.optString("say_lang") == "hi"
+                    replyLang = if (hindi) "hi" else "en"
+                    rest = say
+                    restLang = if (hindi) "hi-IN" else accent
+                    asked = ""
+                    lastSay = say
+                }
+            }
+            return
+        }
         if (resp == null) {
             sayOwn("Sorry $address, I couldn't reach the server.", "माफ़ कीजिए $addressHi, सर्वर से संपर्क नहीं हो पाया।") { end() }
             return
@@ -175,6 +265,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
             notifier.showConversation("JARVIS: $show")
             overlay.update(show, "speaking")
         }
+        lastSay = say
         speakThen(say, resp.optString("fallback", show), lang) {
             val overTalked = barged
             barged = false
@@ -187,8 +278,15 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
             onDone()
             return
         }
+        speakingText = text
+        speakingLang = lang
+        speakingSince = System.currentTimeMillis()
+        speakingNow = true
         TtsEngine.speakThen(TtsEngine.Request("conv-" + System.nanoTime(), text, fallback, lang, 0.95f)) {
-            main.post(onDone)
+            main.post {
+                speakingNow = false
+                if (!paused) onDone()  // a line stopped by Pause does not go on to listen
+            }
         }
     }
 
@@ -204,9 +302,9 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     }
 
     private fun listen(waited: Int = 0) {
-        if (!active) return
+        if (!active || paused) return
         main.post {
-            if (!active) return@post
+            if (!active || paused) return@post
             // The wake-word service keeps the microphone while JARVIS talks (for barge-in); let it go first.
             if (WakeBus.micHeld && waited < 400) {
                 main.postDelayed({ listen(waited + 40) }, 40)
@@ -278,7 +376,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
 
         override fun onResults(results: Bundle?) {
             listenRound += 1  // answered: the safety timer for this round is void
-            if (!active) return
+            if (!active || paused) return
             val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
             if (heard.isEmpty()) {
                 silence()
@@ -310,12 +408,13 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
             }
             heardAnything = true
             WakeBus.notePresent(context)  // he spoke to JARVIS: he is here
+            lastHeard = text
             send(text)
         }
 
         override fun onError(error: Int) {
             listenRound += 1
-            if (!active) return
+            if (!active || paused) return
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> silence()
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> end()

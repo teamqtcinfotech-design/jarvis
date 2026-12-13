@@ -26,9 +26,24 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newSingleThreadExecutor()
     private val prefs = WakeBus.prefs(context)
-    private val overlay = OverlayOrb(context) { end() }
+    private val overlay = OverlayOrb(context, onPause = { main.post { if (paused) resume() else pause() } }) { end() }
     @Volatile var active = false
         private set
+    // Pause (his ask, 11 Dec 2026): the line is closed (no cost) and nothing is heard or said until "Carry on".
+    @Volatile private var paused = false
+    private var pausedAt = 0L
+    private var pauseToken = 0
+    /** What carrying on says first: the rest of the line JARVIS was in, or the question it was waiting on. */
+    private var rest = ""
+    private var asked = ""
+    /** His words so far when he paused mid-sentence: they lead the sentence he finishes after it. */
+    @Volatile private var carry = ""
+    private var heardPartial = ""
+    /** The line JARVIS was given to say last, and when the voice started speaking it. */
+    @Volatile private var lastSay = ""
+    @Volatile private var lastSayAt = 0L
+    private var speakingNow = false
+    private var speakingSince = 0L
     /** The line could not open (no live voice on this server, no token, no network): the caller falls back. */
     @Volatile var onFailed: (() -> Unit)? = null
 
@@ -68,12 +83,25 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
         choices = null
         history.clear()
         endAfterSpeech = false
+        paused = false
+        rest = ""
+        asked = ""
+        carry = ""
+        heardPartial = ""
+        lastSay = ""
+        speakingNow = false
         awaiting = about?.let { "JARVIS asked: \"${it.optString("question")}\" about \"${it.optString("title")}\"" } ?: ""
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         privateOk = !km.isKeyguardLocked || prefs.getBoolean(WakeBus.KEY_SPEAK_LOCKED, false)
         overlay.show(about?.optString("question")?.ifEmpty { "…" } ?: "…", "thinking")
         notifier.showConversation("Listening…")
         LiveVoice.nativeHandler = { event, data -> onEvent(event, data) }
+        openLine(greeting = null, greet = greet)
+    }
+
+    /** Open the line (the session from the server, then LiveVoice). greeting: the first line said (carrying on after a
+     *  pause); null = the server's own greeting when greet, else none. */
+    private fun openLine(greeting: String?, greet: Boolean) {
         net.execute {
             val cfg = Api.get(context, "/assistant/live/session/" + (if (privateOk) "" else "?private_ok=0"), 15000)
             val session = cfg?.optJSONObject("session")
@@ -91,7 +119,7 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
                 .put("bargeLevel", 1200)
                 .put("idleSeconds", cfg.optInt("idle_seconds", 45))
                 .put("maxSeconds", cfg.optInt("max_seconds", 14 * 60))
-                .put("greeting", if (greet) cfg.optString("greeting") else "")
+                .put("greeting", greeting ?: if (greet) cfg.optString("greeting") else "")
             val ok = try {
                 LiveVoice.start(context, config)
             } catch (e: Throwable) {
@@ -109,9 +137,58 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
         next?.invoke()
     }
 
+    /** Pause: the line closes where it is (no cost), "Hey JARVIS" stays off, and where it was is kept for carrying on.
+     *  Nobody back within Resume.PAUSE_MAX_MS: the conversation ends, so "Hey JARVIS" listens again. */
+    private fun pause() {
+        if (!active || paused) return
+        paused = true
+        pausedAt = System.currentTimeMillis()
+        // Only while the voice can still be on the brain's line: after it, what plays is a line of the voice's own.
+        val lineMs = 600L + lastSay.length * 1000L / 13
+        rest = if (speakingNow && lastSay.isNotBlank() && pausedAt - lastSayAt < lineMs + 6000) {
+            Resume.restAfter(lastSay, pausedAt - maxOf(speakingSince, lastSayAt + 800))
+        } else ""
+        val waiting = awaiting.isNotEmpty() || pending != null || choices != null || about != null
+        asked = if (rest.isEmpty() && waiting && lastSay.trim().endsWith("?")) lastSay.trim() else ""
+        carry = heardPartial.trim()
+        heardPartial = ""
+        speakingNow = false
+        overlay.paused(true)
+        notifier.showConversation("Paused")
+        try {
+            if (LiveVoice.open) LiveVoice.stop("pause")
+        } catch (_: Throwable) {
+        }
+        val token = ++pauseToken
+        main.postDelayed({ if (paused && token == pauseToken) end() }, Resume.PAUSE_MAX_MS)
+    }
+
+    /** Carry on: the line opens again and says first what was left (after a long pause, "wahin se chalein?"). */
+    private fun resume() {
+        if (!active || !paused) return
+        paused = false
+        pauseToken += 1
+        overlay.paused(false)
+        val topic = history.lastOrNull { it.optString("role") == "user" }?.optString("text").orEmpty()
+        val line = when {
+            topic.isNotEmpty() && System.currentTimeMillis() - pausedAt > Resume.RECAP_AFTER_MS ->
+                Resume.recap(topic, hindiNow() || Resume.isHindi(lastSay))
+            rest.isNotEmpty() -> rest
+            asked.isNotEmpty() -> asked
+            else -> ""
+        }
+        rest = ""
+        asked = ""
+        overlay.show(line.ifEmpty { "…" }, "thinking")
+        notifier.showConversation("Listening…")
+        openLine(greeting = line, greet = false)
+    }
+
     fun end() {
         if (!active) return
         active = false
+        paused = false
+        pauseToken += 1
         if (LiveVoice.nativeHandler != null) LiveVoice.nativeHandler = null
         WakeBus.inConversation = false  // "Hey JARVIS" listens again from this moment
         overlay.hide()
@@ -128,7 +205,7 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
 
     // ------------------------------------------------------------------ what the line reports
     private fun onEvent(event: String, data: JSONObject) {
-        if (!active) return
+        if (!active || paused) return // paused: the line closing (and anything it still reports) is not the end
         when (event) {
             "state" -> when (data.optString("state")) {
                 "open" -> overlay.update(null, "listening")
@@ -138,7 +215,10 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
                     if (reason == "failed" && history.isEmpty()) main.post { fail() } else end()
                 }
             }
-            "heard" -> if (data.optBoolean("final")) {
+            "heard" -> if (!data.optBoolean("final")) {
+                heardPartial = data.optString("text")  // his words so far, kept if he pauses mid-sentence
+            } else {
+                heardPartial = ""
                 val text = data.optString("text").trim()
                 if (text.isNotEmpty()) {
                     WakeBus.notePresent(context)  // he spoke to JARVIS: he is here
@@ -156,9 +236,14 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
                 }
             }
             "listening" -> if (data.optBoolean("on")) overlay.update(null, "listening")
-            "speaking" -> if (!data.optBoolean("on") && endAfterSpeech) {
-                endAfterSpeech = false
-                end()
+            "speaking" -> {
+                val on = data.optBoolean("on")
+                if (on && !speakingNow) speakingSince = System.currentTimeMillis()
+                speakingNow = on
+                if (!on && endAfterSpeech) {
+                    endAfterSpeech = false
+                    end()
+                }
             }
             "level" -> overlay.level((20.0 * Math.log10(maxOf(1.0, data.optDouble("level", 0.0)) / 300.0)).toFloat())
             "tool" -> {
@@ -173,6 +258,16 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
                         Log.w(TAG, "live tool failed: ${e.message}")
                         JSONObject().put("error", "Something went wrong.").toString()
                     }
+                    val say = try { JSONObject(out).optString("say").trim() } catch (_: Throwable) { "" }
+                    if (say.isNotEmpty()) {
+                        lastSay = say
+                        lastSayAt = System.currentTimeMillis()
+                    }
+                    if (paused) {
+                        // Paused while the brain worked: its line was never said; carrying on says it whole.
+                        if (say.isNotEmpty()) main.post { if (paused) { rest = say; asked = "" } }
+                        return@execute
+                    }
                     LiveVoice.toolResult(callId, out)
                 }
             }
@@ -182,7 +277,16 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
 
     // ------------------------------------------------------------------ a form the model filled
     private fun runTool(name: String, args: JSONObject): String {
-        val said = args.optString("said").trim()
+        var said = args.optString("said").trim()
+        val before = carry
+        if (before.isNotEmpty() && said.isNotEmpty()) {
+            // Words he had half said when he paused lead the sentence he finished after carrying on.
+            carry = ""
+            if (!said.lowercase().startsWith(before.lowercase())) {
+                said = "$before $said"
+                args.put("said", said)
+            }
+        }
         val ab = about
         if (ab != null && ab.optString("kind") == "offer" && said.isNotEmpty()) {
             // The count was asked ("Sir, ek reminder hai. Kya main bataun?"): a yes reads the first one with its
