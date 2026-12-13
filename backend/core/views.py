@@ -797,6 +797,10 @@ class LiveSessionView(APIView):
 
     def get(self, request):
         private_ok = request.query_params.get("private_ok", "1") != "0"
+        limit = settings.JARVIS_LIVE_DAILY_MINUTES * 60
+        if limit and ai_usage.live_seconds_today(request.user) >= limit:
+            # The day's limit is used (11 Dec 2026, his cap): the phone's own listener answers until tomorrow.
+            return error("live_cap", "Today's live voice time is used up; the usual way works till tomorrow.", 429)
         try:
             # The phone's own sign-in token opens JARVIS's relay (the GPT-Live line, 30 Nov 2026); the OpenAI key never leaves here.
             config = livevoice.session_config(request.user, include_private=private_ok, phone_token=str(request.auth or ""))
@@ -1009,8 +1013,52 @@ class MemoryListView(APIView):
 class MemoryDetailView(APIView):
     permission_classes = [IsMDOrPA]
 
+    def patch(self, request, memory_id):
+        s = MemoryInputSerializer(data=request.data)
+        s.is_valid(raise_exception=True)
+        return Response(services.edit_memory(request.user, memory_id, s.validated_data["text"]))
+
     def delete(self, request, memory_id):
         services.delete_memory(request.user, memory_id)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class TalkListView(APIView):
+    """The speaker's own conversations as JARVIS remembers them (core/memory.py): see, or forget all at once."""
+    permission_classes = [IsMDOrPA]
+
+    def get(self, request):
+        return Response({"results": services.list_talks(request.user)})
+
+    def delete(self, request):
+        return Response({"forgotten": services.forget_talks(request.user)})
+
+
+class ChatLinesView(APIView):
+    """The chat screen's lines, kept on the server by day (owner-only, encrypted): the phone saves what it shows, and
+    loads a day at a time (?before=YYYY-MM-DD for the day before the oldest one on screen)."""
+    permission_classes = [IsMDOrPA]
+
+    def get(self, request):
+        raw = request.query_params.get("before", "")
+        try:
+            before = date.fromisoformat(raw) if raw else None
+        except ValueError:
+            return Response({"detail": "before must be YYYY-MM-DD"}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(services.chat_day(request.user, before))
+
+    def post(self, request):
+        return Response({"saved": services.save_chat_lines(request.user, request.data.get("lines"))})
+
+    def delete(self, request):
+        return Response({"forgotten": services.forget_chat(request.user)})
+
+
+class TalkDetailView(APIView):
+    permission_classes = [IsMDOrPA]
+
+    def delete(self, request, talk_id):
+        services.delete_talk(request.user, talk_id)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 

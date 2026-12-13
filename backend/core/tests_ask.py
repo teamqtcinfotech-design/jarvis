@@ -84,7 +84,7 @@ class AnswerPathTests(BaseCase):
         # The strongest model, the lookups on the table, the question at the end.
         first = client.requests[0]
         self.assertEqual(first["model"], settings.JARVIS_AI_ASK_MODEL)  # Opus, or GPT-6.2 Astra when GPT thinks
-        self.assertEqual({t["name"] for t in first["tools"]}, {"diary", "next_up", "person", "waiting", "item", "search", "panel", "counts", "staff"})
+        self.assertEqual({t["name"] for t in first["tools"]}, {"diary", "next_up", "person", "waiting", "item", "search", "panel", "counts", "staff", "team", "past_talks"})
         self.assertIn("meri agli meeting kaunsi hai", first["messages"][0]["content"])
         # The item spoken about is the cursor: "isko hata do" / "iske baad kya" next will mean it.
         last = services.last_view(self.md)

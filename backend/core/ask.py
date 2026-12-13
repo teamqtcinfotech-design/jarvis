@@ -22,7 +22,7 @@ from django.utils import timezone
 from . import ai_brain, ai_usage, brains, datacards, memory, scheduling, services
 from . import timeutils as tu
 from .taskpanel.client import get_client as tp_client
-from .models import AiUsage, Alert, Contact, Memory, StaffMember, Status
+from .models import AiUsage, Alert, Contact, Memory, StaffMember, Status, User
 
 log = logging.getLogger("jarvis.ask")
 
@@ -91,6 +91,12 @@ TOOLS = [
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "staff", "description": "The company's STAFF, which is also the team ('meri team', 'mere log'): everyone in the staff panel (the staff directory) plus the few with JARVIS accounts (the PA, under department Team), with department, level, leave and open panel tasks, counted by department. Use for 'kitne staff hain', 'staff mein kaun kaun hai', 'team mein kaun hai', 'Accounts mein kaun hai', 'kaun chhutti par hai'.",
      "input_schema": {"type": "object", "properties": {"department": {"type": "string", "description": "only this department, else everyone"}}}},
+    {"name": "team", "description": "How the team is doing: for each person on the staff, their open work, late work, and what they finished today and in the last 7 days, with totals; the most late first. Use for 'team ki progress', 'kaun peeche hai', 'staff ka kaam kaisa chal raha hai', 'is hafte kisne kitna kiya', 'accounts team kaisi chal rahi hai'.",
+     "input_schema": {"type": "object", "properties": {"department": {"type": "string", "description": "only this department, else everyone"}}}},
+    {"name": "past_talks", "description": "The diary of past conversations with the speaker, older than the week in <recent_talks> too: what was talked about, decided and left open, newest first. Use for 'pichle mahine Mehta ji ke baare mein kya baat hui thi', 'humne GST pe kab discuss kiya tha'.",
+     "input_schema": {"type": "object", "properties": {"words": {"type": "string", "description": "a person or subject ('Mehta ji', 'GST'); '' for all"},
+                                                       "date_from": {"type": "string", "description": "YYYY-MM-DD, or ''"},
+                                                       "date_to": {"type": "string", "description": "YYYY-MM-DD, or ''"}}}},
 ]
 
 _DAY_WORDS = {"today": 0, "aaj": 0, "tomorrow": 1, "kal": 1, "day after": 2, "day after tomorrow": 2, "parso": 2,
@@ -521,7 +527,9 @@ def _staff(f: _Facts, a: dict) -> dict:
     the screen never disagree (his test, 28 Nov 2026: the card said 8 teams, the voice said 7)."""
     from . import listviews  # noqa: PLC0415 — listviews builds on datacards, which builds on this module
 
-    dept = " ".join(str(a.get("department") or "").split())
+    dept, missed = _department_asked(a)
+    if missed:
+        return missed
     rows = listviews.people_view(f.user, {"group": dept, "filter": "", "who": ""}).get("rows") or []
     by_dept: dict[str, int] = {}
     for r in rows:
@@ -532,8 +540,97 @@ def _staff(f: _Facts, a: dict) -> dict:
             "note": "the staff card's own list: the panel's directory plus the team members with JARVIS accounts" if not dept else ""}
 
 
+def _department_asked(a: dict) -> tuple[str, dict | None]:
+    """The department a lookup asked for, as the staff card names it; with a word that names no department, the answer
+    the brain gets instead (no people, the real department names) — never the whole staff under another name."""
+    from . import listviews  # noqa: PLC0415
+
+    said = " ".join(str(a.get("department") or "").split())
+    if not said:
+        return "", None
+    named = listviews.department_named(said)
+    if named:
+        return named, None
+    known = sorted(set(listviews._departments().values()))  # noqa: SLF001
+    return "", {"count": 0, "people": [], "note": f"no department called '{said}'; the departments are: {', '.join(known) or 'none'}"}
+
+
+def _team(f: _Facts, a: dict) -> dict:
+    """How the team is doing (11 Dec 2026, his "team progress" / "kaun peeche hai"): for each person on the staff card,
+    their open and late work and what they finished today and in the last seven days. The same people and the same
+    open counts as the staff card; the finished counts from the same work lists (what the speaker may see)."""
+    from . import listviews  # noqa: PLC0415 — listviews builds on datacards, which builds on this module
+    from .models import SharedTask, TaskPanelLink  # noqa: PLC0415
+
+    dept, missed = _department_asked(a)
+    if missed:
+        return missed
+    rows = listviews.people_view(f.user, {"group": dept, "filter": "", "who": ""}).get("rows") or []
+    start_today = datetime.combine(f.today, datetime.min.time(), tzinfo=tu.IST)
+    start_week = start_today - timedelta(days=6)
+    mine_only = not (f.user.is_md or f.user.sees_md_diary)
+
+    def finished(qs):
+        qs = qs.filter(status=Status.COMPLETED, completed_at__gte=start_week)
+        if mine_only:
+            qs = qs.filter(created_by=f.user)
+        stamps = [tu.to_local(c) for c in qs.values_list("completed_at", flat=True) if c]
+        return sum(1 for s in stamps if s >= start_today), len(stamps)
+
+    by_staff_today: dict[str, int] = {}
+    by_staff_week: dict[str, int] = {}
+    done = services.delegated_qs().filter(status=Status.COMPLETED, completed_at__gte=start_week)
+    for staff_id, completed_at, created_by_id in done.values_list("staff_id", "completed_at", "created_by_id"):
+        if not staff_id or not completed_at or (mine_only and created_by_id != f.user.id):
+            continue
+        key = str(staff_id)
+        by_staff_week[key] = by_staff_week.get(key, 0) + 1
+        if tu.to_local(completed_at) >= start_today:
+            by_staff_today[key] = by_staff_today.get(key, 0) + 1
+    links = dict(TaskPanelLink.objects.filter(active=True).values_list("actor_key", "user__role"))
+    staff_by_id = {str(s.id): s for s in services.staff_qs()}
+    pa_entry = next((s for s in staff_by_id.values() if links.get(s.external_id) == User.Role.PA), None)
+    accounts = services.team()
+    people = []
+    for r in rows:
+        rid = str(r.get("id") or "")
+        if rid.startswith("user-"):
+            mate = User.objects.filter(pk=int(rid[5:])).first()
+            today_n, week_n = finished(services.person_tasks_qs(mate)) if mate else (0, 0)
+        elif pa_entry is not None and rid == str(pa_entry.id):
+            today_n, week_n = finished(services.pa_tasks_qs().exclude(origin=SharedTask.Origin.MD_MEET_PA))
+        else:
+            today_n, week_n = by_staff_today.get(rid, 0), by_staff_week.get(rid, 0)
+            # The same person with a JARVIS account (listed once, as staff): her JARVIS work counts too, as on the card.
+            entry = staff_by_id.get(rid)
+            mate = listviews.staff_mate(entry, f.user, accounts) if entry is not None else None
+            if mate is not None:
+                more_today, more_week = finished(services.person_tasks_qs(mate))
+                today_n, week_n = today_n + more_today, week_n + more_week
+        people.append({"name": r["title"], "department": r["who"], "on_leave": bool(r.get("on_leave")),
+                       "open": int(r.get("assigned") or 0), "late": int(r.get("late") or 0),
+                       "done_today": today_n, "done_last_7_days": week_n})
+    people.sort(key=lambda p: (-p["late"], -p["open"], p["name"]))
+    return {"count": len(people), "people": people[:60],
+            "totals": {k: sum(p[k] for p in people) for k in ("open", "late", "done_today", "done_last_7_days")},
+            "note": "sorted with the most late work first" + ("; only the work the speaker gave" if mine_only else "")}
+
+
+def _past_talks(f: _Facts, a: dict) -> dict:
+    """The speaker's own diary of conversations (core/memory.py): never anyone else's."""
+    def day(key):
+        try:
+            return date.fromisoformat(str(a.get(key) or "")[:10])
+        except ValueError:
+            return None
+
+    found = memory.find_talks(f.user, str(a.get("words") or ""), day("date_from"), day("date_to"))
+    return {"count": len(found), "talks": found,
+            "note": "" if found else "no conversation in the diary matches; the diary starts on 11 Dec 2026"}
+
+
 _LOOKUPS = {"diary": lambda f, a: diary_for_brain(f, a), "next_up": _next_up, "person": _person, "waiting": _waiting, "item": _item,
-            "search": _search, "panel": _panel, "counts": _counts, "staff": _staff}
+            "search": _search, "panel": _panel, "counts": _counts, "staff": _staff, "team": _team, "past_talks": _past_talks}
 
 
 def diary_for_brain(f: _Facts, a: dict) -> dict:
@@ -546,9 +643,12 @@ def diary_for_brain(f: _Facts, a: dict) -> dict:
         try:
             from . import suggest  # noqa: PLC0415 — suggest reads what this module gives
 
-            tip = suggest.for_day(f, date.fromisoformat(days[0]["day"]), days[0])
+            # Ending in the one question a yes carries out (12 Dec 2026): the brain says it as given, and the server keeps
+            # it as the open question when it did (core/suggest.py after()).
+            tip = suggest.for_day(f, date.fromisoformat(days[0]["day"]), days[0], offers=True)
             if tip:
                 days[0]["suggestion_en"], days[0]["suggestion_hi"] = tip.en, tip.hi
+                suggest.hand(tip)
         except Exception:  # noqa: BLE001 — the diary stands without it
             log.exception("diary suggestion failed")
     return out
@@ -612,7 +712,7 @@ def try_answer(user, text: str, ctx: dict, include_private: bool, on_screen: dic
     }
     system = [{"type": "text", "text": ASK_SYSTEM_PROMPT.format(reader=services.role_label(user), address=address, address_hi=address_hi),
                "cache_control": {"type": "ephemeral"}}]
-    known = memory.block(user, address)  # what JARVIS knows about this person for good (core/memory.py)
+    known = memory.context(user, address)  # what JARVIS knows about this person for good, and the week's talks (core/memory.py)
     if known:
         system.append({"type": "text", "text": known, "cache_control": {"type": "ephemeral"}})
     messages = [{"role": "user", "content": f"<context>\n{json.dumps(context, ensure_ascii=False, default=str)}\n</context>\n<question>\n{text[:1000]}\n</question>"}]

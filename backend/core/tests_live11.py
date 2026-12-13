@@ -382,16 +382,108 @@ class LiveEventTests(SimpleTestCase):
         ln.live_started = False
 
         async def go():
-            for _ in range(live11.AUDIO_BACKLOG + 5):
-                await ln.to_live({"type": "session.input_audio.append", "audio": "AA=="})
+            for i in range(live11.AUDIO_BACKLOG + 5):
+                # quiet at first, then his voice for the last 10 chunks
+                await ln.to_live({"type": "session.input_audio.append", "audio": "AA=="}, loud=i >= live11.AUDIO_BACKLOG - 5)
             await ln.to_live({"type": "session.instructions.append", "content": "x"})
             self.assertEqual(live.sent, [])
             await ln.pump_live()
+            ln.closed = False
+            await ln.flush_task
 
         run(go())
         self.assertTrue(ln.live_started)
-        self.assertEqual(len(live.sent), live11.AUDIO_BACKLOG + 1)  # the oldest microphone chunks were dropped, the words kept
+        # the oldest chunks were dropped, the quiet before his voice cut to a few, his voice and the words kept, in order
+        self.assertEqual(len(live.sent), live11.PRE_ROLL + 10 + 1)
         self.assertEqual(live.sent[-1]["type"], "session.instructions.append")
+        self.assertTrue(all("_loud" not in e for e in live.sent))
+
+    def test_the_openai_side_is_opened_once_however_many_ask(self):
+        ln = line(FakeSocket(), None)
+        ln.live = None
+        opened = []
+
+        async def fake_open():
+            opened.append(1)
+            await asyncio.sleep(0.05)
+            ln.live = FakeSocket()
+
+        async def go():
+            with mock.patch.object(ln, "open_live", fake_open):
+                first = ln.ensure_live()   # the phone's first message
+                await asyncio.sleep(0.01)
+                second = ln.ensure_live()  # the start-up wait, while the first is still opening
+                await asyncio.gather(first, second)
+
+        run(go())
+        self.assertEqual(opened, [1])
+
+    def test_the_on_it_line_is_said_at_once_while_the_brain_works(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.handovers["dlg_1"] = time.monotonic()
+        run(ln.read("एक सेकंड, देख रहा हूँ।", "sp_9"))
+        self.assertEqual(ln.on_it_job, "sp_9")
+        self.assertEqual(live.sent[-1]["type"], "session.instructions.append")
+        self.assertIsNone(live.sent[-1]["delegation_id"])
+        self.assertIn("एक सेकंड, देख रहा हूँ।", live.sent[-1]["content"])
+
+    def test_every_wording_of_the_on_it_line_is_known_as_one(self):
+        # 12 Dec 2026, his "more natural": several wordings; each must be said now or dropped, never held for later.
+        from .livevoice import LIVE11_ON_IT
+        for lines in LIVE11_ON_IT.values():
+            for text in lines:
+                self.assertTrue(live11.is_on_it(text), text)
+        self.assertFalse(live11.is_on_it("सर, आपके 5 काम late हैं।"))
+
+    def test_the_on_it_line_is_dropped_once_the_answer_is_here(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.answering, ln.answering_at = "dlg_1", time.monotonic()  # the phone has just closed the hand-over
+        started = time.monotonic()
+        run(ln.read("एक सेकंड, देख रहा हूँ।", "sp_9"))
+        self.assertLess(time.monotonic() - started, 0.5)  # not held for later
+        self.assertEqual(live.sent, [])  # never read
+        self.assertEqual(phone.types(), ["response.created", "response.done"])  # the phone's queue still moves on
+        self.assertEqual(phone.sent[0]["response"]["metadata"]["speech_job"], "sp_9")
+        self.assertEqual(ln.answering, "dlg_1")  # the answer it would have covered is untouched
+
+    def test_the_answer_waits_for_the_on_it_line_being_said(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.handovers["dlg_1"] = time.monotonic()
+
+        async def go():
+            await ln.read("एक सेकंड, देख रहा हूँ।", "sp_9")
+            ln.handovers.pop("dlg_1")
+            ln.answering, ln.answering_at = "dlg_1", time.monotonic()
+            answer = asyncio.create_task(ln.read("आपके स्टाफ में 17 लोग हैं।", "sp_10"))
+            await asyncio.sleep(0.3)
+            self.assertFalse(answer.done())  # the on-it line is still being said
+            self.assertEqual(sum("17 लोग" in str(e.get("content")) for e in live.sent), 0)
+            ln.said = ["एक सेकंड, देख रहा हूँ।"]
+            await ln.close_turn()  # …and now it has been said
+            await asyncio.wait_for(answer, 2)
+
+        run(go())
+        self.assertEqual(ln.on_it_job, "")
+        contents = [str(e.get("content")) for e in live.sent if e.get("type") == "session.instructions.append"]
+        self.assertIn("एक सेकंड", contents[0])
+        self.assertIn("17 लोग", contents[1])
+        self.assertEqual(live.sent[-1]["delegation_id"], "dlg_1")
+
+    def test_the_voice_knows_the_time_of_day_for_its_greeting(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo("Asia/Kolkata")
+        self.assertEqual(live11.time_of_day(datetime(2026, 12, 12, 19, 42, tzinfo=ist))[1], "evening")
+        self.assertEqual(live11.time_of_day(datetime(2026, 12, 12, 8, 5, tzinfo=ist))[1], "morning")
+        self.assertEqual(live11.time_of_day(datetime(2026, 12, 12, 2, 0, tzinfo=ist))[1], "night")
+        self.assertEqual(live11.time_of_day(datetime(2026, 12, 12, 13, 0, tzinfo=ist))[1], "afternoon")
+        now, _ = live11.time_of_day(datetime(2026, 12, 12, 19, 42, tzinfo=ist))
+        self.assertEqual(now, "Saturday 12 December 2026, 7:42 PM")
+        prompt = live11.PROMPT.format(reader="Sir", address="Sir", address_hi="सर", now=now, part="evening")
+        self.assertIn("7:42 PM in India, evening", prompt)
 
     def test_his_words_across_a_pause_in_the_transcript_stay_one_sentence(self):
         phone, live = FakeSocket(), FakeSocket([
@@ -538,6 +630,26 @@ class LiveEventTests(SimpleTestCase):
             with mock.patch.object(live11, "HOLD_LINE_MAX_MS", 200):
                 await ln.read("सर, एक और।", "sp_10")
             self.assertEqual(len(live.sent), 2)
+
+        run(go())
+
+    def test_a_line_of_the_apps_own_never_goes_in_while_jarvis_is_speaking(self):
+        # 12 Dec 2026, his test: the count of reminders went in 0.1 s after the answer's line; the voice read the two
+        # into each other ("நான்") and the answer was lost.
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.sound_at = 0.0
+
+        async def go():
+            await ln.open_turn("sp_answer")                               # the answer is being read
+            ln.voice_at = time.monotonic()
+            task = asyncio.create_task(ln.read("सर, जब आप दूर थे: 3 रिमाइंडर आए हैं।", "sp_held"))
+            await asyncio.sleep(0.25)
+            self.assertEqual(live.sent, [])
+            await ln.close_turn()
+            ln.voice_at = time.monotonic() - live11.LINE_GAP_MS / 1000 - 0.1
+            await asyncio.wait_for(task, 2)
+            self.assertEqual(live.types(), ["session.instructions.append"])
 
         run(go())
 
@@ -699,8 +811,8 @@ class PhaseTests(SimpleTestCase):
         self.assertEqual(live11.settle_ms("kal subah Sharma ji ke"), live11.DANGLING_HANDOVER_MS)       # …ke: the rest is coming
         self.assertEqual(live11.settle_ms("Nikki ko bol do ki"), live11.DANGLING_HANDOVER_MS)
         self.assertEqual(live11.settle_ms("कल सुबह मीटिंग के बाद"), live11.DANGLING_HANDOVER_MS)
-        self.assertEqual(live11.settle_ms("kal subah soch raha hoon"), live11.THINKING_HANDOVER_MS)    # he is working it out
-        self.assertEqual(live11.settle_ms("meeting rakh do ek minute"), live11.THINKING_HANDOVER_MS)
+        self.assertEqual(live11.settle_ms("kal subah soch raha hoon"), live11.HOLD_HANDOVER_MS)    # he asked for time (11 Dec 2026)
+        self.assertEqual(live11.settle_ms("meeting rakh do ek minute"), live11.HOLD_HANDOVER_MS)
         self.assertEqual(live11.settle_ms("kal meri pehli"), live11.SELF_HANDOVER_MS)                  # unfinished, no sign of what
         self.assertEqual(live11.settle_ms(""), live11.SELF_HANDOVER_MS)
 
@@ -978,13 +1090,23 @@ class PhaseTests(SimpleTestCase):
         run(ln.read("ठीक है, रख देता हूँ।", "sp_2", now=True))
         self.assertFalse(ln.asked_question)
 
-    def test_the_cadence_is_named_and_the_line_still_ends_the_instruction(self):
+    def test_the_line_to_say_has_only_a_few_plain_words_before_it(self):
+        # 12 Dec 2026, his test: the voice said "same language" out loud, the tail of a long instruction read out
+        # ahead of the line. The instruction is short now; how to say it lives in the session's brief.
         text = live11.verbatim("कल सुबह दस बजे।")
         self.assertTrue(text.endswith("\n\nकल सुबह दस बजे।"))
-        self.assertIn("no gap between them", text)
-        self.assertIn("word for word", text)
-        # a phone number is spelt in the line's own language (3 Dec 2026: Hindi lines got English digit words)
-        self.assertIn("digit by digit, in that same language", text)
+        lead = text[: -len("कल सुबह दस बजे।")]
+        self.assertLessEqual(len(lead.split()), 8)
+        self.assertNotIn("language", lead)
+        self.assertNotRegex(lead, r"[ऀ-ॿ]")  # no Hindi in the lead: nothing in it sounds like part of the line
+
+    def test_the_cadence_and_the_digits_rule_are_in_the_brief(self):
+        brief = live11.PROMPT
+        self.assertIn("no gap between them", brief)
+        self.assertIn("word for word", brief)
+        # a phone number is said in the line's own language (3 Dec 2026: Hindi lines got English digit words)
+        self.assertIn("digit by digit in the line's own language", brief)
+        self.assertIn("never say any of the words that introduce it", brief)
 
 
 def backend_event(did: str, event: dict) -> dict:
@@ -1080,6 +1202,83 @@ class ResponsesModeTests(SimpleTestCase):
         self.assertFalse(ln.muted())
         self.assertEqual(ln.handovers, {})
 
+    def test_the_backends_answer_is_said_even_when_another_hand_over_opens_as_it_begins(self):
+        # 12 Dec 2026, his test: the backend finished, the relay handed over "और मुझे बताओ" 0.04 s later, and the mute
+        # for that hand-over swallowed the whole answer; the screen had it, the voice never said it.
+        phone, live = FakeSocket(), FakeSocket()
+        ln = self.make(phone, live)
+        ln.backend["dlg_r4"] = {"text": "mere kitne kaam late hain", "calls": [], "line": "", "wait": None, "at": time.monotonic()}
+        ln.handovers["dlg_r4"] = time.monotonic()
+        run(ln.backend_event("dlg_r4", {"type": "response.completed"}))
+        ln.handovers["relay-3"] = time.monotonic()
+        self.assertTrue(ln.reply_due())
+        self.assertFalse(ln.muted())
+        live.inbox = [{"type": "session.output_audio.delta", "delta": LOUD},
+                      {"type": "session.output_transcript.delta", "delta": "सर, आपके 5 काम late हैं।"}]
+        run(ln.pump_live())
+        self.assertIn("response.output_audio.delta", phone.types())
+        self.assertTrue(ln.reply_turn)                     # the answer's own turn: due until it ends
+        run(ln.close_turn())
+        self.assertFalse(ln.reply_due())
+
+    def test_a_reminder_waits_until_the_backends_answer_is_said(self):
+        # 12 Dec 2026, his test: "अभी शुरू हो रही है" went in the moment the backend finished, and the voice said the
+        # reminder in place of the answer he had asked for.
+        phone, live = FakeSocket(), FakeSocket()
+        ln = self.make(phone, live)
+        ln.sound_at = 0.0
+        ln.backend["dlg_r5"] = {"text": "monday ko meeting rakho", "calls": [], "line": "", "wait": None, "at": time.monotonic()}
+        ln.handovers["dlg_r5"] = time.monotonic()
+
+        async def go():
+            await ln.backend_event("dlg_r5", {"type": "response.completed"})
+            task = asyncio.create_task(ln.read("सर, आपकी मीटिंग अभी शुरू हो रही है।", "sp_9"))
+            await asyncio.sleep(0.25)
+            self.assertNotIn("session.instructions.append", live.types())   # held: the answer is about to be said
+            await ln.open_turn()                                             # the voice begins the answer…
+            ln.voice_at = time.monotonic()
+            await asyncio.sleep(0.25)
+            self.assertNotIn("session.instructions.append", live.types())   # …held while it is being said
+            await ln.close_turn()                                            # …and has said it
+            ln.voice_at = time.monotonic() - live11.LINE_GAP_MS / 1000 - 0.1
+            await asyncio.wait_for(task, 2)
+            self.assertEqual(live.types().count("session.instructions.append"), 1)
+
+        run(go())
+
+    def test_the_next_answer_follows_the_backends_answer_and_is_never_read_into_it(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = self.make(phone, live)
+        ln.reply_due_at = time.monotonic()
+        ln.handovers["relay-3"] = time.monotonic()
+
+        async def go():
+            await ln.handover_closed("relay-3")
+            task = asyncio.create_task(ln.read("और भी 2 काम हैं।", "sp_3"))
+            await asyncio.sleep(0.2)
+            self.assertNotIn("session.instructions.append", live.types())
+            ln.reply_due_at = 0.0                                            # the answer before it is said
+            await asyncio.wait_for(task, 1)
+            self.assertIn("session.instructions.append", live.types())
+
+        run(go())
+
+    def test_a_reply_that_never_begins_is_not_waited_on(self):
+        ln = self.make()
+        ln.reply_due_at = time.monotonic() - live11.REPLY_START_MS / 1000 - 0.1
+        self.assertFalse(ln.reply_due())
+        self.assertEqual(ln.reply_due_at, 0.0)
+
+    def test_his_words_added_while_the_backend_worked_are_not_a_new_sentence_while_its_answer_is_due(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = self.make(phone, live)
+        ln.reply_due_at = time.monotonic()
+        ln.hearing, ln.heard = True, ["और मुझे बताओ"]
+        ln.heard_at = ln.sound_at = time.monotonic() - 10
+        run(ln.tick())
+        self.assertFalse(any(k.startswith("relay-") for k in ln.handovers))
+        self.assertNotIn("response.function_call_arguments.done", phone.types())
+
     def test_the_session_opens_with_the_backend_and_its_forms(self):
         ln = self.make()
         ln.live = None
@@ -1162,3 +1361,80 @@ class ResponsesModeTests(SimpleTestCase):
         with mock.patch("websockets.asyncio.client.connect", connect), mock.patch.object(ln, "brief", return_value=("cedar", "persona", None)):
             run(ln.open_live())
         self.assertEqual(sent[0]["session"]["delegation"], {"type": "client"})
+
+
+def mic(audio: str) -> dict:
+    return {"type": "input_audio_buffer.append", "audio": audio}
+
+
+class PatientLineTests(SimpleTestCase):
+    """11 Dec 2026, his asks for the live line: wait while he thinks, send when he closes the sentence, stop for "बस,
+    सुनो" but not for "हम्म", close by itself after a quiet half minute (no cost while closed), and a daily limit."""
+
+    def test_he_asks_for_time_or_closes_the_sentence_himself(self):
+        self.assertEqual(live11.settle_ms("Nikki ko GST ka kaam do, aur ek minute"), live11.HOLD_HANDOVER_MS)
+        self.assertEqual(live11.settle_ms("ruko soch raha hoon"), live11.HOLD_HANDOVER_MS)
+        self.assertEqual(live11.settle_ms("रुको, सोच रहा हूँ"), live11.HOLD_HANDOVER_MS)
+        self.assertEqual(live11.settle_ms("Nikki ko GST ka kaam do aur Aakash ko brochure bas"), live11.SEND_NOW_MS)
+        self.assertEqual(live11.settle_ms("कल 4 बजे की मीटिंग रख दो, बस इतना ही"), live11.SEND_NOW_MS)
+        self.assertEqual(live11.settle_ms("bas"), live11.settle_ms("ok"))  # a bare "bas" is not a sentence closed
+        self.assertLess(live11.HOLD_HANDOVER_MS + live11.RESCUE_EXTRA_MS, live11.HEARD_QUIET_MS)  # held words are never dropped
+
+    def speaking(self, phone, live):
+        ln = line(phone, live)
+        ln.turn, ln.turn_at, ln.voice_at = "resp_1", time.monotonic(), time.monotonic()
+        ln.said, ln.said_at = ["कल 2 मीटिंग हैं"], time.monotonic()
+        return ln
+
+    def test_a_backchannel_over_the_voice_is_left_out(self):
+        phone, live = FakeSocket([mic(LOUD)] * 20 + [mic(QUIET)] * 20), FakeSocket()  # "हम्म": 0.4 s
+        ln = self.speaking(phone, live)
+        run(ln.pump_phone())
+        self.assertEqual(phone.notes("barge"), [])
+        self.assertTrue(all(m["audio"] == live11.silence_like(LOUD) or m["audio"] == live11.silence_like(QUIET)
+                            for m in live.sent if m["type"] == "session.input_audio.append"))
+        self.assertEqual(ln.turn, "resp_1")  # JARVIS goes on
+
+    def test_his_voice_over_the_voice_cuts_it_and_his_words_go_through(self):
+        phone, live = FakeSocket([mic(LOUD)] * 40), FakeSocket()  # "बस, सुनो…": 0.8 s and more
+        ln = self.speaking(phone, live)
+        run(ln.pump_phone())
+        self.assertEqual(len(phone.notes("barge")), 1)
+        self.assertEqual(ln.turn, "")  # JARVIS's turn closed
+        real = [m for m in live.sent if m["type"] == "session.input_audio.append" and m["audio"] == LOUD]
+        self.assertGreaterEqual(len(real), 5)  # from the cut on, his own audio reaches the model
+
+    def test_his_voice_while_the_brain_works_is_no_barge_in(self):
+        phone, live = FakeSocket([mic(LOUD)] * 40), FakeSocket()
+        ln = line(phone, live)
+        ln.handovers["relay-1"] = time.monotonic()  # his sentence is with the brain; JARVIS is not speaking
+        ln.handover_window["relay-1"] = 0.0
+        run(ln.pump_phone())
+        self.assertEqual(phone.notes("barge"), [])
+
+    def test_a_quiet_line_closes_by_itself_and_tells_the_phone_why(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.started = time.monotonic() - live11.LINE_IDLE_S - 5
+        run(ln.tick())
+        self.assertEqual([n["why"] for n in phone.notes("line_end")], ["idle"])
+        self.assertIn("session.close", live.types())
+        self.assertTrue(ln.closed)
+
+    def test_a_line_with_anything_going_on_stays_open(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.started = time.monotonic() - 120
+        ln.handovers["relay-1"] = time.monotonic() - 40  # the brain is still on his sentence
+        run(ln.tick())
+        self.assertEqual(phone.notes("line_end"), [])
+        self.assertFalse(ln.closed)
+
+    def test_the_days_limit_ends_the_line_between_sentences(self):
+        phone, live = FakeSocket(), FakeSocket()
+        ln = line(phone, live)
+        ln.cap_s = 10
+        ln.started = time.monotonic() - 20
+        ln.heard_at = time.monotonic() - 1  # he spoke a moment ago, nothing pending: idle, under the 30 s quiet
+        run(ln.tick())
+        self.assertEqual([n["why"] for n in phone.notes("line_end")], ["cap"])

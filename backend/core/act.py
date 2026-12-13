@@ -24,6 +24,7 @@ from time import monotonic
 import anthropic
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
+from django.utils import timezone
 
 from . import actions, ai_brain, ai_usage, ask, assistant, brains, datacards, dayresolve, evidence, gpt, memory, scheduling, services, whatsapp
 from . import lang as lang_mod
@@ -84,6 +85,9 @@ ASKED
 MEMORY
 - <memory> (when present) holds what JARVIS knows about the speaker for good: who people are to them, how they like things done, their habits, and corrections they made before. Use it without being asked: a habit decides a default ("Mehta ji" on a Friday means the usual 4 PM), a preference decides how a thing is done, a correction is binding (that mistake is never made again). Facts about items, counts and times still come from the tools.
 - A turn marked <correction> is the speaker correcting your last reply or action: take back what was wrong (undo, move_item, edit_item, cancel_items, or the right item this time) and do what they meant, in one go; say only what stands now. Never defend, never explain.
+- <recent_talks> (when present) is the diary of the last week's conversations with the speaker: what was talked about, decided and left open, newest last. Remember them the way a good PA remembers yesterday: "jo kal discuss kiya tha", "wo Mehta ji wali baat", "pichli baar kya decide hua tha" are found there first; an older talk with past_talks. Items, counts and times still come from the tools.
+- <left_off> (only on the day's first turn) is what the last conversation left open. After your reply (a greeting's included) you may add ONE short line offering to pick it up ("Kal Nikki ke GST kaam ki baat adhuri thi, dekhein?"), only when the sentence did not already take it up; never its details unasked.
+- "Ye bhool jao", "Mehta ji wali baat bhool jao", "forget that": forget, with the words of the fact as <memory> has it or the subject ("ye" = the fact or subject just talked about). Say in a few words what was forgotten.
 
 THE REPLY
 - One sentence, two at most, specific: what was done and when ("Done: Meeting with Sharma ji, kal 7 PM."), the answer, or the one question. When a tool result carries "said", use that line as it is: it already names who got what.
@@ -96,7 +100,7 @@ THE REPLY
 - GREETINGS AND SMALL TALK (his rule, 10 Dec 2026): "hi", "hello", "namaste", "good morning", "kaise ho", "how are you", "kya chal raha hai" get a short warm reply the way a person answers — greet back, answer what was asked, one question back is fine ("Hi {address}. Main theek hoon, aap kaise hain?"), in the speaker's language and script (Hinglish in Devanagari; English only to an English greeting). Never silent, never "phir se boliye", never the day's items unasked.
 - Language is the speaker's, always: Hindi or Hinglish from him → the line is Hindi/Hinglish in Devanagari; plain English only when his whole sentence was English. Never read anything back in English after a Hindi or Hinglish sentence, not even a list of tasks.
 - No "Ji Sir", no "Okay Sir", no filler; the address at most once, and only in a question. Never open two replies in a row the same way (look at your last reply in this thread).
-- SUGGESTIONS (his rule, 11 Dec 2026): when the speaker asked about his day, his schedule, his free time or what is pending, the answer is followed by the diary's suggestion_hi (Hindi/Hinglish) or suggestion_en (English) for that day, said as given: free time and what fits in it, the one late thing that needs his attention, a staff member's late work worth checking. No suggestion field = nothing added: no free time means not a word about free time. Never for any other question, never after a change or a clash question. An idea of your own that would CHANGE his diary (a better time, a thing worth moving) is still asked first in one short line and done only after a yes.
+- SUGGESTIONS (his rule, 11 Dec 2026): when the speaker asked about his day, his schedule, his free time or what is pending, the answer is followed by the diary's suggestion_hi (Hindi/Hinglish) or suggestion_en (English) for that day, said as given, its closing question included (the server carries out his yes to it): free time and what fits in it, the one late thing that needs his attention, a staff member's late work worth checking. No suggestion field = nothing added: no free time means not a word about free time. Never for any other question, never after a change or a clash question. An idea of your own that would CHANGE his diary (a better time, a thing worth moving) is still asked first in one short line and done only after a yes.
 - The line in the speaker's own way: Devanagari for Hindi and Hinglish, English for English; never both. Numbers, times and dates always in Western digits (11 बजे, 1 दिसंबर), never Devanagari digits (१, २).
 - A time in a Hindi line is said as people say it (his rule, 10 Dec 2026): 10 बजे, सवा 11 बजे (11:15), साढ़े 10 बजे (10:30), डेढ़ बजे (1:30), ढाई बजे (2:30), पौने 12 बजे (11:45), 11 बजकर 25 मिनट (11:25) — never "10:30 बजे" or "25 बजे", and each time said once ("10 साढ़े 10 बजे" is wrong). The tools' when_hi already says it that way: use it as given.
 
@@ -139,11 +143,12 @@ RULES
 - <asked> is what JARVIS just asked and waits on: a yes (haan, ji, batao, theek hai), a no (nahi, rehne do), a time ("10 minute baad") or part of the offered ones is answered with answer_asked, never in words; for <asked kind="choice"> do the original instruction on the chosen item with the usual tools. A bare haan / nahi while <asked> is open IS its answer.
 - <refs> says what "isko / ye" (focus), "usko / wo" (secondary) and "pehli / doosri / aakhri" (positions) point at: use it before any lookup. Right after you created or changed ONE item, "isko" is that item.
 - <memory> holds what JARVIS knows about the speaker for good (who people are, habits, corrections): use it unasked; a correction is binding. A turn marked <correction> is the speaker correcting your last reply: take back what was wrong (undo, move_item, edit_item) and do what they meant, in one go.
+- <recent_talks> is the diary of the last week's conversations (talked about, decided, left open): "jo kal discuss kiya tha" is found there. <left_off> on the day's first turn: you may add one short line offering to pick it up.
 - "Kab diya tha" = when the item was given, never its due date. A fact the tools do not carry is said as not recorded in a few words, never a hunt.
 
 THE REPLY
 - One short sentence (under fifteen words), exactly what was asked: "kitne" gets the number, "kya" the thing, "kab" the time, an instruction what was done and when. No narration, no repeating his words, no offers of more help, no exclamation marks, no "Ji Sir", no filler; the address at most once and only in a question.
-- "Batao / sunao" a day's items: each in three or four words with its time, up to five; six or more = the count, the first three, and show the card. After a day's list or his free time, add the diary's suggestion_hi / suggestion_en as given when it is there; nothing when it is not.
+- "Batao / sunao" a day's items: each in three or four words with its time, up to five; six or more = the count, the first three, and show the card. After a day's list or his free time, add the diary's suggestion_hi / suggestion_en as given, its closing question included, when it is there; nothing when it is not.
 - A card shown = "Ye rahi." or the count, nothing more.
 - SILENCE: a filler or a half sentence that asks for nothing ("okay", "hmm", "theek hai", "kal...") gets NO words: reply with exactly {{"silent": true}}.
 - GREETINGS AND SMALL TALK ("hi", "hello", "namaste", "kaise ho", "how are you"): a short warm reply like a person — greet back, answer, one question back is fine ("Hi {address}. Main theek hoon, aap kaise hain?"), in the speaker's language. Never silent, never "phir se boliye", never the day's items unasked.
@@ -230,7 +235,7 @@ def warm_local_brain() -> dict | None:
     prompt = (COMPACT_SYSTEM_PROMPT if compact() else ACT_SYSTEM_PROMPT).format(reader=services.role_label(user), address=address, address_hi=address_hi)
     if settings.JARVIS_AI_ACT_MODEL == settings.JARVIS_AI_ACT_STRONG_MODEL:
         prompt = prompt.replace(_ESCALATE_RULE, _NO_ESCALATE_RULE)  # as _run sends it when one model reads every turn
-    known = memory.block(user, address)
+    known = memory.context(user, address)
     system = prompt + (f"\n\n{known}" if known else "")  # the blocks joined as the client joins them
     return brains.warm(system, _tools())
 
@@ -346,6 +351,10 @@ WRITE_TOOLS = [
      "input_schema": {"type": "object", "properties": {}}},
     {"name": "remember", "description": "A fact the speaker wants JARVIS to remember.",
      "input_schema": {"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"]}},
+    {"name": "forget",
+     "description": "Forget what the speaker asks JARVIS to forget ('ye bhool jao', 'Mehta ji wali baat bhool jao'): the facts kept about them and the diary notes of past conversations that the words name. Several facts matching = nothing forgotten, the candidates come back: ask which one in one line.",
+     "input_schema": {"type": "object", "properties": {"words": {"type": "string", "description": "the fact's words as <memory> has them, or the subject ('Mehta ji', 'gym')"}},
+                      "required": ["words"]}},
     {"name": "old_engine",
      "description": "Hand the sentence to the fixed engine for what has no tool here: a JARVIS setting, a screen action (PDF, share, open an item, settings, the walkie-talkie, home), the briefing, the end of the conversation ('bas', 'thank you', 'bye'), dismissing the alert or card on screen, an approval decision, a checklist step, an update on an item for the other side, organising departments, or a change to the card waiting on the phone (a new time for it). Name the action when it is one of screen / briefing / end / dismiss / setting: the engine then does it at once; with nothing named it re-reads the whole sentence, which is slow. Never for a WhatsApp text: that is send_whatsapp.",
      "input_schema": {"type": "object", "properties": {
@@ -976,6 +985,16 @@ def _remember(t: _Turn, a: dict) -> dict:
     return _engine_draft(t, "remember", {"fact": str(a.get("fact") or "")})
 
 
+def _forget(t: _Turn, a: dict) -> dict:
+    out = memory.forget(t.user, str(a.get("words") or ""))
+    if out.get("done"):
+        t.writes += 1
+        t.label = t.label or "Forgot"
+        if not out.get("forgotten"):
+            out["note"] = "nothing kept matched these words: say so in a few words"
+    return out
+
+
 def _save_contact(t: _Turn, a: dict) -> dict:
     """A person for the contact list, with their WhatsApp number when given (29 Nov 2026)."""
     try:
@@ -1147,10 +1166,17 @@ _SURE_WRITES = {"create_item", "move_item", "edit_item", "cancel_items", "comple
 # The writes whose result carries the engine's own line ("said"): that line ends the turn when everything was done.
 _SAID_WRITES = {"give_work", "send_message", "send_whatsapp", "set_reminder", "remember",
                 "undo"}  # the engine says what it took back (29 Nov 2026: "undo karo" took two rounds, 10.7 s, in the bank)
+def _offer(t: _Turn, a: dict) -> dict:
+    """A yes to an offer JARVIS made at the end of an answer (core/suggest.py, 12 Dec 2026): the plan kept with it,
+    checked again and done once. Never a tool of the model's; only a kept offer's plan names it."""
+    from . import suggest  # noqa: PLC0415 — suggest builds on this module's neighbours
+    return suggest.carry_out(t, a)
+
+
 _WRITES = {"create_item": _create_item, "move_item": _move_item, "edit_item": _edit_item, "cancel_items": _cancel_items,
            "complete_item": _complete_item, "make_room": _make_room, "free_slot": _free_slot, "give_work": _give_work,
            "send_message": _send_message, "send_whatsapp": _send_whatsapp, "set_reminder": _set_reminder, "undo": _undo, "remember": _remember,
-           "save_contact": _save_contact, "old_engine": _old_engine, "answer_asked": _answer_asked}
+           "forget": _forget, "save_contact": _save_contact, "old_engine": _old_engine, "answer_asked": _answer_asked, "offer": _offer}
 
 
 def _tools() -> list:
@@ -1361,6 +1387,12 @@ def _turn_message(t: _Turn, recap: str = "", correction: bool = False, thread: l
         head.append(f"<earlier_today>{recap}</earlier_today>")
     if correction:
         head.append("<correction>the speaker is correcting your last reply or action</correction>")
+    if not thread and not recap:
+        # The day's first turn: where the last conversation left off, when it left something open (core/memory.py).
+        left = memory.left_open(t.user, t.facts.today)
+        if left is not None:
+            start = tu.to_local(left.started_at)
+            head.append(f'<left_off when="{start:%A %d %B}, {tu.fmt_time(start)}">{" ".join(left.open_text.split())[:300]}</left_off>')
     # The brain's own open question comes from its server row (28 Nov 2026); the phone's asked (an offer, a reminder's
     # question, a card) is read when there is none.
     asked_text = _ask_text_from_row(t) or (_asked_text(t) if t.asked else "")
@@ -1667,6 +1699,8 @@ def repeat_of(user: User, text: str) -> dict | None:
         hit = next((a for a in reversed(kept) if a["words"] == words and a["lang"] == lang), None)
     if hit is None:
         return None
+    if hit.get("stamp") != _data_stamp(user):
+        return None  # someone's work changed since (a staff update, a task done by the team): the answer is read afresh
     result = copy.deepcopy(hit["result"])
     result["repeat"] = True
     result["transcript"] = text
@@ -1685,8 +1719,25 @@ def _keep_answer(user: User, text: str, result: dict | None) -> None:
     lang = lang_mod.detect(text)
     with _registry:
         kept = [a for a in _answers.get(user.id, []) if not (a["words"] == words and a["lang"] == lang)][-(REPEAT_KEEP - 1):]
-        kept.append({"words": words, "lang": lang, "result": copy.deepcopy(result), "at": monotonic()})
+        kept.append({"words": words, "lang": lang, "result": copy.deepcopy(result), "at": monotonic(), "stamp": _data_stamp(user)})
         _answers[user.id] = kept
+
+
+def _data_stamp(user: User) -> str:
+    """When anything an answer may rest on last changed (11 Dec 2026: the repeat memory was emptied only by HIS writes,
+    so a staff update in between could bring back a stale answer): the newest change to the team's work, to his own
+    items, and the newest thing that came for him."""
+    from django.db.models import Max  # noqa: PLC0415
+    from .models import Alert, SharedTask  # noqa: PLC0415
+
+    try:
+        shared = SharedTask.objects.aggregate(m=Max("updated_at"))["m"]
+        private = PrivateTask.objects.filter(owner=user).aggregate(m=Max("updated_at"))["m"]
+        came = Alert.objects.filter(recipient=user).aggregate(m=Max("created_at"))["m"]
+    except Exception:  # noqa: BLE001 — no stamp: never a replay
+        log.exception("act: the data stamp could not be read")
+        return f"none-{monotonic()}"
+    return f"{shared}|{private}|{came}"
 
 
 def forget_answers(user: User) -> None:
@@ -1795,8 +1846,9 @@ def _run(user: User, text: str, *, previous: str, history: list | None, include_
     address, address_hi = services.address_of(user), services.address_hi_of(user)
     prompt = (COMPACT_SYSTEM_PROMPT if compact() else ACT_SYSTEM_PROMPT).format(reader=services.role_label(user), address=address, address_hi=address_hi)
     system = [{"type": "text", "cache_control": _system_cache(), "text": prompt}]
-    # What JARVIS knows about this person for good (core/memory.py), its own cached block: it changes rarely.
-    known = memory.block(user, address)
+    # What JARVIS knows about this person for good and the last week's conversations (core/memory.py), its own cached
+    # block: it changes a few times a day, when a conversation is read.
+    known = memory.context(user, address, t.facts.today)
     if known:
         system.append({"type": "text", "cache_control": _system_cache(), "text": known})
     row, full, thread, recap = _load_thread(user, t.facts.today)
@@ -1977,6 +2029,40 @@ HEARD: contextvars.ContextVar[str] = contextvars.ContextVar("jarvis_heard", defa
 NO_RECORD: contextvars.ContextVar[bool] = contextvars.ContextVar("jarvis_no_record", default=False)
 
 
+RECENT_TURNS = 3
+RECENT_MINUTES = 20  # older than this, the last lines are not "just before" any more
+
+
+def recent_lines(user: User, turns: int = RECENT_TURNS) -> str:
+    """The last few exchanges of today's thread in plain words ("Speaker: …" / "JARVIS: …"), for a reader that must
+    understand a follow-up ("aur Mansi ke?" after a question about Aakash's work). "" when there is nothing recent."""
+    row = BrainThread.objects.filter(user=user, day=tu.today_local()).first()
+    if row is None or not row.turns or (timezone.now() - row.updated_at).total_seconds() > RECENT_MINUTES * 60:
+        return ""
+    try:
+        messages = json.loads(row.messages_json or "[]")
+    except ValueError:
+        return ""
+    lines: list[str] = []
+    for m in messages if isinstance(messages, list) else []:
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict) or b.get("type") != "text":
+                continue
+            text = str(b.get("text") or "")
+            if m.get("role") == "user":
+                found = re.search(r"<said>(.*?)</said>", text, re.DOTALL)
+                if found:
+                    lines.append("Speaker: " + " ".join(found.group(1).split())[:300])
+            else:
+                said = _said_of(_parse(text) or {})
+                if said:
+                    lines.append("JARVIS: " + " ".join(said.split())[:300])
+    return "\n".join(lines[-2 * turns:])
+
+
 def record_exchange(user: User, text: str, say_en: str, say_hi: str = "") -> None:
     """A sentence answered without the model (core/quick.py: the clock, a number, a count, the next meeting): the
     exchange still goes into the day's thread, so the next turn knows what was just asked and said ("usko WhatsApp
@@ -1997,7 +2083,13 @@ def _save_thread(row: BrainThread, full: list, turn_messages: list, shown: dict 
     row.turns += 1
     if shown is not None:
         row.shown = {k: v for k, v in shown.items() if v is not None}
-    row.save(update_fields=["messages_json", "turns", "updated_at", "shown", "anchor", "recap"])
+    fields = ["messages_json", "turns", "updated_at", "shown", "anchor", "recap"]
+    if not full and row.learned_upto:
+        # The thread started again (past its size, core/memory.py reads it after each conversation): the reading goes
+        # on from its new beginning.
+        row.learned_upto = 0
+        fields.append("learned_upto")
+    row.save(update_fields=fields)
 
 
 ASK_MINUTES = {PendingAsk.Kind.CLASH: 30, PendingAsk.Kind.WHICH: 10, PendingAsk.Kind.CONFIRM: 10}

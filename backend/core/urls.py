@@ -92,6 +92,9 @@ urlpatterns = [
     # Things the user asked JARVIS to remember (owner-only)
     path("memories/", views.MemoryListView.as_view()),
     path("memories/<uuid:memory_id>/", views.MemoryDetailView.as_view()),
+    path("talks/", views.TalkListView.as_view()),
+    path("chat/lines/", views.ChatLinesView.as_view()),
+    path("talks/<int:talk_id>/", views.TalkDetailView.as_view()),
     # Reminders + alerts
     path("reminders/", views.ReminderListView.as_view()),
     path("reminders/ack/", views.ReminderAckView.as_view()),

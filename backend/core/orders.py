@@ -206,6 +206,48 @@ def read(said: str) -> tuple[str, dict] | None:
     return None
 
 
+def form_from_reading(intent: str, s: dict) -> tuple[str, dict] | None:
+    """(form name, the form) for a change the reader understood (11 Dec 2026: the reading goes straight to the brain's
+    own forms, never through a sentence made up for the patterns above). The same checks as the shapes: one person (or
+    a number said outright), the work and its time words apart, no "nahi / mat", nothing joined with "aur". None when
+    the reading is not one clean form: the full brain reads the sentence then."""
+    who, what, when = (" ".join(str(s.get(k) or "").split()) for k in ("who", "what", "when"))
+    if intent == "work":
+        names = _names_of(who)
+        what = re.sub(r"(?:\s+(?:ka|ki|ke|का|की|के))?\s+(?:task|kaam|टास्क|काम)$", "", what, flags=re.IGNORECASE).strip()
+        when_in, what = split_when(what)
+        when = " ".join(x for x in (when, when_in) if x)
+        if not names or not what or re.search(r"\b(?:aur|and|phir|fir)\b|और|फिर", what) or _NOT_WORK.search(what):
+            return None
+        return "give_work", {"items": [{"to": ", ".join(names), "what": what, "when_words": when, "kind": "TASK", "priority": "NORMAL",
+                                        "notes": "", "due_date": "", "due_time": "", "in_minutes": 0}]}
+    if intent == "remind":
+        what = re.sub(r"^(?:ki|कि)\s+", "", what).strip()
+        if not (what and when) or re.search(r"\b(?:aur|and)\b|और", what):
+            return None
+        return "remind_me", {"what": what, "when_words": when, "due_date": "", "due_time": "", "in_minutes": 0, "repeat_words": ""}
+    if intent == "whatsapp":
+        said_num = _NUM_SAID.match(who)
+        if said_num:
+            digits = re.sub(r"\D", "", said_num.group("num"))
+            to = [digits] if len(digits) in (10, 12) else []
+        else:
+            to = _names_of(who)
+        if len(to) != 1 or not what:
+            return None
+        return "send_whatsapp", {"to": to[0], "text": what.strip().strip("\"'“”"), "when_words": when}
+    if intent == "meeting":
+        names = _names_of(who)
+        if len(names) != 1 or not when:
+            return None
+        team = (services.find_people(names[0], exclude=None).get("people") or [])
+        kind = "CALL" if str(s.get("kind") or "").lower() == "call" else "MEETING"
+        return "set_meeting", {"with_person": team[0].spoken_name if len(team) == 1 else "", "people": [] if len(team) == 1 else [names[0]],
+                               "title": "", "kind": kind, "duration_minutes": 0, "for_sir": False, "push_others": False, "repeat_words": "",
+                               "when_words": when, "due_date": "", "due_time": "", "in_minutes": 0}
+    return None
+
+
 # ------------------------------------------------------------------------------------------------------------- doing it
 _CLEAN_NOT = ("clash", "needs", "error", "ask", "card", "question")
 

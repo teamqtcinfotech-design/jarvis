@@ -230,6 +230,12 @@ OPENAI_LIVE11_MODEL = os.environ.get("OPENAI_LIVE11_MODEL", "gpt-live-1.1")
 JARVIS_LIVE11_DELEGATION = os.environ.get("JARVIS_LIVE11_DELEGATION", "client")
 JARVIS_LIVE11_BACKEND_MODEL = os.environ.get("JARVIS_LIVE11_BACKEND_MODEL", "gpt-6.2-sol")
 OPENAI_LIVE11_VOICE = os.environ.get("OPENAI_LIVE11_VOICE", "cedar")                   # a male voice (his rule); nira is the feminine Hindi one, marin the other
+# The live line's daily limit per person, in minutes the line is open (11 Dec 2026: his cap is ₹200 a day; the minutes
+# that buys are set here once the per-minute price is read off the OpenAI bill). Past it the phone's own listener
+# answers for the rest of the day. 0 = no limit.
+JARVIS_LIVE_DAILY_MINUTES = int(os.environ.get("JARVIS_LIVE_DAILY_MINUTES", "60"))
+# His voice over JARVIS's for 0.7 s ("बस, सुनो") stops it; a backchannel ("हम्म") does not (core/live11.py barge).
+JARVIS_LIVE_VOICE_BARGE = env_bool("JARVIS_LIVE_VOICE_BARGE", True)
 # TaskPanel connector. "mock" = built-in contract double; "live" = the 3 Nov integration door; "gateway" = the real
 # TaskPanel's api.php (contract v1, 23 Nov 2026, core/taskpanel/gateway.py), one token acting as the MD's account.
 TASKPANEL_MODE = os.environ.get("TASKPANEL_MODE", os.environ.get("LARAVEL_MODE", "mock")).lower()
@@ -275,6 +281,10 @@ JARVIS_READER = env_bool("JARVIS_READER", not (len(sys.argv) > 1 and sys.argv[1]
 # The reader's model on Claude (core/reader.py): the brain's own model by default (one cache, one bill);
 # JARVIS_READER_MODEL=claude-haiku-5-5 makes the reading about 20x cheaper and faster, if its readings hold up.
 JARVIS_READER_MODEL = os.environ.get("JARVIS_READER_MODEL", "") or JARVIS_AI_ACT_MODEL
+# Offers (core/suggest.py, 12 Dec 2026, his ask): a work answer ends in one suggestion with a question a yes carries out
+# ("आप कहें तो इसे आज 3 बजे के लिए शेड्यूल कर दूँ?"). JARVIS_OFFERS=0 turns them off (the suggestion lines stay, without
+# the question). Off in the suites by default, as the lanes (their lines depend on the hour they run); tests_offers turns them on.
+JARVIS_OFFERS = env_bool("JARVIS_OFFERS", not (len(sys.argv) > 1 and sys.argv[1] == "test"))
 JARVIS_AI_ANSWER_TIMEOUT_SECONDS = float(os.environ.get("JARVIS_AI_ANSWER_TIMEOUT_SECONDS", "50"))
 JARVIS_AI_MAX_SEARCHES = int(os.environ.get("JARVIS_AI_MAX_SEARCHES", "3"))  # web searches per question
 JARVIS_AI_DAILY_ANSWER_LIMIT = int(os.environ.get("JARVIS_AI_DAILY_ANSWER_LIMIT", "150"))  # per user per day

@@ -716,6 +716,15 @@ NOT_DONE_FALLBACK = {
     "en": ["{en}, that did not go through; please say it again.", "Sorry {en}, that did not work; once more, please.",
            "{en}, I could not do that just now."],
 }
+# The GPT-Live line's on-it line (one per sentence), and how long the brain may take before it is said (his go, 11 Dec
+# 2026). Several ways of saying it, a different one each time, as a person would (12 Dec 2026, his ask: "more natural —
+# सोच रहा हूँ, देख रहा हूँ, okay, हाँ ठीक है").
+LIVE11_ON_IT = {
+    "hi": ["एक सेकंड, देख रहा हूँ।", "हम्म, देखता हूँ।", "अच्छा, एक पल, सोच रहा हूँ।", "हाँ, ठीक है, देख रहा हूँ।",
+           "ओके, ज़रा देख लूँ।", "हम्म, एक सेकंड।"],
+    "en": ["One second, let me check.", "Hmm, let me see.", "Okay, one moment.", "Right, let me think."],
+}
+ON_IT_AFTER_MS = 1500
 ON_IT_SECONDS = 24 * 3600        # a person's on-it lines are worded afresh once a day
 ON_IT_RETRY_SECONDS = 600        # after a failed wording the built-in lines stand for this long before the model is asked again
 _on_it_cache: dict[int, tuple[float, dict]] = {}
@@ -800,13 +809,15 @@ def session_config(user: User, include_private: bool = True, phone_token: str = 
         # relay opens the OpenAI session with it. manual_turns: every line the app wants said goes as a speech job
         # (with its spoke-as-given check); the phone never asks for a turn, the model finds them itself.
         session = {"audio": {"input": {"format": {"type": "audio/pcm", "rate": RATE}}}}
-        # No on-it lines on this line (a filler before the answer was noise to him, 30 Nov 2026): the phone finds none
-        # and asks the model to word one, which the relay drops; the not-done lines stay for a sentence that failed.
-        on_it = {"hi": [], "en": [], "failed": on_it_lines(user).get("failed") or {}}
+        # One on-it line on this line, said only when the brain takes past ON_IT_AFTER_MS (his go, 11 Dec 2026: "एक
+        # second, देख रहा हूँ" if it takes more than about 1.5 s; before that, nothing: a filler before a quick answer was
+        # noise to him, 30 Nov 2026). The phone skips it after the relay's own ack of an order. The not-done lines stay
+        # for a sentence that failed.
+        on_it = {**LIVE11_ON_IT, "failed": on_it_lines(user).get("failed") or {}}
         return {"mode": "live11", "url": url, "token": phone_token, "expires_at": None, "model": settings.OPENAI_LIVE11_MODEL, "rate": RATE,
                 "idle_seconds": IDLE_SECONDS, "max_seconds": TOKEN_SECONDS - 30, "session": session,
                 "manual_turns": True, "route_tool": "", "transcript_direct": False, "on_it": on_it,
-                "speak_instructions": gpt.SPEAK_STYLE,
+                "on_it_after_ms": ON_IT_AFTER_MS, "speak_instructions": gpt.SPEAK_STYLE,
                 "greeting": f"Ji {services.address_hi_of(user)}?" if user.is_md else "Ji?"}
     ctx = _context(user, include_private)
     secret = xai.client_secret(TOKEN_SECONDS)
@@ -872,15 +883,21 @@ def run_tool(user: User, name: str, arguments, *, previous: str = "", history: l
     # not that, 4 Dec 2026.) The lanes (core/lanes.py: the clock, a lookup, an order, a task-management shape) answer
     # here in a millisecond with no model; a sentence they do not take goes on to the brain.
     plain = said and name != "show" and not awaiting and not (choices or {}).get("items") and not asked
-    fast = lanes.try_lanes(user, said, include_private) if plain and getattr(settings, "JARVIS_LANES", True) else None
+    from . import reader  # noqa: PLC0415 — reader builds on the lanes
+    # With the reader on (11 Dec 2026, understanding first) build_draft reads the sentence itself: the shapes do not
+    # run here first.
+    shapes = bool(plain and getattr(settings, "JARVIS_LANES", True) and not reader.enabled())
+    since = tu.now_local()
+    fast = lanes.try_lanes(user, said, include_private) if shapes else None
     if fast:
-        draft = fast
+        from . import suggest  # noqa: PLC0415 — after a change, the one offer (core/suggest.py), as build_draft adds it
+        draft = suggest.after(user, fast, include_private, since)
     elif name == "talk" or (name in BRAIN_TOOL_NAMES and said and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items")))):
         # The sentence itself goes to the brain (core/act.py through build_draft), the answer to what JARVIS asked
         # too when the phone says what that was; a card waiting on the phone with nothing said about it keeps the
         # fixed engine, which owns that card.
         draft = assistant.build_draft(user, said or name, previous, history, awaiting, choices, include_private=include_private,
-                                      pending=pending, screen=screen, asked=asked, utterance=utterance, lanes=False)  # the lanes ran above
+                                      pending=pending, screen=screen, asked=asked, utterance=utterance, lanes=not shapes)
     else:
         cmd = cmd_for(user, name, arguments)
         text = cmd.pop("_said") or name

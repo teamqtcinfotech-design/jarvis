@@ -152,6 +152,12 @@ _NOT_IN_TITLE = re.compile(r"\b(?:karne|karna|karni|karo|kar|dena|dene|deni|lena
 # ---------------------------------------------------------------------------------------------------- the entry
 def try_lanes(user, said: str, include_private: bool = True) -> dict | None:
     """The draft for a sentence a lane answers, or None (the model reads it then). Nothing written when None."""
+    try:
+        draft = offer_answer(user, said, include_private)  # "haan" to an offer JARVIS just made is that answer first
+        if draft is not None:
+            return draft
+    except Exception:  # noqa: BLE001
+        log.exception("offer answer failed for %r", said[:80])
     draft = quick.answer(user, said, include_private)
     if draft is None:
         draft = orders.try_order(user, said, include_private)
@@ -160,6 +166,39 @@ def try_lanes(user, said: str, include_private: bool = True) -> dict | None:
     if draft is None:
         log.info("lanes: none for %r (the model reads it)", " ".join((said or "").split())[:120])  # the exact words, for the next lane
     return draft
+
+
+def control(user, said: str, include_private: bool = True) -> dict | None:
+    """The only sentences answered before the reader reads them (11 Dec 2026, his rule: "you have to understand the
+    intent"): words that cannot mean two things — the clock asked for, "undo", "bas / thank you", and "haan / nahi"
+    to a clash question JARVIS has open (or to an offer it just made). Everything else is understood first (core/reader.py)."""
+    try:
+        got = offer_answer(user, said, include_private)
+        if got is not None:
+            return got
+    except Exception:  # noqa: BLE001
+        log.exception("offer answer failed for %r", said[:80])
+    try:
+        got = _clash_answer(user, said, include_private)
+        if got is not None:
+            return got
+    except Exception:  # noqa: BLE001
+        log.exception("clash answer failed for %r", said[:80])
+    kind = quick.kind_of(said)
+    if kind:
+        en, hi = quick.lines_for(kind)
+        return quick._draft(user, said, en, hi)  # noqa: SLF001
+    s = orders._plain(said)  # noqa: SLF001
+    if not s or len(s.split()) > 6:
+        return None
+    try:
+        if _END.match(" ".join(re.sub(r"[,.!।]", " ", s).split())):
+            return _end(user, said, include_private)
+        if _UNDO.match(s):
+            return _run(user, said, include_private, "undo", lambda t, act: act._undo(t, {}))  # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        log.exception("control lane failed for %r", said[:80])
+    return None
 
 
 def try_task(user, said: str, include_private: bool = True) -> dict | None:
@@ -324,6 +363,7 @@ def _finish(act, t, user, said: str, en: str, hi: str, name: str, about: list | 
         log.exception("task lane %s: the state could not be saved", name)
     draft = act._finish(t, data, "lane")  # noqa: SLF001
     draft["engine"] = "lane"
+    draft["lane"] = name  # which lane (core/suggest.py adds no offer after an answer to a question, or an undo)
     try:
         from . import evidence  # noqa: PLC0415
         act.record_exchange(user, said, en, hi)
@@ -423,8 +463,6 @@ def _span_of(mid: str) -> tuple[str, int] | None:
 def _move(user, said: str, include_private: bool, body: str, verb: str) -> dict | None:
     """"Demat wala 9 baje rakh do", "use aaj 12 se 1 kar do", "Electrician wala kal kar do": the time words of the body
     are the new moment, the rest of it names the item."""
-    from . import livevoice  # noqa: PLC0415 — livevoice imports this module's neighbours
-
     span = _span_of(body)
     when_words, target_text = orders.split_when(_SPAN.sub(" ", body) if span else body)
     if not target_text.strip():
@@ -434,6 +472,23 @@ def _move(user, said: str, include_private: bool, body: str, verb: str) -> dict 
     referenced = bool(_PRONOUN.match(target_text.strip()) or _REFERENCE.search(said_target) or _FOCUS_WORDS.search(said_target))
     if _PLACE_VERB.match(verb) and not referenced:
         return None  # a thing placed, nothing pointed at: a new item, for the orders or the model
+    return _move_item(user, said, include_private, target_text, when_words, span)
+
+
+def move_to(user, said: str, include_private: bool, target_text: str, when_words: str) -> dict | None:
+    """An item moved by the reader's reading (the words naming it, the new time as said); None when the item or the
+    time is not clear (the brain reads it then, nothing changed)."""
+    span = _span_of(when_words)
+    if span:
+        when_words = " ".join(_SPAN.sub(" ", when_words).split())
+    if not (target_text or "").strip():
+        return None
+    return _move_item(user, said, include_private, target_text, when_words, span)
+
+
+def _move_item(user, said: str, include_private: bool, target_text: str, when_words: str, span) -> dict | None:
+    from . import livevoice  # noqa: PLC0415 — livevoice imports this module's neighbours
+
     read = livevoice.when_from_words(when_words) if when_words else {"due_date": "", "due_time": ""}
     d, tm = read["due_date"], read["due_time"]
     minutes = 0
@@ -534,8 +589,17 @@ def _about(user, said: str, include_private: bool, s: str) -> dict | None:
         return None
     rest = {"with": _Q_WITH, "about": _Q_ABOUT, "when": _Q_WHEN}[which].sub(" ", s)
     rest = " ".join(_Q_TAIL.sub(" ", rest).split())
+    return about_item(user, said, include_private, rest, which, pointed=bool(_FOCUS_WORDS.search(s)))
+
+
+def about_item(user, said: str, include_private: bool, rest: str, which: str, pointed: bool = False) -> dict | None:
+    """When / with whom / about what one item is: `rest` names it (or points at the one just discussed), `which` is the
+    question (the reader's reading, or the shape above). None when no single item fits."""
+    if which not in ("when", "with", "about"):
+        return None
+    rest = " ".join((rest or "").split())
     act, t = _turn(user, said, include_private)
-    if not rest or _PRONOUN.match(rest) or _FOCUS_WORDS.search(s):
+    if not rest or _PRONOUN.match(rest) or pointed:
         f = _focus(user)
         item = t.item(f["id"]) if f else None
         item = _seen(t, item) if item else None
@@ -632,6 +696,99 @@ def _clash_answer(user, said: str, include_private: bool) -> dict | None:
     return _finish(act_mod, t, user, said, en, hi, "clash_answer", about=[str(facts["id"])] if facts.get("id") else [])
 
 
+# The answer to an offer JARVIS just made (core/suggest.py, 12 Dec 2026, his ask: "listen properly ... make it
+# bulletproof"): the whole sentence is a yes (or a no) in any of these words, read by code; a yes or no with more words
+# after it ("haan, par 4 baje") is the brain's, with the offer in front of it; anything else is another subject, and
+# the offer lapses quietly.
+# ("Thank you" is not a filler here: "ok thank you" may be a yes or a polite no — the brain reads it, offer in front.)
+_FILLER = ("sir", "please", "plz", "ji", "सर", "प्लीज़", "प्लीज", "जी")
+_YES_WORDS = ("haan ji", "ji haan", "ji", "जी", "haan", "haa", "han", "hn", "ha", "hmm", "yes", "yeah", "yep", "yup", "ok", "okay", "theek hai",
+              "thik hai", "theek", "thik", "chalega", "chalo", "bilkul", "zaroor", "jaroor", "jarur", "sure", "done", "kar do", "kardo",
+              "kar dijiye", "kar dijie", "kar dena", "kar dijiyega", "rakh do", "rakh dijiye", "rakh dena", "bhej do", "bhej dijiye",
+              "bhej dena", "schedule kar do", "schedule kardo", "schedule kar dijiye", "do it", "go ahead",
+              "हाँ जी", "जी हाँ", "हाँ", "हां", "हा", "हम्म", "ठीक है", "चलेगा", "चलो", "बिल्कुल", "ज़रूर", "जरूर", "कर दो", "कर दीजिए",
+              "कर दीजिये", "कर देना", "रख दो", "रख दीजिए", "रख दीजिये", "भेज दो", "भेज दीजिए", "भेज दीजिये", "शेड्यूल कर दो",
+              "शेड्यूल कर दीजिए")
+_NO_WORDS = ("nahi ji", "nahi", "nahin", "nhi", "nai", "no", "nope", "mat", "mat karo", "rehne do", "rahne do", "chhodo", "chodo",
+             "jane do", "jaane do", "abhi nahi", "baad mein", "baad me", "later", "not now", "no thanks", "no thank you", "zarurat nahi", "jarurat nahi",
+             "koi zarurat nahi", "नहीं", "नही", "मत", "मत करो", "रहने दो", "छोड़ो", "जाने दो", "अभी नहीं", "बाद में", "ज़रूरत नहीं",
+             "जरूरत नहीं", "कोई ज़रूरत नहीं")
+
+
+def _phrases(words: tuple) -> list[tuple[str, ...]]:
+    return sorted({tuple(w.split()) for w in words}, key=len, reverse=True)
+
+
+_YES_P, _NO_P, _FILLER_P = _phrases(_YES_WORDS), _phrases(_NO_WORDS), _phrases(_FILLER)
+
+
+def _whole(tokens: list[str], real: list[tuple[str, ...]]) -> bool:
+    """Every word is one of `real` or a filler, with at least one of `real`."""
+    i, found = 0, False
+    while i < len(tokens):
+        for p in real + _FILLER_P:
+            if tuple(tokens[i:i + len(p)]) == p:
+                found = found or p in real
+                i += len(p)
+                break
+        else:
+            return False
+    return found
+
+
+def _starts(tokens: list[str], real: list[tuple[str, ...]]) -> bool:
+    return any(tuple(tokens[:len(p)]) == p for p in real)
+
+
+def offer_reading(said: str) -> str:
+    """"yes", "no", "more" (a yes / no with more words, or a time of his own: the brain's), or "" (another subject)."""
+    from . import hinglish  # noqa: PLC0415
+    tokens = " ".join(re.sub(r"[,.!?।？]", " ", hinglish.normalise(said or "").lower()).split()).split()
+    if not tokens:
+        return ""
+    if _whole(tokens, _YES_P):
+        return "yes"
+    if _whole(tokens, _NO_P):
+        return "no"
+    if _starts(tokens, _YES_P) or _starts(tokens, _NO_P) or (re.search(r"\d", " ".join(tokens)) and len(tokens) <= 6):
+        return "more"
+    return ""
+
+
+def offer_answer(user, said: str, include_private: bool) -> dict | None:
+    """His answer to the offer JARVIS just made: a yes carries it out once (checked again first), a no drops it, and
+    another subject lets it lapse (None then: the sentence is read as it would have been)."""
+    from . import suggest  # noqa: PLC0415
+    row = open_ask(user)
+    if not suggest.is_offer(row):
+        return None
+    reading = offer_reading(said)
+    if reading == "more":
+        return None  # the brain reads it with the offer in front of it (act: <asked kind="confirm">)
+    act_mod, t = _turn(user, said, include_private)
+    if t.ask_row is None or t.ask_row.pk != row.pk:
+        return None
+    plan = row.plan or {}
+    if reading == "":
+        act_mod._close_ask(row, PendingAsk.Status.EXPIRED)  # noqa: SLF001 — another subject: the offer lapses, nothing said about it
+        t.ask_row = None
+        log.info("offer lapsed (another subject): %r", said[:80])
+        return None
+    act_mod._close_ask(row, PendingAsk.Status.ANSWERED)  # noqa: SLF001 — answered once: a second "haan" is not this one
+    t.ask_row = None
+    if reading == "no":
+        suggest.answered(user, plan, yes=False)
+        return _finish(act_mod, t, user, said, "Okay.", "ठीक है।", "offer_no")
+    args = (plan.get("then") or {}).get("args") or {}
+    facts = suggest.carry_out(t, args)
+    suggest.answered(user, plan, yes=True)
+    en, hi = str(facts.get("said") or "").strip(), str(facts.get("said_hi") or "").strip()
+    if not (en or hi):
+        en, hi = ("Sorry, that could not be done.", "माफ़ कीजिए, ये नहीं हो पाया।") if facts.get("done") is not True else ("Done.", "हो गया।")
+    log.info("offer answered yes: %s -> %s", plan.get("offer"), "done" if facts.get("done") is True else facts.get("error"))
+    return _finish(act_mod, t, user, said, en, hi, "offer_yes", about=[str(args.get("id"))] if args.get("kind") == "fit" and facts.get("done") else [])
+
+
 def clash_offer(user, said: str, include_private: bool, day: date) -> tuple[str, str] | None:
     """Two meetings at once on `day` (10 Dec 2026: "dono 10 baje hain" was said and left there): a line that says so
     and offers to move the second to the next free time, with the clash question opened on that plan, so "haan" next
@@ -695,7 +852,19 @@ def _pending(user, said: str, include_private: bool) -> dict:
     en = f"{len(late)} pending from earlier: " + ", ".join(parts_en) + (f", and {more} more." if more else ".")
     hi = f"पहले के {len(late)} pending हैं: " + ", ".join(parts_hi) + (f", और {more}।" if more else "।")
     t.list_ids = [str(b["id"]) for b in late]
-    return _finish(act, t, user, said, en, hi, "pending", about=[str(b["id"]) for b in rows])
+    # One offer at the end (core/suggest.py, 12 Dec 2026, his ask): the late work that fits his free time, put there on a yes.
+    tip = quick.offer_tip(t.facts)
+    if tip is not None:
+        en, hi = f"{en} {tip.en}", f"{hi} {tip.hi}"
+    draft = _finish(act, t, user, said, en, hi, "pending", about=[str(b["id"]) for b in rows])
+    if tip is not None:
+        from . import suggest  # noqa: PLC0415
+        try:
+            suggest.keep_offer(user, tip.offer, draft["speak_text"])
+            suggest.remember(user, tip)
+        except Exception:  # noqa: BLE001 — the answer stands; "haan" next goes to the brain with the thread
+            log.exception("pending: the offer could not be kept")
+    return draft
 
 
 # ---------------------------------------------------------------------------------------------------- the second set

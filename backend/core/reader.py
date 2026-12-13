@@ -1,20 +1,24 @@
-"""The reader (10 Dec 2026, his go after the architecture note: "AI understands, code executes"). A sentence no lane
-takes used to go to the full brain — the whole prompt, nineteen tools, the day's thread, about 8,000 tokens read for
-every sentence, 7-10 s on his Mac. The reader is ONE short call instead: the local model reads a ~600-token prompt and
-writes back only what is wanted and its words, as a small JSON —
+"""The reader: understanding first (11 Dec 2026, his rule after "staff ke kitne kaam pending hain" was answered with HIS
+own pending list: "why is this hard coded in the first place… you have to understand the intent").
 
+Every sentence is read here first — by the model, not by patterns — except the few words that cannot mean two things
+(core/lanes.control: the clock, "undo", "bas", "haan / nahi" to an open clash). The model gets the sentence and the
+last few lines of the conversation, and writes back only what is wanted, WHOSE it is (the speaker's own diary, one
+person, the whole staff, a department) and the words that matter, as a small JSON:
+
+    "staff ke kitne kaam pending hain mujhe batao"   -> {"intent": "staff_work", "group": ""}
+    "mere kitne kaam pending hain"                    -> {"intent": "my_pending"}
     "Okay kl subah 10 bje ki mansi k saath meeting schedule kro"
-        -> {"intent": "meeting", "who": "mansi", "when": "kal subah 10 baje"}
+                                                      -> {"intent": "meeting", "who": "mansi", "when": "kal subah 10 baje"}
 
-— and code does the rest: the reading becomes the sentence the lanes already know ("kal subah 10 baje mansi ke saath
-meeting rakh do") and the lanes do it, with their own checks (the person is resolved by the server, the time by the
-server's reading, a clash becomes the clash question). Small talk is answered in the same call. Anything that needs
-judgment ("other") goes on to the full brain as before, and so does every reading that fails a check here or a check
-in the lanes: nothing is written then.
+Code then answers exactly that reading, straight from the facts (the same lookups the full brain uses), or does the
+change through the brain's own forms with their own checks. Nothing is turned back into a made-up sentence for the
+patterns. A reading that does not fit one of those answers EXACTLY — progress, comparisons, what someone did, anything
+needing judgment, anything a check refuses — goes to the full brain with the whole day in front of it. Never the
+"closest" canned answer.
 
-The model never decides a fact: a person must be one the sentence (or what was just discussed) names, a time must be
-one the sentence says, a change needs its verb and never a "mat" / "nahi". On when settings.JARVIS_READER and the brain
-is the local model (core/brains.py)."""
+The model never decides a fact: a person must be one the sentence (or the lines just before it) names, a time must be
+one the sentence says, a change needs its verb and never a "mat" / "nahi". On with the local model and with Claude."""
 import json
 import logging
 import re
@@ -31,76 +35,99 @@ TIMEOUT_SECONDS = 15  # the Mac answers in 1-3 s; a longer wait is a model out o
 _UNREACHABLE = "unreachable"
 MAX_TOKENS = 160
 
-INTENTS = ("meeting", "work", "remind", "whatsapp", "done", "cancel", "move", "item_question", "number", "person_work",
-           "list", "count", "next", "free", "pending", "plan", "team", "chat", "other")
+_WRITES = ("meeting", "work", "remind", "whatsapp", "done", "cancel", "move")
+# The questions code answers from the facts: the speaker's own diary (my_*), and the people.
+_READS = ("my_day", "my_count", "my_next", "my_free", "my_pending", "number", "person_work", "staff_work", "staff_count", "item_question")
+INTENTS = _WRITES + _READS + ("my_plan", "staff_list", "chat", "other")
 SCHEMA = {
     "type": "object",
     "properties": {
         "intent": {"type": "string", "enum": list(INTENTS)},
         "who": {"type": "string"}, "what": {"type": "string"}, "when": {"type": "string"}, "target": {"type": "string"},
-        "day": {"type": "string"}, "kind": {"type": "string", "enum": ["meeting", "call", ""]},
+        "day": {"type": "string"}, "group": {"type": "string"}, "kind": {"type": "string", "enum": ["meeting", "call", ""]},
         "ask": {"type": "string", "enum": ["when", "with", "about", ""]}, "say": {"type": "string"},
         # Up to two more questions in the same sentence (10 Dec 2026, his "getting things at once"): read together, each
         # answered by code, one reply. Questions only; a change is always one to a sentence.
         "also": {"type": "array", "maxItems": 2, "items": {"type": "object", "properties": {
-            "intent": {"type": "string", "enum": ["list", "count", "next", "free", "pending", "number", "person_work", "item_question"]},
+            "intent": {"type": "string", "enum": list(_READS)},
             "who": {"type": "string"}, "what": {"type": "string"}, "target": {"type": "string"}, "day": {"type": "string"},
-            "ask": {"type": "string", "enum": ["when", "with", "about", ""]}}, "required": ["intent"]}},
+            "group": {"type": "string"}, "ask": {"type": "string", "enum": ["when", "with", "about", ""]}}, "required": ["intent"]}},
     },
     # "say" is required (10 Dec 2026: "Hi" came back as {"intent": "chat"} with no reply and went to the full brain for
     # 8.7 s): an empty string for every other intent costs three tokens.
     "required": ["intent", "say"],
 }
 
-PROMPT = """You read ONE sentence said to JARVIS, an office assistant, and return only a JSON object. The sentence may be Hindi, English or Hinglish, with phone spellings (kl = kal, bje = baje, kro = karo, h = hai, k = ke).
+PROMPT = """You read ONE sentence said to JARVIS, an office assistant, and return only a JSON object: what the speaker wants, whose it is about, and the words that matter. The sentence may be Hindi, English or Hinglish, with phone spellings (kl = kal, bje = baje, kro = karo, h = hai, k = ke).
+"Before" (when given) is the conversation just before the sentence. Use it ONLY to understand a follow-up ("aur Mansi ke?" right after a question about Aakash's pending work is the same question about Mansi). Read the sentence itself as what is wanted now.
 Copy names, time words and item words as said, in Latin letters. Never invent a name, a time, an item or a number. When unsure, intent "other".
 
+First decide WHOSE it is about: the speaker's own diary and work (mera, meri, mere, no one else named), one named person, the whole staff or team (staff, team, sab log, sabka, sab ke), or one department (accounts wale, sales team). "Mujhe batao" only means "tell me": it does not make a question about the speaker.
+
 intent:
+Changes (only when a verb asks for one):
 - meeting: fix a meeting or a call with someone. who, when, kind (meeting or call)
-- work: give a task to a team member. who, what (the work), when (if said)
+- work: give a task to someone. who, what (the work), when (if said)
 - remind: remind the speaker himself. what, when
 - whatsapp: send a WhatsApp or message. who (a name or the number as said), what (the exact words to send), when (if said)
 - done: an existing item is finished. target
 - cancel: cancel or delete an existing item. target
 - move: change the time or day of an existing item. target, when
-- item_question: when / with whom / about what is an existing item. target, ask (when, with or about)
+Questions about the SPEAKER'S OWN diary (never about anyone else's):
+- my_day: what is on his day. day, what (meetings, tasks, calls or all)
+- my_count: how many on his day. day, what (meetings, tasks, calls or all)
+- my_next: his next meeting or item. what (meetings, or "" for anything)
+- my_free: his free time. day ("abhi" for right now)
+- my_pending: HIS OWN items still pending or late from before
+- my_plan: show his plan for today
+Questions about OTHERS:
+- person_work: ONE named person's pending or open work. who
+- staff_work: how much work is pending or late with the whole staff or team, or with one department. group = the department as said, "" for everyone
+- staff_count: how many people are on the staff, or in one department. group
+- staff_list: show who is on the staff or team. group
 - number: someone's phone number. who
-- person_work: a person's pending work. who
-- list: what is on a day. day, what (meetings, tasks, calls or all)
-- count: how many on a day. day, what (meetings, tasks, calls or all)
-- next: the next meeting
-- free: free time. day ("abhi" for right now)
-- pending: what is pending or late
-- plan: show today's plan
-- team: show the team or staff list
+- item_question: when / with whom / about what an existing item is. target, ask (when, with or about)
+Neither:
 - chat: a greeting, small talk, thanks. say = JARVIS's own short warm reply in the speaker's language (Devanagari for Hindi or Hinglish) — an answer, never the speaker's words repeated
-- other: anything else: an opinion, an analysis, several different things at once, a question about the past, unclear words
-Small talk before a request ("main bhi theek hun, ...") is not the request: read the request. "How many and at what time" about one day is one list.
-Two or three QUESTIONS in one sentence: the first in the main fields, the others in "also" (list, count, next, free, pending, number, person_work, item_question only). A change together with anything else: intent "other".
+- other: everything else — how the team or someone is doing, progress, performance, who is behind, comparisons, what someone finished or did, someone else's day or meetings, the past, opinions, advice, analysis, why, two changes at once, a change together with a question, unclear words.
+Small talk before a request ("main bhi theek hun, ...") is not the request: read the request. "How many and at what time" about one day is one my_day.
+Two or three QUESTIONS in one sentence: the first in the main fields, the others in "also" (my_day, my_count, my_next, my_free, my_pending, number, person_work, staff_work, staff_count, item_question only).
 
 who = the person's name only, nothing after it ("aakash k satg meeting" -> who "aakash"; "Sharma ji ke saath" -> who "Sharma ji").
 say = "" for every intent except chat.
 target = the words that name the item ("Demat", "Sharma ji wali meeting"), or "isko" when the sentence points at the item just discussed (isko, ye, wo meeting, jo abhi rakhi).
-day = aaj, kal, parso, a weekday, "is hafte", "agle hafte" or a month name.
+day = aaj, kal, parso, a weekday, "is hafte", "agle hafte" or a month name; "" for today.
 
 Examples:
+"staff ke kitne kaam pending hain mujhe batao" -> {"intent":"staff_work","group":""}
+"स्टाफ के कितने काम pending है मुझे बताओ" -> {"intent":"staff_work","group":""}
+"team ke late kaam kitne hain" -> {"intent":"staff_work","group":""}
+"accounts walon ka kitna kaam baaki hai" -> {"intent":"staff_work","group":"accounts"}
+"mere kitne kaam pending hain" -> {"intent":"my_pending"}
+"purane kaam kya kya reh gaye" -> {"intent":"my_pending"}
+"Mansi ke kitne kaam baaki hain" -> {"intent":"person_work","who":"Mansi"}
+Before: "Speaker: Aakash ke kitne kaam pending hain / JARVIS: Aakash ke 4 kaam pending hain." Said: "aur Mansi ke?" -> {"intent":"person_work","who":"Mansi"}
+"team ki progress kaisi hai" -> {"intent":"other"}
+"kaun sabse peeche chal raha hai" -> {"intent":"other"}
+"Aakash ne aaj kya kya kiya" -> {"intent":"other"}
+"staff mein kitne log hain" -> {"intent":"staff_count","group":""}
+"meri team dikhao" -> {"intent":"staff_list","group":""}
 "kl 4 bje sharma ji k saath call rkh do" -> {"intent":"meeting","who":"sharma ji","when":"kal 4 baje","kind":"call"}
 "Nikki ko kal tak GST file karne ka bolo" -> {"intent":"work","who":"Nikki","what":"GST file karna","when":"kal tak"}
 "usko parso 11 baje kar do" -> {"intent":"move","target":"isko","when":"parso 11 baje"}
-"Mansi ke kitne kaam baaki hain" -> {"intent":"person_work","who":"Mansi"}
 "Mehta ji ko whatsapp pe bol do ki file aa gayi" -> {"intent":"whatsapp","who":"Mehta ji","what":"file aa gayi"}
 "kaise ho tum" -> {"intent":"chat","say":"मैं ठीक हूँ सर, आप कैसे हैं?"}
-"main bhi theek hun, meri kal kitni meeting hai aur kis time, detail mein batao" -> {"intent":"list","day":"kal","what":"meetings"}
+"main bhi theek hun, meri kal kitni meeting hai aur kis time, detail mein batao" -> {"intent":"my_day","day":"kal","what":"meetings"}
 "Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun" -> {"intent":"other"}
 "Aakash ka number batao aur Nikki ke pending kaam bhi" -> {"intent":"number","who":"Aakash","also":[{"intent":"person_work","who":"Nikki"}]}
-"aaj kya kya hai aur kal kitni meetings hain" -> {"intent":"list","day":"aaj","what":"all","also":[{"intent":"count","day":"kal","what":"meetings"}]}
+"aaj kya kya hai aur kal kitni meetings hain" -> {"intent":"my_day","day":"aaj","what":"all","also":[{"intent":"my_count","day":"kal","what":"meetings"}]}
 "Sharma ji wali meeting kab hai aur kiske saath hai Verma ji wali" -> {"intent":"item_question","target":"Sharma ji","ask":"when","also":[{"intent":"item_question","target":"Verma ji","ask":"with"}]}
 "Okay kl subah 10 bje ki mansi k saath meeting schedule kro" -> {"intent":"meeting","who":"mansi","when":"kal subah 10 baje","kind":"meeting"}
 "7404119892 is number pr watsapp kro hi" -> {"intent":"whatsapp","who":"7404119892","what":"hi"}
-"Aakash k pass hi ka whatsap bhrjo" -> {"intent":"whatsapp","who":"Aakash","what":"hi"}
 "Ok mansi ko kl subah 12:30 bje aane ka task behjo" -> {"intent":"work","who":"mansi","what":"aane","when":"kal subah 12:30 baje"}
 "Ankur sir ka number btao" -> {"intent":"number","who":"Ankur"}
-"To kal 10 bje kiske saath meeting h" -> {"intent":"list","day":"kal","what":"meetings"}
+"To kal 10 bje kiske saath meeting h" -> {"intent":"my_day","day":"kal","what":"meetings"}
+"Mansi ki kal kitni meetings hain" -> {"intent":"other"}
 "Tumhara naam kya h" -> {"intent":"chat","say":"मेरा नाम JARVIS है सर।"}
 "Tumne kaha watsapp bhej diya lekin vah gaya nhi check kro kyu" -> {"intent":"other"}
 "To mansi aur akash k sath ek sath meeting kaise ho skti h" -> {"intent":"other"}"""
@@ -117,9 +144,7 @@ _DAY = re.compile(r"^(?:aaj|kal|parso|parson|today|tomorrow|abhi|monday|tuesday|
                   r"(?:is|agle|agla|next|this)\s+(?:hafte|week|mahine|month)|"
                   r"january|february|march|april|may|june|july|august|september|october|november|december|"
                   r"आज|कल|परसों|अभी)$", re.IGNORECASE)
-_WHAT = {"meetings": "meetings", "meeting": "meetings", "tasks": "kaam", "task": "kaam", "kaam": "kaam", "calls": "calls", "call": "calls"}
 _PRONOUN_TARGET = re.compile(r"^(?:isko|ise|ye|yeh|usko|use|wo|woh|this|that|it|इसको|इसे|ये|यह|उसको|उसे|वो)$", re.IGNORECASE)
-_WRITES = ("meeting", "work", "remind", "whatsapp", "done", "cancel", "move")
 _DIGITS = re.compile(r"\d+")
 _DAY_WORDS = re.compile(r"\b(?:aaj|kal|parso|parson|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|आज|कल|परसों",
                         re.IGNORECASE)
@@ -146,27 +171,37 @@ def _claude_schema(schema):
 
 
 def read(user, said: str, include_private: bool = True) -> dict | None:
-    """The draft for a sentence the reader understood and the lanes then did; None for the full brain."""
+    """The draft for a sentence the reader understood and code answered (or did) exactly; None for the full brain."""
     if not enabled() or not (said or "").strip():
         return None
-    from . import lanes  # noqa: PLC0415 — lanes builds on this module's neighbours
+    from . import act, lanes  # noqa: PLC0415 — both build on this module's neighbours
     asked = lanes.open_ask(user)
     if asked is not None and asked.kind != "clash":
         return None  # a which-one or a yes JARVIS waits on: the full brain reads the answer with the question in front of it
     started = monotonic()
-    reading = _ask(said, user)
+    try:
+        before = act.recent_lines(user)
+    except Exception:  # noqa: BLE001 — the sentence is read without them
+        log.exception("reader: the lines before could not be read")
+        before = ""
+    reading = _ask(said, user, before)
     secs = monotonic() - started
     if reading == _UNREACHABLE:
-        # The model is out of reach (the Mac asleep, its tunnel down): the full brain would wait on it too. The honest
-        # line now; the lanes (pure code) keep working all the while.
+        # The model is out of reach: the full brain would wait on it too. What code can do without it (the old shapes)
+        # is better than nothing; otherwise the honest line now.
+        try:
+            fast = lanes.try_lanes(user, said, include_private)
+        except Exception:  # noqa: BLE001
+            log.exception("reader: the shapes failed while the model was out of reach")
+            fast = None
+        if fast is not None:
+            return fast
         return _line(user, said, include_private, "Sir, I can't reach the model right now. Please say it again in a moment.",
                      "अभी मॉडल से जुड़ नहीं पा रहा। थोड़ी देर में फिर बोलिए।", "unreachable")
     if reading is None:
         return None
     intent = reading.get("intent")
-    slots = {k: _clean(reading.get(k)) for k in ("who", "what", "when", "target", "day", "kind", "ask")}
-    slots["who"] = _bare_name(slots["who"])
-    slots["say"] = " ".join(str(reading.get("say") or "").split())[:300]  # a reply keeps its question mark
+    slots = _slots(reading)
     stats = dict(LAST)
     log.info("reader: %r -> %s %s in %.1f s (prompt %s, cached %s, out %s)", " ".join(said.split())[:100], intent,
              {k: v for k, v in slots.items() if v and k != "say"}, secs, stats.get("prompt_tokens"), stats.get("cached_tokens"), stats.get("output_tokens"))
@@ -174,31 +209,168 @@ def read(user, said: str, include_private: bool = True) -> dict | None:
         if asked is not None:
             return None  # a clash question is open: an answer that is not "haan" / "nahi" is the full brain's to read
         return _chat(user, said, slots["say"], include_private)
-    why = _doubt(intent, slots, said)
+    why = _doubt(intent, slots, said, before)
     if why:
         log.info("reader: %s for %r — the full brain reads it", why, " ".join(said.split())[:80])
         return None
-    sentence = canonical(intent, slots)
-    if not sentence:
-        return None
     also = [a for a in (reading.get("also") or []) if isinstance(a, dict)][:2]
     if also:
-        return _several(user, said, include_private, intent, slots, also, started)
-    from . import act  # noqa: PLC0415 — act builds on this module's neighbours
-    token = act.HEARD.set(" ".join(said.split()))  # the thread keeps his words, not the lane's
+        return _several(user, said, include_private, intent, slots, also, started, before)
+    token = act.HEARD.set(" ".join(said.split()))  # the thread keeps his words
     try:
-        draft = lanes.try_lanes(user, sentence, include_private)
+        draft = answer(user, said, include_private, intent, slots)
+    except Exception:  # noqa: BLE001 — code that breaks steps aside; the full brain reads the sentence
+        log.exception("reader: the answer for %s failed", intent)
+        draft = None
     finally:
         act.HEARD.reset(token)
     if draft is None:
-        log.info("reader: the lanes stepped aside for %r (read as %r) — the full brain reads it", " ".join(said.split())[:80], sentence)
+        log.info("reader: no exact answer for %r (read as %s) — the full brain reads it", " ".join(said.split())[:80], intent)
         return None
     draft["engine"] = "reader"
-    log.info("reader: %r done as %r in %.1f s", " ".join(said.split())[:80], sentence, monotonic() - started)
+    log.info("reader: %r answered as %s in %.1f s", " ".join(said.split())[:80], intent, monotonic() - started)
     return draft
 
 
-_READS = ("list", "count", "next", "free", "pending", "number", "person_work", "item_question")
+def _slots(reading: dict) -> dict:
+    slots = {k: _clean(reading.get(k)) for k in ("who", "what", "when", "target", "day", "group", "kind", "ask")}
+    slots["who"] = _bare_name(slots["who"])
+    slots["say"] = " ".join(str(reading.get("say") or "").split())[:300]  # a reply keeps its question mark
+    return slots
+
+
+# ------------------------------------------------------------------------------------------------- the answers
+_SPAN_DAY = re.compile(r"hafte|week|mahine|month|january|february|march|april|may|june|july|august|september|october|november|december",
+                       re.IGNORECASE)
+_KIND_OF = {"meetings": "meetings", "meeting": "meetings", "tasks": "tasks", "task": "tasks", "kaam": "tasks", "calls": "calls", "call": "calls"}
+
+
+def _what(s: dict) -> str:
+    return _KIND_OF.get((s.get("what") or "").lower(), "")
+
+
+def answer(user, said: str, include_private: bool, intent: str, s: dict) -> dict | None:
+    """The reading answered exactly, or done through the brain's own forms; None when it is not one of those (the full
+    brain reads the sentence then, nothing written)."""
+    from . import lanes, orders, quick  # noqa: PLC0415 — all build on this module's neighbours
+
+    day, what = (s.get("day") or "aaj"), _what(s)
+    if intent in ("meeting", "work", "remind", "whatsapp"):
+        form = orders.form_from_reading(intent, s)
+        return orders.run_form(user, said, form[0], form[1], include_private) if form else None
+    if intent == "done":
+        return lanes._done(user, said, include_private, s["target"])  # noqa: SLF001
+    if intent == "cancel":
+        return lanes._cancel(user, said, include_private, s["target"])  # noqa: SLF001
+    if intent == "move":
+        return lanes.move_to(user, said, include_private, s["target"], s["when"])
+    if intent == "item_question":
+        pointed = bool(_PRONOUN_TARGET.match(s["target"] or ""))
+        return lanes.about_item(user, said, include_private, "" if pointed else s["target"], s["ask"], pointed=pointed)
+    if intent == "my_pending":
+        return lanes._pending(user, said, include_private)  # noqa: SLF001
+    if intent == "my_plan":
+        return lanes._show(user, said, include_private, "today")  # noqa: SLF001
+    if intent == "staff_list":
+        return None if s.get("group") else lanes._show(user, said, include_private, "people")  # noqa: SLF001 — a department's card: the brain's
+    if intent in ("my_day", "my_count") and _SPAN_DAY.search(day):
+        return lanes._span(user, said, include_private, day, what, count_only=(intent == "my_count"))  # noqa: SLF001
+    lines = _lines(user, include_private, intent, s, said=said)
+    if lines is None:
+        return None
+    en, hi, focus, tip, offer = lines
+    return quick.say(user, said, en, hi, focus=focus, tip=tip, offer=offer, shape=intent)
+
+
+def _lines(user, include_private: bool, intent: str, s: dict, said: str = "", offers: bool = True) -> tuple | None:
+    """(English, Hindi, focus, tip, clash offer) for a question code answers from the facts; None when it cannot say it
+    exactly (a person who is not exactly one, a department not known, free time outside office hours)."""
+    from . import ask, quick  # noqa: PLC0415
+
+    f = ask._Facts(user, include_private)  # noqa: SLF001
+    day, what = (s.get("day") or "aaj"), _what(s)
+    if intent == "my_day":
+        en, hi = quick._day_list(f, day, what)  # noqa: SLF001
+        offer = quick.clash_offer_on(user, said, include_private, day, what) if offers else None
+        tip = None if (offer or not offers) else quick._day_tip(f, day)  # noqa: SLF001
+        return en, hi, None, tip, offer
+    # After a work answer, one offer a yes carries out (core/suggest.py, 12 Dec 2026, his ask); none for several
+    # questions at once (offers=False).
+    if intent == "my_count":
+        if not what:
+            en, hi = quick._day_list(f, day, "")  # noqa: SLF001 — "kal kitna kuch hai": the day, counted by kind
+        else:
+            en, hi = quick._count(f, day, what)  # noqa: SLF001
+        return en, hi, None, quick.offer_tip(f, day) if offers else None, None
+    if intent == "my_next":
+        en, hi, focus = quick._next(f, "meeting" if what == "meetings" else "")  # noqa: SLF001
+        return en, hi, focus, quick.offer_tip(f, answer=f"{en} {hi}") if offers else None, None
+    if intent == "my_free":
+        now = day.lower() in ("abhi", "अभी")
+        got = quick._free_now(f) if now else quick._free_day(f, day)  # noqa: SLF001
+        tip = quick.offer_tip(f, "" if now else day, answer=" ".join(got)) if got and offers else None
+        return (*got, None, tip, None) if got else None
+    if intent == "person_work":
+        got = quick._person_items(f, s["who"])  # noqa: SLF001
+        return (*got, None, quick.offer_tip(f, person=s["who"]) if got and offers else None, None) if got else None
+    if intent == "staff_work":
+        got = quick._staff_work(f, s.get("group") or "")  # noqa: SLF001
+        return (*got, None, quick.offer_tip(f, staff_only=True) if got and offers else None, None) if got else None
+    if intent == "staff_count":
+        got = quick._staff_count(f, s.get("group") or "")  # noqa: SLF001
+        return (*got, None, None, None) if got else None
+    if intent == "number":
+        got = quick._number(user, s["who"])  # noqa: SLF001
+        return (*got, None, None, None) if got else None
+    return None
+
+
+def _several(user, said: str, include_private: bool, intent: str, slots: dict, also: list, started: float, before: str = "") -> dict | None:
+    """Two or three questions in one sentence ("Aakash ka number batao aur Nikki ke pending kaam bhi"): each answered by
+    code, one reply made of their lines, one exchange in the thread. Questions only: a reading that mixes in a change,
+    or any part code cannot answer exactly, goes to the full brain whole."""
+    from . import act, quick  # noqa: PLC0415
+
+    parts = [(intent, slots)]
+    for a in also:
+        s = _slots(a)
+        s["say"] = ""
+        parts.append((str(a.get("intent") or ""), s))
+    lines_en, lines_hi = [], []
+    for part_intent, part in parts:
+        if part_intent not in _READS:
+            log.info("reader: several parts with a change among them (%s) — the full brain reads it", part_intent)
+            return None
+        why = _doubt(part_intent, part, said, before)
+        if why:
+            log.info("reader: one of several parts refused (%s: %s) — the full brain reads it", part_intent, why)
+            return None
+    quiet = act.NO_RECORD.set(True)  # each part answers; the thread keeps the one exchange below
+    try:
+        for part_intent, part in parts:
+            if part_intent == "item_question" or (part_intent in ("my_day", "my_count") and _SPAN_DAY.search(part.get("day") or "")) \
+                    or part_intent == "my_pending":
+                draft = answer(user, said, include_private, part_intent, part)
+                if draft is None:
+                    log.info("reader: no exact answer for the part %s — the full brain reads it", part_intent)
+                    return None
+                en, hi = str(draft.get("reply_en") or ""), str(draft.get("reply_hi") or "")
+            else:
+                got = _lines(user, include_private, part_intent, part, said=said, offers=False)
+                if got is None:
+                    log.info("reader: no exact answer for the part %s — the full brain reads it", part_intent)
+                    return None
+                en, hi = got[0], got[1]
+            lines_en.append(en or hi)
+            lines_hi.append(hi or en)
+    finally:
+        act.NO_RECORD.reset(quiet)
+    draft = quick.say(user, said, " ".join(x for x in lines_en if x), " ".join(x for x in lines_hi if x), shape="several")
+    draft["engine"] = "reader"
+    log.info("reader: %r answered as %s in %.1f s", " ".join(said.split())[:80], [p[0] for p in parts], monotonic() - started)
+    return draft
+
+
 _CLAUDE_CLIENT: dict = {}
 
 
@@ -231,50 +403,13 @@ def _ask_claude(text: str, user=None):
     return response
 
 
-def _several(user, said: str, include_private: bool, intent: str, slots: dict, also: list, started: float) -> dict | None:
-    """Two or three questions in one sentence ("Aakash ka number batao aur Nikki ke pending kaam bhi"): each read by
-    code through its lane, one reply made of their lines, one exchange in the thread. Questions only: a reading that
-    mixes in a change, or any part a check or a lane refuses, goes to the full brain whole."""
-    parts = [(intent, slots)]
-    for a in also:
-        s = {k: _clean(a.get(k)) for k in ("who", "what", "when", "target", "day", "kind", "ask")}
-        s["who"], s["say"] = _bare_name(s["who"]), ""
-        parts.append((str(a.get("intent") or ""), s))
-    sentences = []
-    for part_intent, part in parts:
-        if part_intent not in _READS:
-            log.info("reader: several parts with a change among them (%s) — the full brain reads it", part_intent)
-            return None
-        why = _doubt(part_intent, part, said)
-        sentence = canonical(part_intent, part)
-        if why or not sentence:
-            log.info("reader: one of several parts refused (%s: %s) — the full brain reads it", part_intent, why or "no sentence")
-            return None
-        sentences.append(sentence)
-    from . import act, lanes  # noqa: PLC0415 — both build on this module's neighbours
-    lines_en, lines_hi = [], []
-    quiet = act.NO_RECORD.set(True)  # each part answers; the thread keeps the one exchange below
-    try:
-        for sentence in sentences:
-            draft = lanes.try_lanes(user, sentence, include_private)
-            if draft is None:
-                log.info("reader: the lanes stepped aside for the part %r — the full brain reads it", sentence)
-                return None
-            en, hi = str(draft.get("reply_en") or ""), str(draft.get("reply_hi") or "")
-            lines_en.append(en or hi)
-            lines_hi.append(hi or en)
-    finally:
-        act.NO_RECORD.reset(quiet)
-    draft = _line(user, said, include_private, " ".join(x for x in lines_en if x), " ".join(x for x in lines_hi if x), "several")
-    log.info("reader: %r done as %s in %.1f s", " ".join(said.split())[:80], sentences, monotonic() - started)
-    return draft
-
-
 # ------------------------------------------------------------------------------------------------- the model's call
-def _ask(said: str, user=None) -> dict | None:
-    """The one call: the sentence alone (what "isko" points at is the lanes' to find, from the server's own record),
-    with his phone's spellings read as the words they are ("cal" = kal, not the calendar)."""
+def _ask(said: str, user=None, before: str = "") -> dict | None:
+    """The one call: the sentence, with the few lines just before it for a follow-up (what "isko" points at is code's
+    to find, from the server's own record), and his phone's spellings read as the words they are ("cal" = kal)."""
     text = f"Said: {' '.join(hinglish.normalise(said).split())[:400]}"
+    if before:
+        text = f"Before:\n{before[-1200:]}\n\n{text}"
     from . import brains  # noqa: PLC0415
     try:
         if brains.local():
@@ -334,10 +469,14 @@ def _in_sentence(part: str, said: str) -> bool:
     return all(w in heard or evidence.names_match(said, w) for w in words)
 
 
-def _doubt(intent: str, s: dict, said: str) -> str:
-    """Why this reading is not to be done by code ("" when it is sound)."""
+def _doubt(intent: str, s: dict, said: str, before: str = "") -> str:
+    """Why this reading is not to be done by code ("" when it is sound). A name may come from the lines just before
+    ("unke kitne kaam pending hain" after a question about Mansi); a time, an item or the words of a message only from
+    the sentence itself."""
     if intent == "other":
         return "read as other"
+    if intent not in INTENTS:
+        return f"an intent not known ({intent!r})"
     plain = hinglish.normalise(said)
     if intent in _WRITES:
         if _NEGATION.search(plain):
@@ -348,14 +487,17 @@ def _doubt(intent: str, s: dict, said: str) -> str:
             return "a change with no verb"
     needs = {"meeting": ("who", "when"), "work": ("who", "what"), "remind": ("what", "when"), "whatsapp": ("who", "what"),
              "done": ("target",), "cancel": ("target",), "move": ("target", "when"), "item_question": ("target", "ask"),
-             "number": ("who",), "person_work": ("who",), "list": ("day",), "count": ("day",), "free": ("day",)}.get(intent, ())
+             "number": ("who",), "person_work": ("who",)}.get(intent, ())
     missing = [k for k in needs if not s.get(k)]
     if missing:
         return "missing " + ", ".join(missing)
-    if s["who"] and not re.fullmatch(r"\+?[\d\s-]{10,16}", s["who"]) and not _in_sentence(s["who"], said):
+    number = bool(re.fullmatch(r"\+?[\d\s-]{10,16}", s["who"] or ""))
+    if s["who"] and not number and not _in_sentence(s["who"], said) and not (intent not in _WRITES and before and _in_sentence(s["who"], before)):
         return f"a person not in the sentence ({s['who']!r})"
-    if s["who"] and re.fullmatch(r"\+?[\d\s-]{10,16}", s["who"]) and re.sub(r"\D", "", s["who"])[-10:] not in re.sub(r"\D", "", said):
+    if s["who"] and number and re.sub(r"\D", "", s["who"])[-10:] not in re.sub(r"\D", "", said):
         return "a number not in the sentence"
+    if s.get("group") and not _in_sentence(s["group"], said):
+        return f"a department not in the sentence ({s['group']!r})"
     if s["target"] and not _PRONOUN_TARGET.match(s["target"]) and not _in_sentence(s["target"], said):
         return f"an item not in the sentence ({s['target']!r})"
     if s["when"]:
@@ -365,42 +507,13 @@ def _doubt(intent: str, s: dict, said: str) -> str:
             return f"a time not in the sentence ({s['when']!r})"
     if s["day"] and not _DAY.match(s["day"]):
         return f"a day word not understood ({s['day']!r})"
+    if s["day"] and s["day"].lower() not in ("aaj", "today", "आज") and not _in_sentence(s["day"], said)             and not ({d.lower() for d in _DAY_WORDS.findall(s["day"])} and {d.lower() for d in _DAY_WORDS.findall(s["day"])} <= {d.lower() for d in _DAY_WORDS.findall(plain)}):
+        return f"a day not in the sentence ({s['day']!r})"
     if intent in ("work", "remind") and not _in_sentence(s["what"], said):
         return "work not in the sentence"
     if intent == "whatsapp" and not all(w in plain.lower() for w in _words(s["what"])[:6]):
         return "message words not in the sentence"
     return ""
-
-
-# ------------------------------------------------------------------------------------------------- the lanes' sentence
-def canonical(intent: str, s: dict) -> str:
-    """The reading as the sentence the lanes know; "" when there is none."""
-    who, what, when, target, day = s.get("who", ""), s.get("what", ""), s.get("when", ""), s.get("target", ""), s.get("day", "")
-    pointer = bool(_PRONOUN_TARGET.match(target or ""))
-    item = "isko" if pointer else f"{target} wali" if target and not re.search(r"\b(?:wali|wala|wale)$", target, re.IGNORECASE) else target
-    what_kind = _WHAT.get((what or "").lower(), "")
-    work = re.sub(r"(?:\s+(?:ka|ki|ke))?\s+task$", "", what or "")  # "report ka task" -> "report"
-    out = {
-        "meeting": f"{when} {who} ke saath {'call' if s.get('kind') == 'call' else 'meeting'} rakh do",
-        "work": f"{who} ko {when} {work} ka task do",
-        "remind": f"mujhe {when} {what} yaad dilana",
-        "whatsapp": f"{when} {who} ko whatsapp karo ki {what}",
-        "done": f"{'ye' if pointer else target} ho gaya",
-        "cancel": f"{item} cancel kar do",
-        "move": f"{'isko' if pointer else item} {when} kar do",
-        "item_question": {"when": f"{'ye wali' if pointer else item} kab hai", "with": f"{'ye wali' if pointer else item} kiske saath hai",
-                          "about": f"{'ye wali' if pointer else item} kis baare mein hai"}.get(s.get("ask", ""), ""),
-        "number": f"{who} ka number kya hai",
-        "person_work": f"{who} ke kaam pending kya hain",
-        "list": f"{day} kya kya hai" if not what_kind else f"{day} ki {what_kind} kya hain",
-        "count": f"{day} kitni {what_kind or 'meetings'} hain" if what_kind != "kaam" else f"{day} kitne kaam hain",
-        "next": "agli meeting kab hai",
-        "free": "abhi free hoon kya" if day.lower() in ("abhi", "अभी") else f"{day} free time kya hai",
-        "pending": "kya kya pending hai",
-        "plan": "aaj ka plan dikhao",
-        "team": "meri team dikhao",
-    }.get(intent, "")
-    return " ".join(out.split())
 
 
 # ------------------------------------------------------------------------------------------------- small talk

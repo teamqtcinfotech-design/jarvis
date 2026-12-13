@@ -25,11 +25,15 @@ from core.taskpanel import dispatcher, sync
 log = logging.getLogger("jarvis.taskpanel")
 FOLLOWUP_EVERY_SECONDS = 10 * 60
 FREE_EVERY_SECONDS = 60  # the free-time suggestion comes within a minute of his becoming free (a meeting ends, is cancelled)
-LEARN_FROM_HOUR = 2      # the night's reading of the finished day (core/memory.py): from 2 AM, once a day
+LEARN_FROM_HOUR = 2      # the night's reading of what a finished day left unread (core/memory.py): from 2 AM, once a day
+TALKS_EVERY_SECONDS = 60  # the check for a conversation gone quiet, to be read for the diary and lasting facts
+_reading = threading.Lock()  # one reading at a time: the night's and a conversation's never overlap
 
 
 def _learn_in_background() -> None:
     """The night's reading in its own thread: a model call must never hold up a reminder or a ring."""
+    if not _reading.acquire(blocking=False):
+        return
     try:
         read = memory.learn_pending()
         if read:
@@ -43,6 +47,22 @@ def _learn_in_background() -> None:
     except Exception:  # noqa: BLE001 — the worker's loop goes on regardless
         log.exception("the night's reading failed")
     finally:
+        _reading.release()
+        connection.close()
+
+
+def _talks_in_background() -> None:
+    """Each conversation that has gone quiet, read for the diary and lasting facts (11 Dec 2026), in its own thread."""
+    if not _reading.acquire(blocking=False):
+        return  # a reading is already on; the next check picks this one up
+    try:
+        read = memory.learn_recent()
+        if read:
+            log.info("conversation reading: %d thread(s) read for the diary and lasting facts", read)
+    except Exception:  # noqa: BLE001 — the worker's loop goes on regardless
+        log.exception("the conversation reading failed")
+    finally:
+        _reading.release()
         connection.close()
 
 
@@ -52,7 +72,7 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--once", action="store_true", help="Run one cycle and exit (for cron / testing).")
         parser.add_argument("--no-night-reading", action="store_true",
-                            help="Skip the night's reading of finished days (a model call): for a laptop test that must not spend credits.")
+                            help="Skip the readings of conversations and finished days (model calls): for a laptop test that must not spend credits.")
 
     def handle(self, *args, **opts):
         stop = {"flag": False}
@@ -69,6 +89,7 @@ class Command(BaseCommand):
         last_pull = last_dir = 0.0
         last_follow = -1e9  # first cycle runs the follow-up check straight away
         last_free = -1e9
+        last_talks = -1e9
         cleaned_on = None   # the local date the alert cleanup last ran (once a day, in the small hours)
         learned_on = None   # the local date the night's reading last started (once a day, from LEARN_FROM_HOUR)
         while not stop["flag"]:
@@ -87,6 +108,10 @@ class Command(BaseCommand):
                 if learned_on != local.date() and local.hour >= LEARN_FROM_HOUR and memory.enabled() and not opts.get("no_night_reading"):
                     learned_on = local.date()
                     threading.Thread(target=_learn_in_background, name="jarvis-night-reading", daemon=True).start()
+                # A conversation gone quiet for ten minutes: read for the diary and lasting facts (core/memory.py).
+                elif now - last_talks >= TALKS_EVERY_SECONDS and memory.enabled() and not opts.get("no_night_reading"):
+                    last_talks = now
+                    threading.Thread(target=_talks_in_background, name="jarvis-talk-reading", daemon=True).start()
                 # Reminders at their exact moment: pushed to the phones as soon as they come due (every cycle).
                 pushed = reminderpush.run()
                 if pushed:

@@ -464,6 +464,28 @@ def clean_missing(value) -> str:
 
 
 # --------------------------------------------------------------------------- template: the people
+def department_named(group: str) -> str:
+    """The department a word names ("accounts walon" -> "Accounts"), exactly as the staff card reads it; "" when the
+    word names none (the card would then list everyone, which is not what was asked)."""
+    if not (group or "").strip():
+        return ""
+    from . import sections as _sections  # noqa: PLC0415
+    found = _sections.find_department(group)
+    dept = found["department"] if found["status"] in ("known", "close") else None
+    return dept.name if dept else (_match_department(group) or "")
+
+
+def staff_mate(s, viewer=None, people: list | None = None):
+    """The JARVIS account (not the MD, not the PA — her entry is linked — not the viewer) that is the same person as a
+    staff-directory entry, by name; None when there is none. `people`: services.team(), when the caller has it."""
+    key = services.norm_person(s.name)
+    if not key:
+        return None
+    return next((u for u in (people if people is not None else services.team())
+                 if not u.is_md and not u.is_pa and (viewer is None or u.id != viewer.id)
+                 and services.norm_person(u.spoken_name) == key), None)
+
+
 def people_view(user, p: dict, missing: str = "", not_found: str = "", suggestions: list[str] | None = None) -> dict:
     """The staff directory as it is in the staff app: name, department, designation and leave, plus how much
     open work each person has. Grouped by department, with a head-count chart. One template for every question
@@ -496,6 +518,18 @@ def people_view(user, p: dict, missing: str = "", not_found: str = "", suggestio
             status__in=[Status.COMPLETED, Status.CANCELLED])
         open_n[mansi.id] = hers.count()
         late_n[mansi.id] = sum(1 for t in hers if services.is_overdue(t))
+    # A team member who is also in the staff directory under the same name is one person, listed once (as staff): her
+    # JARVIS work counts there too (11 Dec 2026: Nikki's open work showed 0 on the card, and in "staff ke kitne kaam").
+    everyone_with_account = services.team()
+    for s in staff:
+        mate = None if (mansi is not None and s.id == mansi.id) else staff_mate(s, user, everyone_with_account)
+        if mate is None:
+            continue
+        work = services.person_tasks_qs(mate).exclude(status__in=[Status.COMPLETED, Status.CANCELLED])
+        if not user.is_md:
+            work = work.filter(created_by=user)
+        open_n[s.id] = open_n.get(s.id, 0) + work.count()
+        late_n[s.id] = late_n.get(s.id, 0) + sum(1 for t in work if services.is_overdue(t))
 
     rows = []
     # The people with a JARVIS account come first (the MD is not his own staff). Their open work is counted for the

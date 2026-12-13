@@ -891,9 +891,58 @@ class BrainThread(models.Model):
     # (in plain words), so a day's thread never slows every round; the whole day stays in messages_json.
     anchor = models.PositiveIntegerField(default=0)
     recap = EncryptedTextField(blank=True, default="")
+    # Read after each conversation, not only at night (11 Dec 2026, his "remember everything, like Claude does"): the
+    # messages before `learned_upto` have been read for lasting facts and the diary note; `learned_turns` is the turn
+    # count then, so a thread with a new conversation is found without opening it.
+    learned_upto = models.PositiveIntegerField(default=0)
+    learned_turns = models.PositiveIntegerField(default=0)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["user", "day"], name="unique_brain_thread_day")]
+
+
+class ChatLine(models.Model):
+    """One line of the chat screen (11 Dec 2026, his "I scroll up and half the chat is gone"): what he said and what
+    JARVIS answered, as the phone showed it, kept on the server so the whole chat is there by day ("Today",
+    "Yesterday", older as he scrolls up), on any phone. Owner-only and encrypted. Clear on the phone only clears the
+    screen; Settings can delete it all."""
+
+    class Role(models.TextChoices):
+        USER = "user", "Speaker"
+        JARVIS = "jarvis", "JARVIS"
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="chat_lines")
+    client_id = models.CharField(max_length=64)   # the phone's own id for the line: sent twice, kept once
+    role = models.CharField(max_length=8, choices=Role.choices)
+    text = EncryptedTextField()
+    tone = models.CharField(max_length=8, blank=True, default="")
+    at = models.DateTimeField()
+    day = models.DateField()                      # the local day it was said, for "Today" / "Yesterday"
+
+    class Meta:
+        ordering = ["at", "id"]
+        constraints = [models.UniqueConstraint(fields=["owner", "client_id"], name="unique_chat_line")]
+        indexes = [models.Index(fields=["owner", "day"], name="chat_line_owner_day")]
+
+
+class ConversationNote(models.Model):
+    """The diary of conversations (11 Dec 2026): one note per conversation (a burst of talk, read about ten minutes after
+    it went quiet), with what was talked about, what was decided and what was left open, the way a person remembers a
+    talk. The last week's notes are in front of the brain on every turn; older ones are found with the past_talks
+    lookup. Owner-only and encrypted, like memories; kept until deleted (Settings, or "ye bhool jao")."""
+
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="talk_notes")
+    day = models.DateField()
+    started_at = models.DateTimeField()
+    ended_at = models.DateTimeField()
+    text = EncryptedTextField()                         # topics and decisions, one or two plain sentences
+    open_text = EncryptedTextField(blank=True, default="")  # what was left open, "" when nothing
+    topics = EncryptedTextField(blank=True, default="")     # people and subjects, comma separated (for the lookup)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-ended_at"]
+        indexes = [models.Index(fields=["owner", "day"], name="talk_note_owner_day")]
 
 
 class PendingAsk(models.Model):

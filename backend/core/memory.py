@@ -1,28 +1,36 @@
-"""What JARVIS knows for good, and how it learns (26 Nov 2026).
+"""What JARVIS knows for good, and how it learns (26 Nov 2026; after each conversation since 11 Dec 2026).
 
-Three things live here:
+Four things live here:
 
 - The memory block: every lasting fact about this person (what they said to remember, and what JARVIS learned), in
   front of the brain on every turn (core/act.py, core/ask.py), grouped as people, preferences, habits, corrections.
-- The night's reading: once a day the thread of the finished day (BrainThread) is read by the strong model for the
-  facts worth keeping: who people are to the speaker, how they like things done, regular patterns, and every
-  correction they made. The model gets the facts already known and answers with a diff (add / update / remove),
-  applied only to what JARVIS learned itself: a note the speaker asked to keep is never changed here.
+- The diary (11 Dec 2026, his "as an MD I start chatting... you must know everything about that person, what he asked,
+  what topics he discussed"): one note per conversation, what was talked about, decided and left open. The last
+  week's notes ride with the memory block (<recent_talks>); older ones are found with the past_talks lookup.
+- The reading: about ten minutes after a conversation goes quiet, its part of the day's thread (BrainThread, from
+  where the last reading stopped) is read by the strong model in ONE call for the diary note and the facts worth
+  keeping: who people are to the speaker, how they like things done, regular patterns, and every correction they
+  made. The model gets the facts already known and answers with a diff (add / update / remove), applied only to
+  what JARVIS learned itself: a note the speaker asked to keep is never changed here. The night only reads what a
+  day left unread (the worker was down).
 - Corrections, at once: "galat", "nahi, aise nahi", "mera matlab…" after a reply is read as a correction by the
   brain (the turn is marked), the rule it teaches goes into memory the same minute, and the exchange becomes a
   BankCase: `manage.py bank run` replays it against the real model later, so the mistake stays fixed.
+
+Everything here is the owner's own: the MD's memories and diary never reach the PA, and the PA's never reach the MD.
 """
 import json
 import logging
 import re
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import anthropic
 from django.conf import settings
+from django.utils import timezone
 
 from . import ai_brain, ai_usage, brains
 from . import timeutils as tu
-from .models import AiUsage, BankCase, BrainThread, Memory, User
+from .models import AiUsage, BankCase, BrainThread, ConversationNote, Memory, User
 
 log = logging.getLogger("jarvis.memory")
 
@@ -30,6 +38,12 @@ LEARNED_LIMIT = 150          # learned facts kept per person (the night's readin
 NOTE_CHARS = 300
 TRANSCRIPT_CHARS = 60_000    # the day's thread, in plain words, as the night's reading sees it
 RESULT_CHARS = 240           # a tool result, cut, in that transcript
+QUIET_MINUTES = 10           # a conversation is read once it has been quiet this long
+DIARY_DAYS = 7               # the last week's notes ride with the memory block
+DIARY_NOTES = 30             # at most this many of them
+DIARY_CHARS = 320            # one note as the prompt carries it
+TALK_CHARS = 600             # a note's text as kept
+FIND_NOTES = 8               # notes a past_talks lookup returns
 
 # The words that open a correction of the last reply or action. Short openings only: "nahi" alone in the middle of
 # a long sentence is not a correction of JARVIS; "nahi, Sharma ji wali" is.
@@ -52,9 +66,11 @@ _KIND_LABELS = {
 }
 _KIND_ORDER = (Memory.Kind.NOTE, Memory.Kind.PERSON, Memory.Kind.PREFERENCE, Memory.Kind.HABIT, Memory.Kind.CORRECTION)
 
-LEARN_PROMPT = """You read one day of conversation between {reader} (addressed as "{address}") and JARVIS, their assistant, and keep JARVIS's lasting memory about this person up to date.
+LEARN_PROMPT = """You read one conversation between {reader} (addressed as "{address}") and JARVIS, their assistant, and do two things: write JARVIS's diary note of it, and keep JARVIS's lasting memory about this person up to date.
 
-Worth keeping, as one short plain sentence each (English or Roman Hinglish, as the speaker talks; names and titles as they are):
+THE DIARY NOTE: the way an assistant remembers a talk with their boss: what was talked about and what was decided or done, in one or two short plain sentences (English or Roman Hinglish; names and titles as they are; "Asked who is behind on work: Nikki had 2 late (GST). Gave Aakash the brochure for Friday."), what was left open or promised for later ("Wants to check Nikki's GST work again tomorrow"; "" when nothing), and the people and subjects as topics. A conversation of greetings, fillers or nothing worth remembering: "note": null.
+
+THE LASTING MEMORY. Worth keeping, as one short plain sentence each (English or Roman Hinglish, as the speaker talks; names and titles as they are):
 - person: who someone is to the speaker ("Mehta ji is the Pune distributor", "Nikki handles GST and bank work").
 - preference: how the speaker likes things done, said or shown ("Meetings are 30 minutes unless said", "Say the time, never the date, for today's items").
 - habit: a regular pattern seen more than once or stated as a rule ("Mehta ji's meeting is every Friday 4 PM", "Calls the bank on Monday mornings").
@@ -64,8 +80,10 @@ Not worth keeping: one-off items of the day (a single meeting, a task given once
 
 The facts JARVIS already holds are listed with a handle in [brackets]. Facts the speaker asked JARVIS to keep (marked said) are read-only: never update or remove them. For the learned ones: update a fact when the day refined it, remove one the day proved wrong, add what is new. Keep each fact under 200 characters. Add nothing when the day taught nothing: an empty diff is a fine answer.
 
+<earlier> (when present) is what came before this conversation the same day, for context only: write nothing about it.
+
 Reply with ONLY a JSON object, no other text:
-{{"add": [{{"kind": "person|preference|habit|correction", "text": "..."}}], "update": [{{"handle": "...", "text": "..."}}], "remove": ["handle", ...]}}"""
+{{"note": {{"text": "...", "open": "...", "topics": ["..."]}} or null, "add": [{{"kind": "person|preference|habit|correction", "text": "..."}}], "update": [{{"handle": "...", "text": "..."}}], "remove": ["handle", ...]}}"""
 
 
 def enabled() -> bool:
@@ -89,6 +107,92 @@ def block(user: User, address: str = "Sir") -> str:
         groups.setdefault(label, []).append("- " + " ".join(m.text.split())[:NOTE_CHARS])
     body = "\n".join(f"{label}:\n" + "\n".join(lines) for label, lines in groups.items())
     return f"<memory>\n{body}\n</memory>"
+
+
+def context(user: User, address: str = "Sir", today: date | None = None) -> str:
+    """What rides in front of the brain for good: the memory block and the last week's diary (one cached block: it
+    changes a few times a day, when a conversation is read)."""
+    return "\n\n".join(part for part in (block(user, address), diary_block(user, today)) if part)
+
+
+# ------------------------------------------------------------------------------------------------- the diary
+def _when(n: ConversationNote) -> str:
+    start = tu.to_local(n.started_at)
+    return f"{start:%a %d %b}, {tu.fmt_time(start)}"
+
+
+def _note_line(n: ConversationNote, chars: int = DIARY_CHARS) -> str:
+    text = " ".join(n.text.split())
+    if n.open_text.strip():
+        text += " Open: " + " ".join(n.open_text.split())
+    return f"- {_when(n)}: {text[:chars]}"
+
+
+def diary_block(user: User, today: date | None = None) -> str:
+    """<recent_talks>: the last week's conversations, oldest first; "" when there were none."""
+    today = today or tu.today_local()
+    notes = list(ConversationNote.objects.filter(owner=user, day__gte=today - timedelta(days=DIARY_DAYS))
+                 .order_by("-ended_at")[:DIARY_NOTES])
+    if not notes:
+        return ""
+    lines = "\n".join(_note_line(n) for n in reversed(notes))
+    return f"<recent_talks>\n{lines}\n</recent_talks>"
+
+
+def left_open(user: User, today: date | None = None) -> ConversationNote | None:
+    """Where the last conversation of an earlier day left off, when it left something open (for the day's first turn:
+    "kal X ki baat adhuri thi"); only the very last one, and only from the last three days, so a thing is raised once
+    and never after a later talk moved on."""
+    today = today or tu.today_local()
+    last = (ConversationNote.objects.filter(owner=user, day__lt=today, day__gte=today - timedelta(days=3))
+            .order_by("-ended_at").first())
+    return last if last is not None and last.open_text.strip() else None
+
+
+def find_talks(user: User, words: str = "", day_from: date | None = None, day_to: date | None = None) -> list[dict]:
+    """Past conversations by words (a person, a subject) and/or days, newest first (encrypted: matched here, not in
+    the database)."""
+    qs = ConversationNote.objects.filter(owner=user)
+    if day_from:
+        qs = qs.filter(day__gte=day_from)
+    if day_to:
+        qs = qs.filter(day__lte=day_to)
+    wanted = [w for w in re.findall(r"\w+", (words or "").lower()) if len(w) > 1 and w not in _FIND_SKIP]
+    out = []
+    for n in qs.order_by("-ended_at")[:400]:
+        hay = f"{n.text} {n.open_text} {n.topics}".lower()
+        if wanted and not all(w in hay for w in wanted):
+            continue
+        out.append({"when": _when(n), "day": n.day.isoformat(), "talked": n.text, "open": n.open_text, "topics": n.topics})
+        if len(out) >= FIND_NOTES:
+            break
+    return out
+
+
+_FIND_SKIP = {"ki", "ka", "ke", "ko", "se", "baat", "baare", "mein", "me", "about", "the", "and", "aur", "hui", "thi", "tha",
+              "what", "kya", "did", "we", "humne", "maine", "talk", "talked", "discuss", "discussed"}
+
+
+def forget(user: User, words: str) -> dict:
+    """"Ye bhool jao" / "Mehta ji wali baat bhool jao": the facts and diary notes these words name are deleted (a fact
+    when every word is in it, or it is word for word the same). More than three facts named = nothing deleted, the
+    candidates come back so the one meant is asked."""
+    wanted = [w for w in re.findall(r"\w+", (words or "").lower()) if len(w) > 1 and w not in _FIND_SKIP]
+    if not wanted:
+        return {"error": "say what to forget"}
+    exact = " ".join((words or "").lower().split())
+    facts = [m for m in Memory.objects.filter(owner=user)
+             if " ".join(m.text.lower().split()) == exact or all(w in m.text.lower() for w in wanted)]
+    notes = [n for n in ConversationNote.objects.filter(owner=user)
+             if all(w in f"{n.text} {n.open_text} {n.topics}".lower() for w in wanted)]
+    if len(facts) > 3:
+        return {"forgotten": 0, "which": [m.text for m in facts[:6]], "note": "several facts match: ask which one"}
+    for m in facts:
+        m.delete()
+    for n in notes[:10]:
+        n.delete()
+    return {"done": True, "forgotten": len(facts) + min(len(notes), 10), "facts": [m.text for m in facts],
+            "conversations": min(len(notes), 10)}
 
 
 def note(user: User, text: str, kind: str = Memory.Kind.PREFERENCE, source: str = Memory.Source.LEARNED) -> Memory | None:
@@ -232,27 +336,65 @@ def _ask_model(user: User, prompt: str, body: str) -> dict | None:
     return None
 
 
-def learn_day(row: BrainThread, address: str = "Sir", reader: str = "the speaker") -> dict:
-    """One finished day read for lasting facts; the diff applied to what JARVIS learned. Marks the thread read
-    (also when there was nothing in it); leaves it unread when the model could not be reached, to try again."""
+_TURN_AT = re.compile(r'<turn now="[A-Za-z]+ (\d{1,2} [A-Za-z]+ \d{4}), (\d{1,2}:\d{2})')
+EARLIER_CHARS = 1500  # the same day's talk before this conversation, as context for the reading
+
+
+def _turn_times(messages: list) -> list[datetime]:
+    """When each turn of these messages began, from the turn's own <turn now=…> (in order; unreadable ones skipped)."""
+    out = []
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        if m.get("role") != "user" or not isinstance(content, list) or not content:
+            continue
+        found = _TURN_AT.search(str(content[0].get("text") or "") if isinstance(content[0], dict) else "")
+        if found:
+            try:
+                out.append(datetime.strptime(f"{found.group(1)} {found.group(2)}", "%d %B %Y %H:%M").replace(tzinfo=tu.IST))
+            except ValueError:
+                continue
+    return out
+
+
+def _mark(row: BrainThread, upto: int, final: bool) -> None:
+    row.learned_upto, row.learned_turns = upto, row.turns
+    fields = ["learned_upto", "learned_turns"]
+    if final:
+        row.learned = True
+        fields.append("learned")
+    BrainThread.objects.filter(id=row.id).update(**{f: getattr(row, f) for f in fields})  # updated_at stays: it is the thread's last word
+
+
+def learn_day(row: BrainThread, address: str = "Sir", reader: str = "the speaker", final: bool = True) -> dict:
+    """The part of a day's thread not read yet (one conversation, or what a day left unread) read in one call: the
+    diary note of it, and the diff applied to what JARVIS learned. Marks it read (also when there was nothing in it);
+    leaves it unread when the model could not be reached, to try again. `final`: the day is over (the night)."""
     try:
         messages = json.loads(row.messages_json or "[]")
     except ValueError:
         messages = []
-    text = transcript(messages if isinstance(messages, list) else [])
-    out = {"added": 0, "updated": 0, "removed": 0}
+    messages = messages if isinstance(messages, list) else []
+    start = min(row.learned_upto, len(messages))
+    new = messages[start:]
+    text = transcript(new)
+    out = {"added": 0, "updated": 0, "removed": 0, "noted": 0}
     if not text.strip():
-        row.learned = True
-        row.save(update_fields=["learned"])
+        _mark(row, len(messages), final)
         return out
     known = items(row.user)
     handles = {f"m{i + 1}": m for i, m in enumerate(known)}
     facts = "\n".join(f"[{h}] ({m.kind}, {m.source}) {' '.join(m.text.split())}" for h, m in handles.items()) or "(nothing yet)"
+    earlier = transcript(messages[:start])[-EARLIER_CHARS:] if start else ""
+    times = _turn_times(new)
     body = (f"<known_facts>\n{facts}\n</known_facts>\n"
-            f"<day date=\"{row.day.isoformat()}\">\n{text}\n</day>")
+            + (f"<earlier>\n{earlier}\n</earlier>\n" if earlier.strip() else "")
+            + f"<conversation date=\"{row.day.isoformat()}\""
+            + (f" from=\"{times[0]:%H:%M}\" to=\"{times[-1]:%H:%M}\"" if times else "")
+            + f">\n{text}\n</conversation>")
     diff = _ask_model(row.user, LEARN_PROMPT.format(reader=reader, address=address), body)
     if diff is None:
         return out
+    out["noted"] = _keep_note(row, diff.get("note"), times)
     for h in diff.get("remove") or []:
         m = handles.get(str(h))
         if m is not None and m.source == Memory.Source.LEARNED:
@@ -274,25 +416,61 @@ def learn_day(row: BrainThread, address: str = "Sir", reader: str = "the speaker
         made = note(row.user, str(a.get("text") or ""), kind=str(a.get("kind") or Memory.Kind.PREFERENCE))
         if made is not None and Memory.objects.filter(owner=row.user).count() > before:
             out["added"] += 1
-    row.learned = True
-    row.save(update_fields=["learned"])
-    log.info("memory: %s read for %s: +%d ~%d -%d", row.day, row.user.username, out["added"], out["updated"], out["removed"])
+    _mark(row, len(messages), final)
+    log.info("memory: %s read for %s: note %d, +%d ~%d -%d", row.day, row.user.username, out["noted"], out["added"], out["updated"], out["removed"])
     return out
 
 
-def learn_pending(now=None) -> int:
-    """Every finished day not yet read (the worker was down, or it is the first night): read now. Returns how many
-    threads were read."""
+def _keep_note(row: BrainThread, raw, times: list[datetime]) -> int:
+    """The diary note the reading wrote (none for a talk of greetings): kept with when the conversation was."""
+    if not isinstance(raw, dict):
+        return 0
+    text = " ".join(str(raw.get("text") or "").split())[:TALK_CHARS]
+    if not text:
+        return 0
+    topics = raw.get("topics") or []
+    topics = ", ".join(" ".join(str(x).split()) for x in topics if str(x).strip()) if isinstance(topics, list) else str(topics)
+    fallback = tu.to_local(row.updated_at) or tu.now_local()
+    ConversationNote.objects.create(
+        owner=row.user, day=row.day, started_at=times[0] if times else fallback, ended_at=times[-1] if times else fallback,
+        text=text, open_text=" ".join(str(raw.get("open") or "").split())[:NOTE_CHARS], topics=topics[:NOTE_CHARS])
+    return 1
+
+
+def _read(rows, final_before: date) -> int:
     from . import services  # noqa: PLC0415 — services imports the models this module reads
 
+    done = 0
+    for row in rows:
+        try:
+            learn_day(row, address=services.address_of(row.user), reader=services.role_label(row.user), final=row.day < final_before)
+            done += 1
+        except Exception:  # noqa: BLE001 — one bad thread must not stop the others
+            log.exception("memory: the reading failed for %s on %s", row.user.username, row.day)
+    return done
+
+
+def learn_recent(now=None) -> int:
+    """Each conversation of today (and of yesterday, for one that ran past midnight) that has new turns and has been
+    quiet for QUIET_MINUTES: read now, so JARVIS knows it within minutes instead of the next morning. Returns how many
+    threads were read."""
+    if not enabled():
+        return 0
+    moment = now or timezone.now()
+    today = tu.to_local(moment).date()
+    from django.db.models import F  # noqa: PLC0415
+
+    rows = (BrainThread.objects.filter(day__gte=today - timedelta(days=1), learned=False, turns__gt=F("learned_turns"),
+                                       updated_at__lte=moment - timedelta(minutes=QUIET_MINUTES))
+            .select_related("user").order_by("day", "updated_at"))
+    return _read(rows, today)
+
+
+def learn_pending(now=None) -> int:
+    """Every finished day not yet read to the end (the worker was down, or a conversation ran up to midnight): read
+    now, and the day marked read. Returns how many threads were read."""
     if not enabled():
         return 0
     today = tu.to_local(now).date() if now else tu.today_local()
-    done = 0
-    for row in BrainThread.objects.filter(learned=False, day__lt=today, turns__gt=0).select_related("user").order_by("day"):
-        try:
-            learn_day(row, address=services.address_of(row.user), reader=services.role_label(row.user))
-            done += 1
-        except Exception:  # noqa: BLE001 — one bad day must not stop the others
-            log.exception("memory: the night's reading failed for %s on %s", row.user.username, row.day)
-    return done
+    rows = BrainThread.objects.filter(learned=False, day__lt=today, turns__gt=0).select_related("user").order_by("day")
+    return _read(rows, today)

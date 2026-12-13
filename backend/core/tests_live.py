@@ -143,6 +143,22 @@ class FormToCommandTests(BaseCase):
         self.assertIn("Undone", d["spoken_reply"])
 
 
+class Live11SessionTests(BaseCase):
+    def test_the_gpt_live_line_says_one_on_it_line_and_only_after_a_second_and_a_half(self):
+        # His go (11 Dec 2026): "एक second, देख रहा हूँ" only if the brain takes more than about 1.5 s; nothing else.
+        livevoice._on_it_cache.clear()  # noqa: SLF001
+        with mock.patch("core.livevoice.available", return_value=True), mock.patch("core.livevoice.line_for", return_value="live11"):
+            body = livevoice.session_config(self.md, phone_token="phone-token")
+        self.assertEqual(body["mode"], "live11")
+        # (several wordings since 12 Dec 2026, his "more natural": the phone picks a different one each time)
+        self.assertIn("एक सेकंड, देख रहा हूँ।", body["on_it"]["hi"])
+        self.assertIn("One second, let me check.", body["on_it"]["en"])
+        self.assertGreater(len(body["on_it"]["hi"]), 3)
+        self.assertEqual(len(set(body["on_it"]["hi"])), len(body["on_it"]["hi"]))
+        self.assertEqual(body["on_it_after_ms"], 1500)
+        self.assertTrue(body["on_it"]["failed"]["hi"] and body["on_it"]["failed"]["en"])  # a failed sentence still has its lines
+
+
 @override_settings(JARVIS_VOICE_PROVIDER="xai")  # the Grok shape of the session; the GPT shape has its own tests (tests_gpt.py)
 class LiveApiTests(BaseCase):
     def test_the_phone_gets_a_session_but_never_the_key(self):

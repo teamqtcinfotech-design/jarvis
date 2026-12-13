@@ -16,10 +16,10 @@ from unittest import mock
 from django.test import override_settings
 from django.utils import timezone
 
-from core import conversation, followups, memory, services
+from core import ask, conversation, followups, memory, services
 from core import timeutils as tu
 from core.management.commands.bank import check_case
-from core.models import Alert, BankCase, BrainThread, Kind, Memory, Priority, PrivateTask, ReminderSnooze
+from core.models import Alert, BankCase, BrainThread, ConversationNote, Kind, Memory, Priority, PrivateTask, ReminderSnooze
 from core.push import payload_for
 from core.reminders import reminders_for
 from core.tests import BaseCase, _cmd, _workday
@@ -108,7 +108,7 @@ class NightReadingTests(BaseCase):
             h_said = next(h for h, l in handles.items() if "City is Indore" in l)
             h_old = next(h for h, l in handles.items() if "45 minutes" in l)
             h_gone = next(h for h, l in handles.items() if "Mumbai" in l)
-            self.assertIn("<day date=", body)
+            self.assertIn("<conversation date=", body)
             self.assertIn("Speaker: Sharma ji wali", body)
             return {"add": [{"kind": "habit", "text": "Sharma ji's meeting is on Fridays at 4 PM"}, {"kind": "nonsense", "text": "Likes short replies"}],
                     "update": [{"handle": h_old, "text": "Meetings are 30 minutes"}, {"handle": h_said, "text": "City is Pune."}],
@@ -116,7 +116,7 @@ class NightReadingTests(BaseCase):
 
         with mock.patch("core.memory._ask_model", side_effect=fake_model):
             out = memory.learn_day(row, address="Sir")
-        self.assertEqual(out, {"added": 2, "updated": 1, "removed": 1})
+        self.assertEqual(out, {"added": 2, "updated": 1, "removed": 1, "noted": 0})
         self.assertTrue(BrainThread.objects.get(id=row.id).learned)
         rows = {m.text: m for m in Memory.objects.filter(owner=self.md)}
         self.assertIn("City is Indore.", rows)                   # his own note: not updated, not removed
@@ -149,6 +149,170 @@ class NightReadingTests(BaseCase):
         self.assertFalse(BrainThread.objects.get(user=self.md, day=tu.today_local()).learned)
         texts = [m.text for m in Memory.objects.filter(owner=self.md)]  # (encrypted: never filtered by text in the database)
         self.assertEqual(texts.count("Nikki handles GST"), 1)  # the same fact twice is one
+
+
+def _turn(said: str, at: str, reply: str) -> list:
+    return [
+        {"role": "user", "content": [{"type": "text", "text": f'<turn now="{at} (India)">\n<said>{said}</said>\n</turn>'}]},
+        {"role": "assistant", "content": [{"type": "text", "text": json.dumps({"say_en": reply, "about": []})}]},
+    ]
+
+
+@override_settings(JARVIS_AI_ENABLED=True, ANTHROPIC_API_KEY="k")
+class DiaryTests(BaseCase):
+    """The diary of conversations (11 Dec 2026, his "remember everything about that person, like Claude does"): each
+    conversation is read about ten minutes after it goes quiet, in one call, for a diary note and lasting facts; the
+    week's notes ride in front of the brain, older ones are found by lookup; "bhool jao" forgets; all owner-only."""
+
+    def setUp(self):
+        super().setUp()
+        self.today = tu.today_local()
+        stamp = f"{self.today:%A %d %B %Y}"
+        self.first = _turn("staff ke kitne kaam pending hain", f"{stamp}, 15:05", "3 tasks pending with the staff; Nikki 2.")
+        self.row = BrainThread.objects.create(user=self.md, day=self.today, messages_json=json.dumps(self.first), turns=1)
+        self.quiet(self.row)
+        self.stamp = stamp
+
+    def quiet(self, row, minutes=15):
+        BrainThread.objects.filter(id=row.id).update(updated_at=timezone.now() - timedelta(minutes=minutes))
+
+    def test_a_quiet_conversation_is_read_once_into_a_note_and_facts_and_only_its_new_part_next_time(self):
+        bodies = []
+
+        def fake(user, prompt, body):
+            bodies.append(body)
+            self.assertIn("diary note", prompt)
+            return {"note": {"text": "Asked how much work the staff has pending: Nikki 2.", "open": "Check Nikki's GST work tomorrow",
+                             "topics": ["Nikki", "GST", "staff"]},
+                    "add": [{"kind": "person", "text": "Nikki handles GST"}]}
+
+        with mock.patch("core.memory._ask_model", side_effect=fake):
+            self.assertEqual(memory.learn_recent(), 1)
+            self.assertEqual(memory.learn_recent(), 0)  # read once
+        self.assertIn('<conversation date="%s" from="15:05" to="15:05">' % self.today.isoformat(), bodies[0])
+        self.assertNotIn("<earlier>", bodies[0])
+        note = ConversationNote.objects.get(owner=self.md)
+        self.assertEqual((note.text, note.open_text, note.topics),
+                         ("Asked how much work the staff has pending: Nikki 2.", "Check Nikki's GST work tomorrow", "Nikki, GST, staff"))
+        self.assertEqual(tu.to_local(note.started_at).strftime("%H:%M"), "15:05")
+        row = BrainThread.objects.get(id=self.row.id)
+        self.assertEqual((row.learned_upto, row.learned_turns, row.learned), (2, 1, False))  # today is not over
+        self.assertIn("Nikki handles GST", [m.text for m in Memory.objects.filter(owner=self.md)])
+
+        # A new conversation later the same day: only its part is read, the earlier talk given as context.
+        row.messages_json = json.dumps(self.first + _turn("Mehta ji ki meeting kal 4 baje rakh do", f"{self.stamp}, 17:40", "Done."))
+        row.turns = 2
+        row.save()
+        with mock.patch("core.memory._ask_model", side_effect=fake):
+            self.assertEqual(memory.learn_recent(), 0)  # still talking (not quiet ten minutes)
+            self.quiet(row)
+            self.assertEqual(memory.learn_recent(), 1)
+        self.assertIn("<earlier>\nSpeaker: staff ke kitne kaam pending hain", bodies[1])
+        conversation_part = bodies[1].split("<conversation", 1)[1]
+        self.assertIn("Mehta ji ki meeting", conversation_part)
+        self.assertNotIn("staff ke kitne", conversation_part)
+        self.assertIn('from="17:40"', conversation_part)
+        self.assertEqual(ConversationNote.objects.filter(owner=self.md).count(), 2)
+
+    def test_a_talk_of_greetings_leaves_no_note_and_an_unreachable_model_leaves_it_unread(self):
+        with mock.patch("core.memory._ask_model", return_value=None):
+            self.assertEqual(memory.learn_recent(), 1)
+        self.assertEqual(BrainThread.objects.get(id=self.row.id).learned_turns, 0)  # tried again later
+        with mock.patch("core.memory._ask_model", return_value={"note": None, "add": []}):
+            memory.learn_recent()
+        self.assertFalse(ConversationNote.objects.exists())
+        self.assertEqual(BrainThread.objects.get(id=self.row.id).learned_turns, 1)
+
+    def test_the_night_reads_only_what_a_day_left_unread_and_marks_it_read(self):
+        yesterday = BrainThread.objects.create(user=self.md, day=self.today - timedelta(days=1),
+                                               messages_json=json.dumps(self.first), turns=1)
+        BrainThread.objects.filter(id=yesterday.id).update(learned_upto=2, learned_turns=1)  # read after its conversation
+        with mock.patch("core.memory._ask_model", return_value={"add": []}) as m:
+            self.assertEqual(memory.learn_pending(), 1)
+        self.assertEqual(m.call_count, 0)  # nothing unread: no model call
+        self.assertTrue(BrainThread.objects.get(id=yesterday.id).learned)
+
+    def note(self, user, days_ago, text, open_text="", topics="", hour=11):
+        at = tu.combine_local(self.today - timedelta(days=days_ago), time(hour, 0))
+        return ConversationNote.objects.create(owner=user, day=at.date(), started_at=at, ended_at=at + timedelta(minutes=5),
+                                               text=text, open_text=open_text, topics=topics)
+
+    def test_the_week_rides_with_the_memory_and_older_talks_are_found_by_lookup_owner_only(self):
+        self.note(self.md, 2, "Talked about the Pune franchise with Mehta ji.", "Send Mehta ji the agreement", "Mehta ji, franchise")
+        self.note(self.md, 20, "Decided GST filing goes to Nikki from January.", "", "Nikki, GST")
+        self.note(self.pa, 1, "Planned the MD's travel.", "", "travel")
+        context = memory.context(self.md, "Sir")
+        self.assertIn("<recent_talks>", context)
+        self.assertIn("Talked about the Pune franchise with Mehta ji. Open: Send Mehta ji the agreement", context)
+        self.assertNotIn("GST filing", context)  # older than the week: by lookup only
+        self.assertNotIn("travel", context)      # the PA's own
+        f = ask._Facts(self.md, include_private=True)
+        found = ask.run_lookup(f, "past_talks", {"words": "GST Nikki ke baare mein"})
+        self.assertEqual([t["talked"] for t in found["talks"]], ["Decided GST filing goes to Nikki from January."])
+        self.assertEqual(ask.run_lookup(ask._Facts(self.pa, include_private=True), "past_talks", {"words": "GST"})["count"], 0)
+
+    def test_the_days_first_turn_gets_where_the_last_talk_left_off_once(self):
+        self.note(self.md, 1, "Talked about Nikki's late GST work.", "Check Nikki's GST work again", "Nikki, GST", hour=11)
+        self.assertEqual(memory.left_open(self.md).open_text, "Check Nikki's GST work again")
+        self.note(self.md, 1, "Asked for tomorrow's meetings.", "", "meetings", hour=18)  # a later talk moved on
+        self.assertIsNone(memory.left_open(self.md))
+
+    def test_bhool_jao_forgets_the_facts_and_talks_named_and_asks_when_many_match(self):
+        memory.note(self.md, "Mehta ji is the Pune distributor", kind=Memory.Kind.PERSON)
+        memory.note(self.pa, "Mehta ji is the PA's cousin", kind=Memory.Kind.PERSON)
+        self.note(self.md, 2, "Talked about the Pune franchise with Mehta ji.", "", "Mehta ji")
+        out = memory.forget(self.md, "Mehta ji")
+        self.assertEqual((out["done"], out["forgotten"], out["conversations"]), (True, 2, 1))
+        self.assertFalse(Memory.objects.filter(owner=self.md).exists())
+        self.assertEqual(Memory.objects.filter(owner=self.pa).count(), 1)  # the PA's own stays
+        for text in ("Gym at 7", "Gym on Sundays too", "Gym trainer is Raj", "Gym fees paid in January"):
+            memory.note(self.md, text, kind=Memory.Kind.HABIT)
+        many = memory.forget(self.md, "gym")
+        self.assertEqual((many["forgotten"], len(many["which"])), (0, 4))
+        self.assertEqual(Memory.objects.filter(owner=self.md).count(), 4)
+
+    def test_settings_shows_edits_and_deletes_only_ones_own(self):
+        mine = self.note(self.md, 1, "Talked about the Pune franchise.")
+        self.note(self.pa, 1, "Planned the MD's travel.")
+        rows = self.md_client.get("/api/v1/talks/").json()["results"]
+        self.assertEqual([r["text"] for r in rows], ["Talked about the Pune franchise."])
+        self.assertEqual(self.pa_client.delete(f"/api/v1/talks/{mine.id}/").status_code, 404)
+        self.assertEqual(self.md_client.delete(f"/api/v1/talks/{mine.id}/").status_code, 204)
+        self.assertEqual(self.pa_client.delete("/api/v1/talks/").json()["forgotten"], 1)
+        self.assertFalse(ConversationNote.objects.exists())
+        learned = memory.note(self.md, "Meetings are 30 minutes")
+        r = self.md_client.patch(f"/api/v1/memories/{learned.id}/", {"text": "Meetings are 45 minutes"}, format="json")
+        self.assertEqual((r.status_code, r.json()["text"], r.json()["source"]), (200, "Meetings are 45 minutes", "said"))
+        self.assertEqual(self.pa_client.patch(f"/api/v1/memories/{learned.id}/", {"text": "x"}, format="json").status_code, 404)
+
+
+class ChatLinesTests(BaseCase):
+    """The chat screen kept on the server (11 Dec 2026, his "I scroll up and half the chat is gone"): saved once per
+    line, loaded a day at a time, owner-only and encrypted."""
+
+    @staticmethod
+    def ms(days_ago: int, hour: int, minute: int = 0) -> int:
+        at = tu.combine_local(tu.today_local() - timedelta(days=days_ago), time(hour, minute))
+        return int(at.timestamp() * 1000)
+
+    def test_lines_are_kept_once_and_come_back_a_day_at_a_time(self):
+        lines = [{"id": "m1", "role": "user", "text": "kal kya hai", "at": self.ms(1, 10)},
+                 {"id": "m2", "role": "jarvis", "text": "कल 2 मीटिंग हैं।", "at": self.ms(1, 10, 1)},
+                 {"id": "m3", "role": "user", "text": "staff ke kitne kaam pending hain", "at": self.ms(0, 15)},
+                 {"id": "m4", "role": "jarvis", "text": "Couldn't reach the server.", "tone": "error", "at": self.ms(0, 15, 1)},
+                 {"id": "", "role": "user", "text": "no id"}, {"id": "m5", "role": "robot", "text": "bad role"}]
+        r = self.md_client.post("/api/v1/chat/lines/", {"lines": lines}, format="json")
+        self.assertEqual(r.json()["saved"], 4)
+        self.assertEqual(self.md_client.post("/api/v1/chat/lines/", {"lines": lines[:2]}, format="json").json()["saved"], 0)
+        today = self.md_client.get("/api/v1/chat/lines/").json()
+        self.assertEqual((today["day"], today["older"]), (tu.today_local().isoformat(), True))
+        self.assertEqual([(x["id"], x["tone"]) for x in today["lines"]], [("m3", ""), ("m4", "error")])
+        before = self.md_client.get(f"/api/v1/chat/lines/?before={today['day']}").json()
+        self.assertEqual([x["text"] for x in before["lines"]], ["kal kya hai", "कल 2 मीटिंग हैं।"])
+        self.assertFalse(before["older"])
+        self.assertEqual(self.pa_client.get("/api/v1/chat/lines/").json()["lines"], [])  # owner-only
+        self.assertEqual(self.md_client.get("/api/v1/chat/lines/?before=nonsense").status_code, 400)
+        self.assertEqual(self.md_client.delete("/api/v1/chat/lines/").json()["forgotten"], 4)
 
 
 @override_settings(JARVIS_AI_ACT_ENABLED=True, JARVIS_AI_ACT_MODEL="claude-sonnet-5-5", JARVIS_AI_ACT_STRONG_MODEL="claude-opus-5-5")

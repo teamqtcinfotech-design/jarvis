@@ -17,6 +17,7 @@ import logging
 import re
 import uuid
 from datetime import date, datetime, time, timedelta
+from datetime import timezone as dt_timezone
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError
@@ -34,7 +35,9 @@ from .models import (
     PRIORITY_RANK,
     Alert,
     AuditLog,
+    ChatLine,
     Contact,
+    ConversationNote,
     ConversationState,
     DueKind,
     IntegrationCommand,
@@ -3747,6 +3750,98 @@ def delete_memory(user: User, memory_id) -> None:
     m = Memory.objects.get(id=memory_id, owner=user)  # someone else's note -> not found
     m.delete()
     audit(user, "memory.delete", "memory", memory_id)
+
+
+def edit_memory(user: User, memory_id, text: str) -> dict:
+    """A fact put right in Settings: from then on it is the speaker's own words, which the reading never changes."""
+    text = " ".join((text or "").split())[:300]
+    if not text:
+        raise ServiceError("invalid", "The note can't be empty.", 422)
+    m = Memory.objects.get(id=memory_id, owner=user)
+    m.text, m.source = text, Memory.Source.SAID
+    m.save(update_fields=["text", "source", "updated_at"])
+    audit(user, "memory.edit", "memory", m.id)
+    return memory_item(m)
+
+
+# ------------------------------------------------------------------ the chat screen, kept (11 Dec 2026)
+CHAT_BATCH = 100          # lines in one save from the phone
+CHAT_TEXT_CHARS = 4000
+CHAT_DAY_LINES = 600      # lines of one day sent at once
+
+
+def save_chat_lines(user: User, lines) -> int:
+    """The phone's chat lines, kept: a line already kept (the same id) is never kept twice. Returns how many were new."""
+    if not isinstance(lines, list):
+        raise ServiceError("invalid", "lines must be a list.", 422)
+    known = set(ChatLine.objects.filter(owner=user, client_id__in=[str(x.get("id") or "")[:64] for x in lines if isinstance(x, dict)])
+                .values_list("client_id", flat=True))
+    new = []
+    for x in lines[:CHAT_BATCH]:
+        if not isinstance(x, dict):
+            continue
+        cid = str(x.get("id") or "")[:64]
+        text = str(x.get("text") or "").strip()[:CHAT_TEXT_CHARS]
+        role = str(x.get("role") or "")
+        if not cid or not text or role not in ChatLine.Role.values or cid in known:
+            continue
+        try:
+            at = datetime.fromtimestamp(float(x.get("at")) / 1000, tz=dt_timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            at = timezone.now()
+        if at > timezone.now() + timedelta(minutes=5):
+            at = timezone.now()  # a phone clock ahead never files a line under tomorrow
+        known.add(cid)
+        new.append(ChatLine(owner=user, client_id=cid, role=role, text=text, tone=str(x.get("tone") or "")[:8],
+                            at=at, day=tu.to_local(at).date()))
+    ChatLine.objects.bulk_create(new, ignore_conflicts=True)
+    return len(new)
+
+
+def chat_day(user: User, before: date | None = None) -> dict:
+    """One day of the chat: the latest day with lines before `before` (today included when no day is given), its lines
+    in order, and whether an older day has any."""
+    qs = ChatLine.objects.filter(owner=user)
+    limit = before if before is not None else tu.today_local() + timedelta(days=1)
+    day = qs.filter(day__lt=limit).order_by("-day").values_list("day", flat=True).first()
+    if day is None:
+        return {"day": None, "lines": [], "older": False}
+    rows = list(qs.filter(day=day).order_by("-at", "-id")[:CHAT_DAY_LINES])
+    rows.reverse()
+    return {"day": day.isoformat(), "older": qs.filter(day__lt=day).exists(),
+            "lines": [{"id": r.client_id, "role": r.role, "text": r.text, "tone": r.tone, "at": int(r.at.timestamp() * 1000)} for r in rows]}
+
+
+def forget_chat(user: User) -> int:
+    gone, _ = ChatLine.objects.filter(owner=user).delete()
+    audit(user, "chat.forget_all", "chat", "")
+    return gone
+
+
+# ------------------------------------------------------------------ the diary of conversations (core/memory.py)
+TALKS_SHOWN = 300
+
+
+def talk_item(n: ConversationNote) -> dict:
+    return {"id": n.id, "day": n.day.isoformat(), "started_at": tu.to_local(n.started_at).isoformat(),
+            "ended_at": tu.to_local(n.ended_at).isoformat(), "text": n.text, "open": n.open_text, "topics": n.topics}
+
+
+def list_talks(user: User) -> list[dict]:
+    """The speaker's own conversations as JARVIS remembers them, newest first (Settings: what JARVIS knows about you)."""
+    return [talk_item(n) for n in ConversationNote.objects.filter(owner=user).order_by("-ended_at")[:TALKS_SHOWN]]
+
+
+def delete_talk(user: User, talk_id: int) -> None:
+    ConversationNote.objects.get(id=talk_id, owner=user).delete()  # someone else's -> not found
+    audit(user, "talk.delete", "talk", talk_id)
+
+
+def forget_talks(user: User) -> int:
+    """Every conversation note forgotten at once (the facts stay: they are forgotten one by one)."""
+    gone, _ = ConversationNote.objects.filter(owner=user).delete()
+    audit(user, "talk.forget_all", "talk", "")
+    return gone
 
 
 # ------------------------------------------------------------------ people JARVIS knows

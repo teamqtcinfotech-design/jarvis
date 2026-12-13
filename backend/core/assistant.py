@@ -2367,26 +2367,37 @@ def build_draft(user: User, text: str, previous: str = "", history: list | None 
     # meeting hai" — the recogniser's "cal" for कल — reached the brain as is, was read as the calendar, and today was
     # answered for tomorrow; the day reading never saw a day word). Lanes, reader, brain and day reading all get it.
     text = hinglish.normalise(text or "")
+    from . import suggest  # noqa: PLC0415 — suggest builds on this module's neighbours
+    # The end of every answer (12 Dec 2026, his ask): after a work answer, one suggestion ending in a question a yes
+    # carries out (core/suggest.py). The moment this sentence began, so a question it opened itself is known.
+    since = timezone.now()
+    if cmd is None and not engine_only:
+        suggest.HANDED.set([])
     plain = (lanes and getattr(settings, "JARVIS_LANES", True) and cmd is None and not engine_only and (text or "").strip()
              and not awaiting and not (choices or {}).get("items") and not asked and not pending)
     if plain:
-        # The lanes first (core/lanes.py, 8 Dec 2026): the clock and the lookups, an order, a task-management shape, done
-        # by the server in a millisecond with no model; the model reads only a sentence no lane takes. (Until today these
-        # ran only on the live line's hand-over; the phone's own text path never had them.) `lanes=False` = they ran already.
-        fast = lanes_mod.try_lanes(user, text, include_private)
-        if fast is not None:
-            return fast
-        # The reader (core/reader.py, 10 Dec 2026): one short call to the local model for what is wanted and its words,
-        # done by the lanes; only what needs judgment, or fails a check, goes on to the full brain below.
         from . import reader  # noqa: PLC0415 — reader builds on the lanes
-        fast = reader.read(user, text, include_private)
-        if fast is not None:
-            return fast
+        if reader.enabled():
+            # Understanding first (11 Dec 2026, his rule: "you have to understand the intent"): only the words that cannot
+            # mean two things are answered before the model reads the sentence (the clock, undo, bas, a yes or no to an
+            # open clash or offer). The reader then reads what is wanted and whose it is, and code answers exactly that or
+            # does it; whatever is not an exact fit goes on to the full brain below. No pattern decides what he meant.
+            fast = lanes_mod.control(user, text, include_private)
+            if fast is not None:
+                return fast
+            fast = reader.read(user, text, include_private)
+            if fast is not None:
+                return suggest.after(user, fast, include_private, since)
+        else:
+            # No reader (the GPT brain): the shapes of 8 Dec as before, the model for anything they do not take.
+            fast = lanes_mod.try_lanes(user, text, include_private)
+            if fast is not None:
+                return suggest.after(user, fast, include_private, since)
     if cmd is None and not engine_only and act.enabled() and (asked or (not awaiting and not (choices or {}).get("items"))):
         done = act.run(user, text, previous=previous, history=history, include_private=include_private, screen=screen,
                        asked=asked, pending=pending if asked else None, utterance=utterance)
         if done is not None:
-            return done
+            return done if asked else suggest.after(user, done, include_private, since)
     full_text = f"{previous}. {text}".strip(". ") if previous else text
     if (choices or awaiting) and _FRESH_QUESTION.search(text) and not _POINTING.search(text) and _ordinal_index(text) is None \
             and not re.search(r"\bwal[ai]\b|वाल[ाी]", text, re.IGNORECASE) and not hinglish_parser.yes_no(text):

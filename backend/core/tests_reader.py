@@ -70,7 +70,7 @@ class ReaderTests(BaseCase):
             self.assertEqual(reader.read(self.md, "Hello")["reply_en"], "Hello")  # one word back is a fine reply
         from core import hinglish  # noqa: PLC0415
         self.assertEqual(hinglish.normalise("main bhi theek hun Meri cal Kitni meeting hai"), "main bhi theek hoon Meri kal Kitni meeting hai")
-        with _reads({"intent": "list", "day": "kal", "what": "meetings", "say": ""}) as read, mock.patch("core.act.run") as brain:
+        with _reads({"intent": "my_day", "day": "kal", "what": "meetings", "say": ""}) as read, mock.patch("core.act.run") as brain:
             d = assistant.build_draft(self.md, "main bhi theek hun Meri cal Kitni meeting hai aur kis time hai sab Mujhe Batao detail mein")
         brain.assert_not_called()
         self.assertIn("kal", read.call_args.args[0])  # the reader got "kal", never "cal"
@@ -99,7 +99,7 @@ class ReaderTests(BaseCase):
         self.assertNotEqual(PrivateTask.objects.get(pk=self.sharma.pk).status, Status.CANCELLED)
         self.assertEqual(PrivateTask.objects.filter(owner=self.md).count(), before)  # nothing written
 
-    def test_the_phone_path_lanes_then_reader_then_the_full_brain(self):
+    def test_the_phone_path_understanding_first_then_the_full_brain(self):
         said = "Mehta ji se kal 11 baje milna hai fix kr do"
         with _reads({"intent": "meeting", "who": "Mehta ji", "when": "kal 11 baje"}) as read, mock.patch("core.act.run") as brain:
             d = assistant.build_draft(self.md, said)
@@ -110,8 +110,15 @@ class ReaderTests(BaseCase):
                 mock.patch("core.act.run", return_value={"engine": "act", "spoken_reply": "x"}) as brain:
             assistant.build_draft(self.md, "Mansi ka kaam dekh ke batao sabse zaroori kya hai aur kyun")
         brain.assert_called_once()
+        # Understanding first (11 Dec 2026): a sentence the old shapes took is read by the reader too.
+        with _reads({"intent": "my_count", "day": "kal", "what": "meetings", "say": ""}) as read:
+            d = assistant.build_draft(self.md, "kal kitni meetings hain")
+        read.assert_called_once()
+        self.assertEqual(d["engine"], "reader")
+        # Only the words that cannot mean two things are answered before it: the clock, undo, bas.
         with _reads({"intent": "chat", "say": "x"}) as read:
-            assistant.build_draft(self.md, "kal kitni meetings hain")  # a lane's sentence: the reader is not asked
+            self.assertEqual(assistant.build_draft(self.md, "time kya hua hai")["engine"], "quick")
+            assistant.build_draft(self.md, "undo")
         read.assert_not_called()
 
     def test_a_model_out_of_reach_gets_the_honest_line_at_once_and_is_not_waited_on_again(self):
@@ -149,7 +156,7 @@ class ReaderTests(BaseCase):
     def test_two_meetings_at_once_are_said_and_haan_moves_one_by_code(self):
         clash = services.create_private_task(self.md, {"title": "Meeting with Aakash", "kind": Kind.MEETING, "priority": Priority.NORMAL,
                                                       "due_date": self.day, "due_time": time(10, 0), "duration_minutes": 30})
-        with mock.patch("core.act.run") as brain:
+        with mock.patch("core.act.run") as brain, _reads({"intent": "my_day", "day": f"{self.day:%A}", "what": "meetings", "say": ""}):
             d = assistant.build_draft(self.md, f"{self.day:%A} ki meetings batao")
             self.assertIn("both at", d["reply_en"])
             self.assertIn("Shall I move", d["reply_en"])
@@ -161,7 +168,7 @@ class ReaderTests(BaseCase):
         # And "nahi" leaves things as they were.
         services.create_private_task(self.md, {"title": "Meeting with Gupta ji", "kind": Kind.MEETING, "priority": Priority.NORMAL,
                                                "due_date": self.day, "due_time": time(10, 0), "duration_minutes": 30})
-        with mock.patch("core.act.run"):
+        with mock.patch("core.act.run"), _reads({"intent": "my_day", "day": f"{self.day:%A}", "what": "meetings", "say": ""}):
             assistant.build_draft(self.md, f"{self.day:%A} ki meetings batao")
             n = assistant.build_draft(self.md, "nahi rehne do")
         self.assertIn("left as it was", n["reply_en"])
@@ -189,18 +196,20 @@ class CanonicalTests(SimpleTestCase):
                          ["aakash", "Sharma ji", "Mehta ji", "R K Sharma", "मानसी", "98765 43210"])
         self.assertIn("say", reader.SCHEMA["required"])
 
-    def test_the_readings_become_the_lanes_sentences(self):
-        c = reader.canonical
-        self.assertEqual(c("meeting", {"who": "Mansi", "when": "kal subah 10 baje", "kind": ""}), "kal subah 10 baje Mansi ke saath meeting rakh do")
-        self.assertEqual(c("meeting", {"who": "Sharma ji", "when": "kal 4 baje", "kind": "call"}), "kal 4 baje Sharma ji ke saath call rakh do")
-        self.assertEqual(c("work", {"who": "Nikki", "what": "GST file karna", "when": "kal tak"}), "Nikki ko kal tak GST file karna ka task do")
-        self.assertEqual(c("whatsapp", {"who": "9876543210", "what": "hi", "when": ""}), "9876543210 ko whatsapp karo ki hi")
-        self.assertEqual(c("move", {"target": "isko", "when": "parso 11 baje"}), "isko parso 11 baje kar do")
-        self.assertEqual(c("cancel", {"target": "Verma ji"}), "Verma ji wali cancel kar do")
-        self.assertEqual(c("item_question", {"target": "isko", "ask": "with"}), "ye wali kiske saath hai")
-        self.assertEqual(c("count", {"day": "kal", "what": "meetings"}), "kal kitni meetings hain")
-        self.assertEqual(c("list", {"day": "is hafte", "what": "all"}), "is hafte kya kya hai")
-        self.assertEqual(c("free", {"day": "abhi"}), "abhi free hoon kya")
+    def test_a_change_read_becomes_the_brains_own_form_never_a_made_up_sentence(self):
+        # 11 Dec 2026: the reading goes straight to the forms; the checks of the shapes stay (one person, no "aur").
+        from core import orders  # noqa: PLC0415
+        name, form = orders.form_from_reading("work", {"who": "Nikki", "what": "GST file karna", "when": "kal tak"})
+        self.assertEqual((name, form["items"][0]["to"], form["items"][0]["what"], form["items"][0]["when_words"]),
+                         ("give_work", "Nikki", "GST file karna", "kal tak"))
+        name, form = orders.form_from_reading("whatsapp", {"who": "9876543210", "what": "hi", "when": ""})
+        self.assertEqual((name, form["to"], form["text"]), ("send_whatsapp", "9876543210", "hi"))
+        name, form = orders.form_from_reading("remind", {"who": "", "what": "Sharma ji ko call karna", "when": "5 baje"})
+        self.assertEqual((name, form["what"], form["when_words"]), ("remind_me", "Sharma ji ko call karna", "5 baje"))
+        self.assertIsNone(orders.form_from_reading("work", {"who": "Nikki", "what": "GST aur bank ka kaam", "when": ""}))
+        self.assertIsNone(orders.form_from_reading("work", {"who": "staff", "what": "report", "when": ""}))
+        self.assertIsNone(orders.form_from_reading("meeting", {"who": "Mansi aur Aakash", "what": "", "when": "kal 10 baje"}))
+        self.assertIsNone(orders.form_from_reading("remind", {"who": "", "what": "report", "when": ""}))
 
 
 class ClaudeTests(SimpleTestCase):
@@ -224,13 +233,13 @@ class ClaudeTests(SimpleTestCase):
 
     @override_settings(JARVIS_AI_PROVIDER="anthropic", JARVIS_READER=True, JARVIS_READER_MODEL="claude-sonnet-5-5")
     def test_the_readers_call_on_claude(self):
-        reply = mock.Mock(stop_reason="end_turn", content=[mock.Mock(type="text", text='{"intent": "next", "say": ""}')],
+        reply = mock.Mock(stop_reason="end_turn", content=[mock.Mock(type="text", text='{"intent": "my_next", "say": ""}')],
                           usage=mock.Mock(input_tokens=40, cache_read_input_tokens=1500, cache_creation_input_tokens=0, output_tokens=12))
         client = mock.Mock(**{"messages.create.return_value": reply})
         reader._CLAUDE_CLIENT.clear()  # noqa: SLF001
         with mock.patch("core.brains.client", return_value=client):
             self.assertTrue(reader.enabled())
-            self.assertEqual(reader._ask("agli meeting kab h")["intent"], "next")  # noqa: SLF001
+            self.assertEqual(reader._ask("agli meeting kab h")["intent"], "my_next")  # noqa: SLF001
         kw = client.messages.create.call_args.kwargs
         self.assertEqual((kw["model"], kw["thinking"]), ("claude-sonnet-5-5", {"type": "between_tools"}))
         self.assertEqual(kw["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
@@ -263,3 +272,93 @@ class CacheNoteTests(SimpleTestCase):
         self.assertIn("message 1 of 3 (user)", logs.output[0])
         self.assertIn("after <earlier_today>", logs.output[0])
         self.assertNotIn("<said>", logs.output[0])  # the words are never logged
+
+
+@override_settings(**LOCAL)
+class UnderstandingFirstTests(BaseCase):
+    """11 Dec 2026, his phone: "staff के कितने काम pending है मुझे बताओ" was answered with HIS own pending list. Whose it
+    is about is read first; code answers only an exact fit; the rest is the full brain's."""
+
+    def setUp(self):
+        super().setUp()
+        from core.models import SharedTask  # noqa: PLC0415
+        self.nikki = services.team_add(self.md, {"name": "Nikki", "title": "Accountant", "username": "nikki", "password": "nikki1"})
+        self.aakash = services.team_add(self.md, {"name": "Aakash", "title": "Designer", "username": "aakash", "password": "aakash1"})
+        yesterday = tu.today_local() - timedelta(days=1)
+
+        def give(person, title, **extra):
+            return SharedTask.objects.create(title=title, assignee_type=SharedTask.Assignee.USER, assignee_user=person,
+                                             origin=SharedTask.Origin.GIVEN, created_by=self.md, **extra)
+        give(self.nikki, "GST return", due_kind="DATE", due_date=yesterday)  # late
+        give(self.nikki, "Bank reconciliation")
+        give(self.aakash, "Brochure design")
+        give(self.aakash, "Logo", status=Status.COMPLETED, completed_at=tu.now_local())
+        services.create_private_task(self.md, {"title": "Pay electricity bill", "kind": Kind.TASK, "priority": Priority.NORMAL,
+                                               "due_date": yesterday})  # HIS own, late
+
+    def test_the_staffs_pending_work_is_never_his_own_list(self):
+        with _reads({"intent": "staff_work", "group": "", "say": ""}), mock.patch("core.act.run") as brain:
+            d = assistant.build_draft(self.md, "staff के कितने काम pending है मुझे बताओ")
+        brain.assert_not_called()
+        self.assertEqual(d["engine"], "reader")
+        self.assertIn("3 tasks pending with the staff, among 2 people; 1 late.", d["reply_en"])
+        self.assertIn("Nikki 2 (1 late)", d["reply_en"])
+        self.assertNotIn("electricity", d["reply_en"])
+        with _reads({"intent": "my_pending", "say": ""}):
+            mine = assistant.build_draft(self.md, "mere kitne kaam pending hain")
+        self.assertIn("Pay electricity bill", mine["reply_en"])
+        self.assertNotIn("Nikki", mine["reply_en"])
+
+    def test_progress_and_what_someone_did_go_to_the_full_brain(self):
+        with _reads({"intent": "other", "say": ""}), mock.patch("core.act.enabled", return_value=True), \
+                mock.patch("core.act.run", return_value={"engine": "act", "spoken_reply": "x"}) as brain:
+            assistant.build_draft(self.md, "team ki progress kaisi hai")
+        brain.assert_called_once()
+        # The brain has the team's numbers to answer with: open, late, finished today and this week.
+        from core import ask  # noqa: PLC0415
+        team = ask._team(ask._Facts(self.md, True), {})  # noqa: SLF001
+        rows = {p["name"]: p for p in team["people"]}
+        self.assertEqual((rows["Nikki"]["open"], rows["Nikki"]["late"]), (2, 1))
+        self.assertEqual((rows["Aakash"]["open"], rows["Aakash"]["done_today"], rows["Aakash"]["done_last_7_days"]), (1, 1, 1))
+        self.assertEqual(team["people"][0]["name"], "Nikki")  # the most late first
+
+    def test_a_follow_up_takes_the_name_from_just_before_but_a_change_never_does(self):
+        with _reads({"intent": "person_work", "who": "Nikki", "say": ""}):
+            first = assistant.build_draft(self.md, "Nikki ke kitne kaam pending hain")
+        self.assertIn("2 tasks pending with Nikki", first["reply_en"])
+        with _reads({"intent": "person_work", "who": "Nikki", "say": ""}) as read:
+            again = assistant.build_draft(self.md, "aur unke late kitne hain")
+        self.assertIn("Speaker: Nikki ke kitne kaam pending hain", read.call_args.args[2])  # the lines before went with it
+        self.assertEqual(again["engine"], "reader")
+        before = PrivateTask.objects.count()
+        with _reads({"intent": "work", "who": "Nikki", "what": "report", "when": "", "say": ""}):
+            self.assertIsNone(reader.read(self.md, "unko report ka task de do"))  # a person for a change: from the sentence only
+        self.assertEqual(PrivateTask.objects.count(), before)
+
+    def test_a_department_not_said_or_not_known_is_the_full_brains(self):
+        with _reads({"intent": "staff_work", "group": "Accounts", "say": ""}):
+            self.assertIsNone(reader.read(self.md, "staff ke kitne kaam pending hain"))  # "Accounts" was never said
+        with _reads({"intent": "staff_work", "group": "marketing", "say": ""}):
+            self.assertIsNone(reader.read(self.md, "marketing walon ke kitne kaam pending hain"))  # no such department
+
+    def test_the_model_out_of_reach_leaves_what_code_can_do(self):
+        tomorrow = tu.today_local() + timedelta(days=1)
+        services.create_private_task(self.md, {"title": "Meeting with Mehta ji", "kind": Kind.MEETING, "due_date": tomorrow, "due_time": time(16, 0)})
+        with _reads(reader._UNREACHABLE):  # noqa: SLF001
+            d = reader.read(self.md, "kal kitni meetings hain")
+            honest = reader.read(self.md, "team ki progress batao")
+        self.assertEqual(d["engine"], "quick")
+        self.assertIn("मॉडल से जुड़ नहीं पा रहा", honest["reply_hi"])
+
+    def test_a_repeated_question_is_read_afresh_once_someones_work_changed(self):
+        from core import act  # noqa: PLC0415
+        from core.models import SharedTask  # noqa: PLC0415
+        act.forget_answers(self.md)
+        result = {"engine": "act", "spoken_reply": "Nikki has 2.", "reply_en": "Nikki has 2.", "reply_hi": ""}
+        act._keep_answer(self.md, "Nikki ke kitne kaam pending hain", result)  # noqa: SLF001
+        self.assertIsNotNone(act.repeat_of(self.md, "Nikki ke kaam kitne pending hain"))
+        task = SharedTask.objects.filter(assignee_user=self.nikki, status=Status.OPEN).first()
+        task.status = Status.COMPLETED
+        task.save()  # Nikki finished one: the old answer is stale
+        self.assertIsNone(act.repeat_of(self.md, "Nikki ke kaam kitne pending hain"))
+        act.forget_answers(self.md)

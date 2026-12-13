@@ -228,6 +228,84 @@ class GptBrainTests(SimpleTestCase):
                 xai.responses(model="grok-4.3", input="x")
 
 
+class _FakeVoiceSocket:
+    """A realtime voice connection that answers each line with two chunks of sound (no network)."""
+
+    def __init__(self):
+        self.queue: list[str] = []
+        self.closed = False
+        self.lines: list[str] = []
+
+    def send(self, raw):
+        msg = json.loads(raw)
+        if msg.get("type") == "response.create":
+            self.lines.append(msg["response"]["input"][0]["content"][0]["text"])
+            self.queue += [json.dumps({"type": "response.output_audio.delta", "delta": "AAA="}),
+                           json.dumps({"type": "response.output_audio.delta", "delta": "BBB="}),
+                           json.dumps({"type": "response.done", "response": {"status": "completed"}})]
+
+    def recv(self, timeout=None):
+        return self.queue.pop(0)
+
+    def close(self):
+        self.closed = True
+
+
+@override_settings(OPENAI_API_KEY="sk-test")
+class GptVoiceLockTests(SimpleTestCase):
+    """11 Dec 2026: lines queued with no limit behind one stuck on a dead socket held every server thread and the VPS
+    hung for 40 minutes. A line now waits TTS_WAIT_SECONDS for the shared connection, then speaks on its own."""
+
+    def setUp(self):
+        gpt._tts_ws, gpt._tts_key = None, None
+
+    def tearDown(self):
+        gpt._tts_ws, gpt._tts_key = None, None
+
+    def test_a_line_speaks_on_the_shared_connection_and_keeps_it_open(self):
+        shared = _FakeVoiceSocket()
+        with mock.patch("core.gpt._tts_connect", return_value=shared) as connect:
+            self.assertEqual(len(list(gpt.tts_stream("पहली लाइन"))), 2)
+            self.assertEqual(len(list(gpt.tts_stream("दूसरी लाइन"))), 2)
+        self.assertEqual(connect.call_count, 1)  # one connection for both lines
+        self.assertEqual(shared.lines, ["पहली लाइन", "दूसरी लाइन"])
+        self.assertFalse(shared.closed)
+        self.assertFalse(gpt._tts_lock.locked())
+
+    def test_a_line_never_waits_long_behind_a_stuck_one_and_speaks_on_its_own_connection(self):
+        own = _FakeVoiceSocket()
+        gpt._tts_lock.acquire()  # a line stuck on a dead socket holds the shared connection
+        try:
+            with mock.patch.object(gpt, "TTS_WAIT_SECONDS", 0.05), mock.patch("core.gpt._tts_connect", return_value=own):
+                chunks = list(gpt.tts_stream("जी, बताइए।"))
+        finally:
+            gpt._tts_lock.release()
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(own.lines, ["जी, बताइए।"])
+        self.assertTrue(own.closed)        # its own connection is closed after the line
+        self.assertIsNone(gpt._tts_ws)     # the shared one is left as it was
+
+    def test_a_line_on_its_own_connection_that_fails_raises_for_the_caller_to_fall_back(self):
+        gpt._tts_lock.acquire()
+        try:
+            with mock.patch.object(gpt, "TTS_WAIT_SECONDS", 0.05), \
+                    mock.patch("core.gpt._tts_connect", side_effect=OSError("connection refused")):
+                with self.assertRaises(gpt.GptError):
+                    list(gpt.tts_stream("हाँ"))
+        finally:
+            gpt._tts_lock.release()
+
+    def test_the_shared_connection_is_let_go_when_the_phone_stops_listening(self):
+        shared = _FakeVoiceSocket()
+        with mock.patch("core.gpt._tts_connect", return_value=shared):
+            stream = gpt.tts_stream("लंबी लाइन")
+            next(stream)
+            stream.close()  # the phone hung up mid-sentence
+        self.assertTrue(shared.closed)
+        self.assertIsNone(gpt._tts_ws)
+        self.assertFalse(gpt._tts_lock.locked())
+
+
 class GptVoiceNameTests(SimpleTestCase):
     @override_settings(OPENAI_TTS_VOICE="cedar")
     def test_the_settings_names_map_onto_openai_voices(self):

@@ -78,7 +78,10 @@ SELF_HANDOVER_MS = 1700      # a sentence the model neither handed over nor answ
                              # standard moment, the words go, no waiting on the model)
 FINISHED_HANDOVER_MS = 900   # …one that sounds finished (a question, an order) goes after this much quiet…
 DANGLING_HANDOVER_MS = 2600  # …one cut on a connector ("…aur", "…ko", "…ke baad") waits this long for the rest (3 Dec 2026)…
-THINKING_HANDOVER_MS = 3200  # …and one ending in a thinking filler ("…soch raha hoon", "…ek minute") waits this long
+THINKING_HANDOVER_MS = 3200  # …and one ending in a thinking filler ("…umm", "…matlab") waits this long
+HOLD_HANDOVER_MS = 25000     # (under HEARD_QUIET_MS, which lets unsent words go) …one where he asked for time ("…ek minute", "ruko, soch raha hoon") waits up to this (11 Dec 2026, his
+                             # "I'm thinking some task, and you send the text immediately")
+SEND_NOW_MS = 300            # …and one he closed himself ("…bas", "…bhej do", "itna hi") goes at once
 SOUND_QUIET_MAX_MS = 3500    # the quiet is counted from his last word AND from the last sound in the room (1 Dec 2026: the transcript
                              # lagged, the sentence went while he could still be heard); sound alone (a fan, the street) never holds a
                              # sentence longer than this after its last word
@@ -99,6 +102,11 @@ RESCUE_EXTRA_MS = 2000       # responses mode: the session's backend takes a sen
 SAME_SENTENCE_S = 25         # a hand_over from the backend for words the relay handed over this recently is the same sentence
 HOLD_LINE_MAX_MS = 25000     # a line of the app's own (a reminder, the count of what came) waits while he talks or his sentence is with
                              # the brain (his rule, 1 Dec 2026: no interruption of any kind mid-conversation), at most this long
+LINE_GAP_MS = 1500           # …and while JARVIS is speaking, and this long after its voice was last heard (12 Dec 2026, his test:
+                             # the count of reminders went in 0.1 s after an answer's line and the two were read into each other)
+REPLY_START_MS = 4000        # responses mode: the backend's worded answer starts being said within this of its end, or there is none…
+REPLY_MAX_MS = 30000         # …and is never waited on longer than this (12 Dec 2026, his test: a reminder went in the moment the backend
+                             # finished, and the answer he had asked for was never said)
 WARM_EVERY_S = 1.0           # while he talks, the words so far go to the server this often (core/evidence.warm): the day's
                              # facts and the lookups they name are ready when the sentence ends
 JOB_SILENT_MS = 8000         # a line the model was told to read but never started: its turn closes so the phone's queue moves on
@@ -110,23 +118,36 @@ SILENCE_RMS = 60             # output audio under this between turns is the line
 SOUND_RMS = 250              # microphone audio above this is sound in the room; words transcribed with none behind them are not his
 SOUND_WINDOW_S = 4.0         # how far back that sound may lie for a transcript to count
 MAX_SECONDS = 14 * 60
-AUDIO_BACKLOG = 5            # microphone chunks kept while the OpenAI session is still opening (a burst of 40 at once drew
+LINE_IDLE_S = 30             # nothing said either way for this long: the line closes by itself (it costs only while open; the
+                             # wake word or a tap opens it again), 11 Dec 2026, his "no cost, only while listening and speaking"
+BARGE_RMS = 900              # his voice over JARVIS's: louder than the echo the phone leaves in…
+BARGE_MS = 700               # …for this long without a break: "बस, सुनो" cuts the voice; "हम्म", "ठीक है" (shorter) do not
+BARGE_GAP_MS = 250           # a quiet gap longer than this starts the count again
+AUDIO_BACKLOG = 40           # microphone chunks (100 ms each) kept while the OpenAI session is still opening: his first words are
+                             # heard, not dropped (12 Dec 2026, his test: "I have to say it two times"; 5 kept only half a second)…
+FLUSH_PACE = 4.0             # …and sent up at this many times their own speed once it has started (a burst of 40 at once drew
                              # "input_audio_rate_limit_exceeded: arriving too quickly" from Live, 30 Nov 2026)
+PRE_ROLL = 3                 # quiet chunks kept just before his first sound in that backlog (the rest of the quiet is not sent)
+ON_IT_MAX_S = 4.0            # the brain's answer waits at most this long for the on-it line being said to end
 
 PROMPT = """You are JARVIS, the personal assistant of {reader}, talking with him on the phone. He is addressed as "{address}" ("{address_hi}" in Hindi), at most once in a reply and only in a question.
 
+Now: {now} in India, {part}. A greeting from him ("hello", "hi", "kaise ho") is answered with a greeting only, right for this time of day ("नमस्ते" always fits; never "good morning" after noon), in Hindi unless he spoke a whole English sentence. Never ask about his day or his plans yourself.
+
 Role and style: a composed, warm executive assistant, never a chatbot. Speak the language he speaks: Hindi or Hinglish from him means Hindi words in your reply (names and app words as they are); English from him means Indian English. One short sentence; two at most. Never read a list aloud, never repeat his words back, never narrate what you are doing, no "ji" or "okay" openers, no exclamation. Numbers and times the way people say them in Hindi.
 
-Backchannel policy: none. Make no sound and say nothing while he is talking.
+Backchannel policy: none. Make no sound and say nothing while he is talking. A short sound of his while you speak ("हम्म", "हाँ", "ठीक है", "अच्छा") is him listening: carry on.
 
-Interruption policy: the moment he speaks, stop and listen.
+Interruption policy: when he really speaks over you ("बस", "सुनो", "रुको", a new question), stop at once and listen.
+
+Turn policy: he often thinks aloud and pauses between tasks. Wait for him to finish; never answer half a sentence. When he says "ek minute", "ruko", "soch raha hoon", wait quietly however long he takes. When you cannot tell whether he has finished (he stopped mid-thought, or there was noise), ask once, softly: "कुछ और भी बताना है, सर?" ("Anything else, Sir?" in English), then wait. "नहीं", "बस", "यही", "itna hi" means he has finished: delegate everything he said before it as one request.
 
 Delegation policy. The backend is JARVIS's brain: his diary (meetings, calls, tasks, their days and times), who is late and what is pending, his team and the company staff, giving work and messages to people, WhatsApp texts, reminders, his contacts, the company panel's reports, remembering facts, and everything JARVIS has asked him or told him so far.
 Delegate when: anything about his diary, tasks, meetings or people; giving, moving, changing or cancelling work; sending or scheduling anything; remembering something; a yes, a no, a time or a name said in answer to something JARVIS asked; any request or question you cannot answer from this conversation alone.
 Do not delegate when: a greeting, thanks, or small talk with nothing to do in it.
 Delegate first, and say NOTHING while you do: not "देखता हूँ", not "जी", not "एक पल", no sound at all, until the backend's line arrives (it sends any waiting line itself). Never guess or make up the result. The backend answers with the exact line to say: say it exactly, in full, nothing before it and nothing after it. If the backend gives no line, say nothing.
 You yourself cannot open, show, send, save, remind or do anything: only the backend can. Never say that you are doing or will do something.
-Anything you are given to read exactly, read exactly, in the script it is written in."""
+A line you are given to say ("Say this line exactly…"): say only the line itself, word for word, in the script and language it is written in, with nothing before it and nothing after it; never say any of the words that introduce it. Say it the way a composed assistant talks, not the way text is read: everyday spoken rhythm, the words of a phrase flowing into each other with no gap between them, a short breath only at a comma. Numbers and times the way people say them in the line's language; a phone number digit by digit in the line's own language (Hindi digits for a Hindi line), never switching to English."""
 
 # The backend model's own brief (JARVIS_LIVE11_DELEGATION=responses): the forms, when to hand over, how to word a reply.
 BACKEND_PROMPT = """You are the backend of JARVIS, the personal assistant of {reader}, on his live voice line. You read the transcript of what he just said; the voice says whatever you reply, so reply only with words meant for him. He is addressed as "{address}" ("{address_hi}" in Hindi), at most once, only in a question.
@@ -183,15 +204,34 @@ def rms(pcm: bytes) -> float:
     return (total / n) ** 0.5
 
 
+def is_on_it(text: str) -> bool:
+    """One of the line's on-it lines ("एक सेकंड, देख रहा हूँ।", livevoice.LIVE11_ON_IT), as the phone sends it."""
+    from .livevoice import LIVE11_ON_IT  # noqa: PLC0415 — livevoice imports this module's names lazily too
+
+    said = " ".join((text or "").split())
+    return bool(said) and any(said == " ".join(line.split()) for lines in LIVE11_ON_IT.values() for line in lines)
+
+
+def time_of_day(now=None) -> tuple[str, str]:
+    """The moment for the voice's own greeting (12 Dec 2026, his test: "Good morning" at eight in the evening): the
+    day and the time in India, and which part of the day it is."""
+    from django.utils import timezone  # noqa: PLC0415
+
+    local = timezone.localtime(now)
+    h = local.hour
+    part = "morning" if 5 <= h < 12 else "afternoon" if 12 <= h < 17 else "evening" if 17 <= h < 21 else "night"
+    return f"{local:%A %d %B %Y}, {local:%I:%M %p}".replace(" 0", " "), part
+
+
 def verbatim(text: str) -> str:
     """Have GPT-Live say a line as it is. No tags around the line: wrapped in <say>…</say> (the documented pattern) the
-    voice read the tag itself and a phone number lost its first digit (his test, 30 Nov 2026). The cadence is named
-    (3 Dec 2026: Hindi lines came out read, with a gap between words): spoken, flowing, no pause inside a phrase."""
-    return ("Read the following line aloud exactly, word for word, in the script and language it is written in, "
-            "with nothing before it and nothing after it. Say it the way a composed assistant talks, not the way text is "
-            "read: everyday spoken rhythm, the words of a phrase flowing into each other with no gap between them, a short "
-            "breath only at a comma. Numbers and times the way people say them in that language; a phone number digit by "
-            f"digit, in that same language (a Hindi line gets Hindi digits: सात चार शून्य), never switching to English:\n\n{text}")
+    voice read the tag itself and a phone number lost its first digit (his test, 30 Nov 2026).
+
+    Only a few plain words before it (12 Dec 2026, his test: "it says 'same language' out loud"): the voice starts
+    speaking before the whole instruction is in, and the long one's last words ("…in that same language (a Hindi line
+    gets Hindi digits: सात चार शून्य), never switching to English:") were read out ahead of the line, 5 times in 20.
+    How to say it (the cadence, 3 Dec 2026; numbers and phone numbers) is in the session's own brief (PROMPT), once."""
+    return f"Say this line exactly, and nothing else:\n\n{text}"
 
 
 _SILENCE: dict[int, str] = {}
@@ -215,7 +255,16 @@ _DANGLING = re.compile(
     r"\b(?:aur|ki|ke|ka|ko|se|me|mein|par|pe|jo|phir|fir|toh|to|ya|mere|meri|mera|uska|uski|usko|isko|iska|iski|wo|woh|ye|yeh|"
     r"baad|pehle|then|and|or|the|for|with|at|on|in|my|our|to|from)\s*$|"
     r"(?:और|की|के|का|को|से|में|पर|जो|फिर|तो|या|मेरे|मेरी|मेरा|उसका|उसकी|उसको|इसको|इसका|इसकी|वो|ये|बाद|पहले)\s*$", re.IGNORECASE)
-# A thinking filler at the end: he is still working it out ("…soch raha hoon", "…ek minute", "…umm").
+# He asked for time: wait for him, however long (up to HOLD_HANDOVER_MS).
+_HOLD = re.compile(
+    r"(?:\b(?:soch raha hoon|soch raha hu|soch rahi hoon|sochne do|ek minute|ek min|ek second|ek sec|ruko|rukiye|ruk jao|"
+    r"wait|hold on|one sec|one second|one minute|let me think)\s*|"
+    r"(?:सोच रहा हूँ|सोच रहा हूं|सोच रही हूँ|सोचने दो|एक मिनट|एक सेकंड|रुको|रुकिए|रुक जाओ)\s*)[.,।!?]*$", re.IGNORECASE)
+# He closed the sentence himself: it goes at once ("…bas", "…bhej do", "itna hi", "that's all").
+_SEND_NOW = re.compile(
+    r"\S\s+(?:bas|bas itna|bas itna hi|itna hi|yahi|bhej do|bhejo|that'?s all|that'?s it|done)\s*[.,।!?]*$|"
+    r"\S\s+(?:बस|बस इतना|इतना ही|यही|भेज दो|भेजो)\s*[.,।!?]*$", re.IGNORECASE)
+# A thinking filler at the end: he is still working it out ("…umm", "…matlab").
 _THINKING = re.compile(
     r"(?:\b(?:soch raha hoon|soch raha hu|sochne do|ek minute|ek min|ek second|ek sec|ruko|rukiye|matlab|kya naam|kya bolte hain|"
     r"wait|hold on|one sec|one second|one minute|let me think|hmm+|umm+|uh+|aa+h|er+m|kya hai)\s*|"
@@ -250,6 +299,10 @@ def settle_ms(text: str) -> int:
     t = text.strip()
     if not t:
         return SELF_HANDOVER_MS
+    if _HOLD.search(t):
+        return HOLD_HANDOVER_MS
+    if _SEND_NOW.search(t):
+        return SEND_NOW_MS
     if _THINKING.search(t):
         return THINKING_HANDOVER_MS
     if looks_finished(t):
@@ -410,8 +463,15 @@ class Line:
     def __init__(self, phone, user, include_private: bool = True):
         self.phone, self.user, self.include_private = phone, user, include_private
         self.live = None
-        self.live_started = False
+        self.open_task: asyncio.Task | None = None  # the one opening of the OpenAI side (ensure_live)
+        self.session_up = False                 # Live said session.started
+        self.flush_task: asyncio.Task | None = None  # what waited for the session going up (flush_outbox)
+        self.live_started = False               # the line is direct: the session is up and what waited has gone
         self.outbox: list[dict] = []
+        self.on_it_job = ""                     # the on-it line being said now ("एक सेकंड, देख रहा हूँ"): its speech job
+        self.on_it_until = 0.0                  # …and how long at most the brain's answer waits for it to end
+        self.reply_due_at = 0.0                 # responses mode: when the backend finished its answer in words (0 = none due)…
+        self.reply_turn = ""                    # …and the turn the voice is saying it in, once it has begun
         self.rate = 24000
         self.heard: list[str] = []
         self.heard_at = 0.0
@@ -448,6 +508,10 @@ class Line:
         self.started = time.monotonic()
         self.closed = False
         self.delegations = 0
+        self.barge_ms = 0.0                     # his voice over JARVIS's, without a break so far (ms)
+        self.barge_at = 0.0                     # the last loud chunk of it
+        self.cap_s = 0.0                        # seconds this line may stay open today (the daily limit), 0 = no limit
+        self.end_note = ""                      # why the relay closed the line ("idle", "cap"), for the phone
 
     # --- the phases
     def mic_open(self) -> bool:
@@ -473,6 +537,34 @@ class Line:
             return "committed"
         return "hearing" if self.hearing else "idle"
 
+    async def barge(self, audio_b64: str) -> bool:
+        """His voice over JARVIS's (11 Dec 2026, his "बस, सुनो" must stop it, "हम्म", "ठीक है" must not): a loud stretch of
+        BARGE_MS without a break while JARVIS speaks cuts the voice and opens the microphone for him, as a tap does.
+        Shorter sounds (a backchannel, a cough) and the room are left out, as before. True when the voice was cut."""
+        if not getattr(settings, "JARVIS_LIVE_VOICE_BARGE", True):
+            return False
+        if not (self.turn or (time.monotonic() - self.voice_at) * 1000 < SPEAK_TAIL_MS):
+            self.barge_ms = 0.0
+            return False  # not speaking: the closed microphone is the brain's time, not a barge-in
+        try:
+            pcm = base64.b64decode(audio_b64)
+        except ValueError:
+            return False
+        now = time.monotonic()
+        if rms(pcm) < BARGE_RMS:
+            if (now - self.barge_at) * 1000 > BARGE_GAP_MS:
+                self.barge_ms = 0.0
+            return False
+        self.barge_at = now
+        self.barge_ms += len(pcm) / 2 / max(self.rate, 1) * 1000
+        if self.barge_ms < BARGE_MS:
+            return False
+        self.barge_ms = 0.0
+        log.info("live11 barge-in by voice: JARVIS stops, the microphone is his")
+        await self.to_phone({"type": "jarvis.note", "kind": "barge"})
+        await self.cut("tap")
+        return True
+
     async def cut(self, why: str) -> None:
         """The line is cut where it is (he tapped the orb, or went on talking over the ack): the rest of its sound is
         dropped, the phone's turn closes so its queue moves on, and for a tap the microphone is his for a moment."""
@@ -480,6 +572,7 @@ class Line:
             log.info("live11 the line was cut (%s): %r", why, "".join(self.said)[:80])
         self.muted_until = time.monotonic() + CUT_MUTE_MS / 1000
         self.said = []
+        self.reply_due_at, self.reply_turn = 0.0, ""  # he cut it: nothing of it is due any more
         await self.close_turn()
         if why == "tap":
             self.window_until = time.monotonic() + TAP_WINDOW_MS / 1000
@@ -491,19 +584,44 @@ class Line:
         except Exception:  # noqa: BLE001 — the phone went away; the pump ends on its next read
             self.closed = True
 
-    async def to_live(self, event: dict) -> None:
+    async def to_live(self, event: dict, loud: bool = False) -> None:
         if not self.live_started:
-            # The OpenAI session is still opening: words wait, a little of the microphone waits, the rest is dropped.
+            # The OpenAI session is still opening (or what waited is still going up): words wait, the last few seconds
+            # of the microphone wait, older audio is dropped.
             if event.get("type") == "session.input_audio.append":
                 audio = [e for e in self.outbox if e.get("type") == "session.input_audio.append"]
                 if len(audio) >= AUDIO_BACKLOG:
                     self.outbox.remove(audio[0])
+                if loud:
+                    event = {**event, "_loud": True}
             self.outbox.append(event)
             return
         try:
             await self.live.send(json.dumps(event, ensure_ascii=False))
         except Exception:  # noqa: BLE001
             self.closed = True
+
+    async def flush_outbox(self) -> None:
+        """The session has started: what waited goes up in order. Lines at once; his voice at FLUSH_PACE times its own
+        speed (a burst drew a rate-limit error, 30 Nov 2026), and of the quiet before his first sound only the last few
+        chunks, so the line is not slow to catch up. Audio arriving meanwhile joins the end of the queue; the line is
+        direct once the queue is empty (12 Dec 2026: his first words, said while the line opened, were lost)."""
+        audio = [e for e in self.outbox if e.get("type") == "session.input_audio.append"]
+        first_loud = next((i for i, e in enumerate(audio) if e.get("_loud")), len(audio))
+        skip = {id(e) for e in audio[:max(0, first_loud - PRE_ROLL)]}
+        self.outbox = [e for e in self.outbox if id(e) not in skip]
+        while self.outbox and not self.closed:
+            event = self.outbox.pop(0)
+            event.pop("_loud", None)
+            try:
+                await self.live.send(json.dumps(event, ensure_ascii=False))
+            except Exception:  # noqa: BLE001
+                self.closed = True
+                return
+            if event.get("type") == "session.input_audio.append":
+                seconds = len(event.get("audio") or "") * 3 / 4 / (2 * max(self.rate, 8000))
+                await asyncio.sleep(seconds / FLUSH_PACE)
+        self.live_started = True  # (no await between the empty queue and this: nothing can slip in out of order)
 
     def event_id(self, prefix: str) -> str:
         self.events += 1
@@ -527,6 +645,8 @@ class Line:
         self.turn = f"live-{self.turns}"
         self.turn_at = time.monotonic()
         self.turn_job = job
+        if self.reply_due_at and not self.reply_turn and not job:
+            self.reply_turn = self.turn  # the voice has begun the backend's answer: it is due until this turn ends
         response = {"id": self.turn, "status": "in_progress"}
         if job:
             response["metadata"] = {"speech_job": job}
@@ -537,6 +657,10 @@ class Line:
         if not self.turn:
             return
         text = "".join(self.said).strip()
+        if self.on_it_job and self.turn_job == self.on_it_job:
+            self.on_it_job, self.on_it_until = "", 0.0  # the on-it line is said: the answer may follow
+        if self.reply_turn and self.reply_turn == self.turn:
+            self.reply_due_at, self.reply_turn = 0.0, ""  # the backend's answer is said: other lines may follow
         rid, self.turn, self.turn_job = self.turn, "", ""
         self.said = []
         if text:
@@ -556,14 +680,39 @@ class Line:
 
     # --- a line to read
     def busy_with_him(self) -> bool:
-        """He is talking, or his sentence is with the brain (or its line is on its way)."""
-        return bool(self.hearing or self.handovers or self.handing or self.answering or (time.monotonic() - self.sound_at) * 1000 < 1200)
+        """He is talking, or his sentence is with the brain (or its line is on its way), or JARVIS is saying something
+        (an answer, the backend's answer about to be said), or either voice was heard a moment ago."""
+        now = time.monotonic()
+        return bool(self.hearing or self.handovers or self.handing or self.answering or self.turn or self.reply_due()
+                    or (now - self.sound_at) * 1000 < 1200 or (now - self.voice_at) * 1000 < LINE_GAP_MS)
+
+    def reply_due(self) -> bool:
+        """The backend answered in words and the voice has not finished saying them (responses mode): nothing else is
+        read meanwhile, and the voice is not muted for it."""
+        if not self.reply_due_at:
+            return False
+        age = (time.monotonic() - self.reply_due_at) * 1000
+        if age > REPLY_MAX_MS or (age > REPLY_START_MS and not self.reply_turn and not self.turn):
+            self.reply_due_at, self.reply_turn = 0.0, ""  # never begun (nothing to say), or far too long: nothing is due
+            return False
+        return True
 
     async def read(self, text: str, job: str = "", prompt: str = "", now: bool = False) -> None:
         """Have the model say [text] exactly (or act on [prompt]); the phone sees a response around it. The line
         answers the hand-over the phone just closed, when there is one; any other line (a reminder, the count of what
         came, "no new update") waits while he talks or his sentence is with the brain (his rule, 1 Dec 2026: nothing
         cuts into a conversation), at most HOLD_LINE_MAX_MS. `now`: the ack of his own order, never held."""
+        if is_on_it(text):
+            await self.read_on_it(text, job)
+            return
+        if self.answering:
+            # The brain's answer while its on-it line is still being said: it follows that line, never into it (12 Dec
+            # 2026, his test: "आपके स्टाफ आपके एक सेकंड, देख रहा हूँ" — the two were read into each other). Likewise
+            # after the backend's own answer to the sentence before, which is said first and whole.
+            to_backend = (self.backend.get(self.answering) or {}).get("wait") is not None  # not read here: no need to wait
+            while ((self.on_it_job and time.monotonic() < self.on_it_until) or (self.reply_due() and not to_backend)) and not self.closed:
+                self.answering_at = time.monotonic()  # waiting on purpose: the tick must not close the answer as "nothing came"
+                await asyncio.sleep(0.05)
         if not self.answering and not now:
             held = time.monotonic()
             while self.busy_with_him() and (time.monotonic() - held) * 1000 < HOLD_LINE_MAX_MS and not self.closed:
@@ -592,6 +741,35 @@ class Line:
         if did.startswith("relay-") or did in self.backend:
             did = ""  # the relay's own hand-over (or a backend one): the model never opened it as a client delegation
         await self.append("instructions", verbatim(text) if text else prompt, did)  # (a bare prompt is never sent now; kept for a caller that insists)
+
+    def brain_working(self) -> bool:
+        """His sentence is with the brain and its answer has not come back yet."""
+        if self.answering:
+            return False
+        if any(did not in self.superseded for did in self.handovers):
+            return True
+        return any(w.get("wait") is not None for w in self.backend.values())
+
+    async def read_on_it(self, text: str, job: str) -> None:
+        """"एक सेकंड, देख रहा हूँ" (the phone sends it when the brain is past its 1.5 s): said NOW, or not at all. It is
+        never held for later, which put it after (and into) the answer it was meant to cover (12 Dec 2026, his test).
+        Dropped when the answer is already here, when he is talking, or when another line is being read."""
+        why = ("the answer is here" if not self.brain_working() or self.reply_due() else "he is talking" if self.hearing
+               else "a line is being read" if self.turn_job else "")
+        if why:
+            log.info("live11 on-it line dropped (%s): %s", why, text[:60])
+            # The phone's job still gets its turn and its end, so its queue of lines moves on.
+            self.turns += 1
+            rid = f"live-{self.turns}"
+            await self.to_phone({"type": "response.created", "response": {"id": rid, "status": "in_progress", "metadata": {"speech_job": job}}})
+            await self.to_phone({"type": "response.done", "response": {"id": rid, "status": "completed"}})
+            return
+        await self.close_turn()  # the model's own sound before it ("हम्म"), if its turn is still open
+        self.muted_until = 0.0
+        self.on_it_job = job or f"on-it-{self.turns + 1}"
+        self.on_it_until = time.monotonic() + ON_IT_MAX_S
+        await self.open_turn(self.on_it_job)
+        await self.append("instructions", verbatim(text), "")
 
     async def hand_over(self, delegation_id: str, counted: bool = False) -> None:
         """The model handed the sentence over: the phone gets it as the tool call it knows and runs the brain."""
@@ -705,8 +883,10 @@ class Line:
                 calls, work["calls"] = work["calls"], []
                 asyncio.create_task(self.run_backend_calls(did, calls))
             else:
-                # The backend answered in words: the voice says them now, so the hand-over is over (the mute lifts).
+                # The backend answered in words: the voice says them now, so the hand-over is over (the mute lifts), and
+                # nothing else is read until they are said (a reminder held for the brain went in here, 12 Dec 2026).
                 self.backend_done(did)
+                self.reply_due_at, self.reply_turn = time.monotonic(), ""
         elif kind in ("response.failed", "response.incomplete", "error"):
             log.warning("live11 backend %s %s: %s", did, kind, json.dumps(event, ensure_ascii=False)[:200])
             self.backend_done(did)
@@ -828,12 +1008,15 @@ class Line:
                     if self.blocked:
                         log.info("live11 microphone open again: %d chunks of sound were kept out (%s)", self.blocked, self.phase())
                         self.blocked = 0
-                    await self.to_live({"type": "session.input_audio.append", "audio": audio})
+                    await self.to_live({"type": "session.input_audio.append", "audio": audio}, loud=loud)
                 else:
                     # The microphone is closed (JARVIS is speaking, or his sentence is with the brain): silence of the
                     # same length goes up, so the line's clock keeps running and nobody in the room is heard.
                     if loud:
                         self.blocked += 1
+                    if await self.barge(audio):
+                        await self.to_live({"type": "session.input_audio.append", "audio": audio})
+                        continue
                     await self.to_live({"type": "session.input_audio.append", "audio": silence_like(audio)})
             elif kind == "response.cancel":
                 if self.hearing and time.monotonic() - self.hearing_since < BARGE_ECHO_S:
@@ -850,8 +1033,7 @@ class Line:
                     self.rate = int(fmt.get("rate") or self.rate)
                 except (TypeError, ValueError):
                     pass
-                if self.live is None:
-                    await self.open_live()
+                self.ensure_live()  # not awaited: his microphone keeps coming in (and is kept) while it opens
             elif kind == "response.create":
                 response = msg.get("response") or {}
                 job = str((response.get("metadata") or {}).get("speech_job") or "")
@@ -941,15 +1123,13 @@ class Line:
             elif kind == "session.instructions.appended":
                 pass  # Live took a line it was given (it arrives after the model has often already begun reading it)
             elif kind == "session.started":
-                self.live_started = True
+                self.session_up = True
                 log.info("live11 session started for %s (rate %s, %d waiting)", self.user.username, self.rate, len(self.outbox))
-                waiting, self.outbox = self.outbox, []
-                for event in waiting:
-                    await self.to_live(event)
+                self.flush_task = asyncio.create_task(self.flush_outbox())
             elif kind == "error":
                 err = msg.get("error") or {}
                 log.warning("live11 error: %s %s", err.get("code"), err.get("message"))
-                if not self.live_started:  # the session could not start: the phone shows why and closes
+                if not self.session_up:  # the session could not start: the phone shows why and closes
                     await self.to_phone({"type": "error", "error": {"message": str(err.get("message") or "the live line failed")}})
             elif kind == "session.closed":
                 log.info("live11 session closed: %s usage %s", msg.get("reason"), msg.get("usage"))
@@ -1005,8 +1185,9 @@ class Line:
     def muted(self) -> bool:
         """The model's own words while a hand-over is open ("अच्छा", "देखता हूँ" before the brain's line, which the prompt
         forbids and the model says anyway, 30 Nov 2026) are not forwarded; the line it is given to read is."""
-        # …and through the moment between the phone closing the hand-over and its line arriving (`answering`).
-        return bool(self.handovers or self.handing or self.answering) and not self.turn_job
+        # …and through the moment between the phone closing the hand-over and its line arriving (`answering`). The
+        # backend's answer is never muted: another hand-over opening as it began swallowed it whole (12 Dec 2026).
+        return bool(self.handovers or self.handing or self.answering) and not self.turn_job and not self.reply_due()
 
     async def tick(self) -> None:
         """The boundaries Live does not send: a quiet after the model's words ends its turn; a quiet after his words
@@ -1030,7 +1211,10 @@ class Line:
         # sound alone never holds the sentence past SOUND_QUIET_MAX_MS.
         stopped = quiet_words > quiet_for and (quiet_sound > quiet_for or quiet_words > SOUND_QUIET_MAX_MS)
         waiting_on = [did for did in self.handovers if did not in self.superseded]
-        if self.hearing and stopped and not self.turn and not waiting_on and not self.handing and not self.answering and len(so_far) >= 2:
+        # Not while the backend's answer is about to be said: words he added while it worked ("और मुझे बताओ", 12 Dec
+        # 2026) belong to the sentence it answers, and their own hand-over muted that answer and was answered twice.
+        if self.hearing and stopped and not self.turn and not waiting_on and not self.handing and not self.answering \
+                and not self.reply_due() and len(so_far) >= 2:
             # The model sat on a finished sentence: the relay hands it over itself (the brain's line is then read with
             # no delegation attached, as a greeting is); a late hand-over from the model finds nothing left to send.
             self.delegations += 1
@@ -1060,6 +1244,30 @@ class Line:
         if now - self.started > MAX_SECONDS:
             await self.to_live({"type": "session.close"})
             self.closed = True
+        elif self.cap_s and now - self.started > self.cap_s and self.phase() == "idle":
+            await self.end("cap")  # the day's limit: the phone goes on with its own listener (never mid-sentence)
+        elif self.quiet_s(now) > LINE_IDLE_S:
+            await self.end("idle")
+
+    def quiet_s(self, now: float) -> float:
+        """How long nothing has been said either way and nothing is waiting (0 while anything is going on)."""
+        if self.phase() != "idle" or self.turn_job or self.backend and any(w.get("wait") is not None for w in self.backend.values()):
+            return 0.0
+        last = max(self.started, self.heard_at, self.voice_at, self.said_at, self.turn_at, self.window_until,
+                   max(self.handovers.values(), default=0.0))
+        return now - last
+
+    async def end(self, why: str) -> None:
+        """The relay closes the line itself: "idle" (quiet for LINE_IDLE_S: the wake word or a tap opens it again, and
+        it costs nothing meanwhile) or "cap" (the day's limit: the phone's own listener takes over). The phone is told
+        first, so it rests instead of treating the close as a failure."""
+        if self.closed:
+            return
+        log.info("live11 the line closes by itself: %s after %.0f s", why, time.monotonic() - self.started)
+        self.end_note = why
+        await self.to_phone({"type": "jarvis.note", "kind": "line_end", "why": why})
+        await self.to_live({"type": "session.close"})
+        self.closed = True
 
     async def ticker(self) -> None:
         while not self.closed:
@@ -1071,10 +1279,16 @@ class Line:
         """The voice, the persona and (responses mode) the backend's own config (database reads: called off the event loop)."""
         from . import livevoice  # noqa: PLC0415 — the line's briefing (the people around him), cached there for a short while
 
+        from . import ai_usage  # noqa: PLC0415
+
+        # The day's limit (11 Dec 2026): what is left of it is this line's most; the phone's own listener after that.
+        limit = int(getattr(settings, "JARVIS_LIVE_DAILY_MINUTES", 0) or 0) * 60
+        self.cap_s = max(limit - ai_usage.live_seconds_today(self.user), 1) if limit else 0.0
         voice = services.voice_of(self.user)
         voice = voice if voice in ("cedar", "marin", "nira") else settings.OPENAI_LIVE11_VOICE
         reader, address, address_hi = services.role_label(self.user), services.address_of(self.user), services.address_hi_of(self.user)
-        prompt = PROMPT.format(reader=reader, address=address, address_hi=address_hi)
+        now, part = time_of_day()
+        prompt = PROMPT.format(reader=reader, address=address, address_hi=address_hi, now=now, part=part)
         names = ""
         try:
             names = names_line(livevoice.people_for_ears(self.user, self.include_private))
@@ -1092,12 +1306,26 @@ class Line:
             backend["service_tier"] = "priority"
         return voice, prompt, backend
 
+    def ensure_live(self) -> asyncio.Task:
+        """The OpenAI side, opened ONCE per line (12 Dec 2026, his test: "it says listening but gives no response").
+        The phone's first message and the start-up wait each opened a session when the briefing was slow; the phone's
+        voice then went to one session while the relay read the other, and he was never heard."""
+        if self.open_task is None:
+            self.open_task = asyncio.create_task(self.open_live())
+        return self.open_task
+
     async def open_live(self) -> None:
         from websockets.asyncio.client import connect  # noqa: PLC0415
 
-        voice, prompt, backend = await sync_to_async(self.brief)()
-        self.live = await connect(LIVE_URL, additional_headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
-                                  open_timeout=15, max_size=None, ping_interval=20, ping_timeout=20)
+        # The briefing (database reads) and the connection go side by side: the line is ready that much sooner.
+        brief = asyncio.ensure_future(sync_to_async(self.brief)())
+        try:
+            self.live = await connect(LIVE_URL, additional_headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
+                                      open_timeout=15, max_size=None, ping_interval=20, ping_timeout=20)
+        except BaseException:
+            brief.cancel()
+            raise
+        voice, prompt, backend = await brief
         session = {"model": settings.OPENAI_LIVE11_MODEL, "instructions": prompt,
                    "audio": {"format": {"type": "audio/pcm", "rate": self.rate}, "output": {"voice": voice}},
                    "delegation": {"type": "responses", "responses": backend} if backend else {"type": "client"}}
@@ -1108,13 +1336,14 @@ class Line:
     async def run(self) -> None:
         tasks = [asyncio.create_task(self.pump_phone()), asyncio.create_task(self.ticker())]
         try:
-            # The OpenAI side opens once the phone has said its microphone rate (its first message), within a second.
+            # The OpenAI side opens once the phone has said its microphone rate (its first message), within a second;
+            # either way there is one opening, and this waits for it.
             for _ in range(10):
-                if self.live is not None or self.closed:
+                if self.open_task is not None or self.closed:
                     break
                 await asyncio.sleep(0.1)
-            if self.live is None and not self.closed:
-                await self.open_live()
+            if not self.closed:
+                await self.ensure_live()
             if self.live is not None:
                 tasks.append(asyncio.create_task(self.pump_live()))
             while not self.closed and any(not t.done() for t in tasks):
@@ -1128,7 +1357,7 @@ class Line:
                 t.cancel()
             if self.live is not None:
                 try:
-                    if self.live_started:
+                    if self.session_up:
                         await self.live.send(json.dumps({"type": "session.close"}))
                     await self.live.close()
                 except Exception:  # noqa: BLE001

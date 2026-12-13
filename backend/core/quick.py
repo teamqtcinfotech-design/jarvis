@@ -241,9 +241,50 @@ def _number(user, name: str) -> tuple[str, str] | None:
     return (f"{who}'s number is {shown}.", f"{who} का नंबर {shown} है।")
 
 
-def _staff_count(f) -> tuple[str, str]:
-    n = ask._staff(f, {})["count"]  # noqa: SLF001 — the brain's own lookup
+def _department(group: str) -> str | None:
+    """The department named, "" for everyone, None for a word that names no department (the brain reads it then)."""
+    if not (group or "").strip():
+        return ""
+    from . import listviews  # noqa: PLC0415 — listviews builds on datacards, which builds on ask
+    return listviews.department_named(group) or None
+
+
+def _staff_count(f, group: str = "") -> tuple[str, str] | None:
+    dept = _department(group)
+    if dept is None:
+        return None
+    n = ask._staff(f, {"department": dept})["count"]  # noqa: SLF001 — the brain's own lookup
+    if dept:
+        return (f"There are {n} people in {dept}.", f"{dept} में {n} लोग हैं।")
     return (f"There are {n} people on the staff.", f"स्टाफ में {n} लोग हैं।")
+
+
+STAFF_NAMED = 3  # the people with the most open work, named after the totals
+
+
+def _staff_work(f, group: str = "") -> tuple[str, str] | None:
+    """"staff ke kitne kaam pending hain", "accounts walon ka kitna kaam baaki hai" (11 Dec 2026: this was answered with
+    HIS own pending list): the whole staff's (or one department's) open and late work, the staff card's own numbers,
+    the few with the most named. None for a department the directory does not know (the brain reads it then)."""
+    dept = _department(group)
+    if dept is None:
+        return None
+    people = ask._staff(f, {"department": dept}).get("people") or []  # noqa: SLF001 — the same rows as the staff card
+    where_en, where_hi = (f"in {dept}", f"{dept} में") if dept else ("with the staff", "स्टाफ के पास")
+    total = sum(int(p.get("open_tasks") or 0) for p in people)
+    late = sum(int(p.get("late") or 0) for p in people)
+    busy = sorted((p for p in people if int(p.get("open_tasks") or 0)), key=lambda p: (-int(p["open_tasks"]), -int(p.get("late") or 0)))
+    if not total:
+        return (f"Nothing is pending {where_en}.", f"{where_hi} कोई काम pending नहीं है।")
+    named = busy[:STAFF_NAMED]
+    def _one(p: dict, hindi: bool) -> str:
+        n, l = int(p["open_tasks"]), int(p.get("late") or 0)
+        return f"{p['name']} {n}" + (f" ({l} {'लेट' if hindi else 'late'})" if l else "")
+    en = (f"{total} task{'s' if total != 1 else ''} pending {where_en}, among {len(busy)} {'people' if len(busy) != 1 else 'person'}"
+          + (f"; {late} late." if late else ".") + " Most: " + ", ".join(_one(p, False) for p in named) + ".")
+    hi = (f"{where_hi} {total} काम pending {'हैं' if total != 1 else 'है'}, {len(busy)} {'लोगों' if len(busy) != 1 else 'व्यक्ति'} के पास"
+          + (f"; {late} लेट {'हैं' if late != 1 else 'है'}।" if late else "।") + " सबसे ज़्यादा: " + ", ".join(_one(p, True) for p in named) + "।")
+    return en, hi
 
 
 def _count(f, day_word: str, what: str) -> tuple[str, str]:
@@ -440,9 +481,26 @@ def _day_tip(f, day_word: str):
     try:
         day = _day_for(day_word, f.today)
         facts = ask._diary(f, {"day": day.isoformat()})["days"][0]  # noqa: SLF001 — f.dash is already read: no second fetch
-        return suggest.for_day(f, day, facts)
+        return suggest.for_day(f, day, facts, offers=True)  # ending in one question a yes carries out (12 Dec 2026)
     except Exception:  # noqa: BLE001 — the list stands without the suggestion
         log.exception("day suggestion failed")
+        return None
+
+
+def offer_tip(f, day_word: str = "", answer: str = "", person: str = "", staff_only: bool = False):
+    """After another work answer (free time, pending, the next meeting, a count, someone's work): one offer a yes
+    carries out (core/suggest.py offer_tip), or None. `answer`: the answer's own words (a window it already said is not
+    said again)."""
+    from . import suggest  # noqa: PLC0415
+
+    try:
+        day = _day_for(day_word, f.today)
+        if day < f.today:
+            return None
+        facts = ask._diary(f, {"day": day.isoformat()})["days"][0]  # noqa: SLF001
+        return suggest.offer_tip(f, day, facts, short_if=answer, person=person, staff_only=staff_only)
+    except Exception:  # noqa: BLE001 — the answer stands without the offer
+        log.exception("offer after an answer failed")
         return None
 
 
@@ -470,22 +528,29 @@ def lookup(user, said: str, include_private: bool = True) -> tuple[str, str, dic
         name = _name_of(m)
         if not name:
             return None
-        lines = _person_items(ask._Facts(user, include_private), name)  # noqa: SLF001
-        return (*lines, None, None) if lines else None
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        lines = _person_items(f, name)
+        return (*lines, None, offer_tip(f, person=name)) if lines else None
     if _match(_STAFF, s):
         return (*_staff_count(ask._Facts(user, include_private)), None, None)  # noqa: SLF001
     m = _match(_COUNT, s)
     if m:
-        return (*_count(ask._Facts(user, include_private), m.group("day"), m.group("what")), None, None)  # noqa: SLF001
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        return (*_count(f, m.group("day"), m.group("what")), None, offer_tip(f, m.group("day")))
     m = _match(_NEXT, s)
     if m:
-        return (*_next(ask._Facts(user, include_private), m.group("what") or ""), None)  # noqa: SLF001
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        en, hi, focus = _next(f, m.group("what") or "")
+        return en, hi, focus, offer_tip(f, answer=f"{en} {hi}")
     if _match(_FREE_NOW, s):
-        lines = _free_now(ask._Facts(user, include_private))  # noqa: SLF001
-        return (*lines, None, None) if lines else None
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        lines = _free_now(f)
+        return (*lines, None, offer_tip(f, answer=" ".join(lines))) if lines else None
     m = _match(_FREE_DAY, s)
     if m:
-        return (*_free_day(ask._Facts(user, include_private), m.group("day")), None, None)  # noqa: SLF001
+        f = ask._Facts(user, include_private)  # noqa: SLF001
+        lines = _free_day(f, m.group("day"))
+        return (*lines, None, offer_tip(f, m.group("day"), answer=" ".join(lines)))
     return None
 
 
@@ -493,11 +558,18 @@ def _clash_offer_for(user, said: str, include_private: bool) -> tuple[str, str] 
     """For a day's list or count of meetings: the clash on that day, said and offered (core/lanes.py clash_offer)."""
     s = _plain(said)
     m = _match(_DAYLIST, s) or _match(_COUNT, s)
-    if not m or (m.group("what") or "").startswith(("task", "kaam", "काम", "टास्क")):
+    if not m:
+        return None
+    return clash_offer_on(user, said, include_private, m.group("day"), m.group("what") or "")
+
+
+def clash_offer_on(user, said: str, include_private: bool, day_word: str, what: str) -> tuple[str, str] | None:
+    """The clash offer for a day read by the reader (its day word and what was asked about); none for tasks."""
+    if (what or "").lower().startswith(("task", "kaam", "काम", "टास्क")):
         return None
     try:
         from . import lanes  # noqa: PLC0415 — lanes builds on this module
-        return lanes.clash_offer(user, said, include_private, _day_for(m.group("day"), tu.today_local()))
+        return lanes.clash_offer(user, said, include_private, _day_for(day_word, tu.today_local()))
     except Exception:  # noqa: BLE001 — the list stands without the offer
         log.exception("clash offer failed")
         return None
@@ -532,12 +604,19 @@ def answer(user, said: str, include_private: bool = True) -> dict | None:
     en, hi, focus, tip = found
     # A day's meetings read out with two at once: said, and a move of one offered (10 Dec 2026: "dono 10 baje hain" was
     # left at that). The offer opens the clash question, so his "haan" next moves it (core/lanes.py _clash_answer).
-    offer = _clash_offer_for(user, said, include_private)
+    return say(user, said, en, hi, focus=focus, tip=tip, offer=_clash_offer_for(user, said, include_private), shape=shape_of(said))
+
+
+def say(user, said: str, en: str, hi: str, focus: dict | None = None, tip=None, offer: tuple[str, str] | None = None,
+        shape: str = "") -> dict:
+    """The draft for lines code worked out (a lookup by pattern, or a reading by the reader, core/reader.py), with the
+    bookkeeping every answer gets: the thread, the focus, the suggestion kept."""
     if offer:
         en, hi = en + offer[0], hi + offer[1]
     elif tip:
-        # No clash to ask about: free time and what fits in it, and the one thing that needs him (11 Dec 2026, his ask).
-        # A clash question is never followed by more words, so his "haan" next still answers it.
+        # No clash to ask about: free time and what fits in it, and the one thing that needs him (11 Dec 2026, his ask),
+        # ending in the offer a yes carries out (12 Dec 2026). A clash question is never followed by more words, so his
+        # "haan" next still answers it.
         en, hi = f"{en} {tip.en}", f"{hi} {tip.hi}"
     draft = _draft(user, said, en, hi)
     from . import act, suggest  # noqa: PLC0415 — act builds on this module's neighbours
@@ -548,7 +627,10 @@ def answer(user, said: str, include_private: bool = True) -> dict | None:
             act.set_focus(user, focus["id"], focus["scope"], focus["title"])  # "isko 11 baje kar do" next means it
         if tip and not offer:
             suggest.remember(user, tip)
+            if tip.offer is not None:
+                # The question it ends with is his open question now: "haan" next carries it out (core/lanes.py offer_answer).
+                suggest.keep_offer(user, tip.offer, draft["speak_text"])
     except Exception:  # noqa: BLE001 — the answer stands even when the bookkeeping fails
         log.exception("quick answer could not be recorded")
-    log.info("quick answer (%s): %r", shape_of(said), draft["speak_text"][:100])
+    log.info("quick answer (%s): %r", shape or "read", draft["speak_text"][:100])
     return draft

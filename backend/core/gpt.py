@@ -496,12 +496,78 @@ def tts_warm(voice: str | None = None, sample_rate: int = 24000) -> None:
     threading.Thread(target=run, name="jarvis-voice-warm", daemon=True).start()
 
 
+# A line waits this long for the shared connection, then speaks on a connection of its own (11 Dec 2026: lines queued
+# behind one stuck on a dead socket, with no limit, held every server thread and the VPS hung for 40 minutes).
+TTS_WAIT_SECONDS = 2.5
+TTS_RECV_SECONDS = 20  # no word from the voice for this long: the socket is dead
+
+
+def _speak_on(ws, text: str, started: float, state: dict):
+    """One line on one connection: PCM chunks as they come; state["first"] turns False with the first sound. Raises
+    GptError when the voice refuses the line, anything else when the socket is broken."""
+    ws.send(json.dumps({"type": "response.create", "response": {
+        "conversation": "none", "output_modalities": ["audio"], "instructions": TTS_INSTRUCTIONS,
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text[:4000]}]}]}}))
+    while True:
+        msg = json.loads(ws.recv(timeout=TTS_RECV_SECONDS))
+        kind = msg.get("type")
+        if kind == "response.output_audio.delta":
+            chunk = base64.b64decode(msg.get("delta") or "")
+            if not chunk:
+                continue
+            if state["first"]:
+                state["first"] = False
+                LAST.update(at=time.strftime("%Y-%m-%dT%H:%M:%S"), latency_ms=int((time.monotonic() - started) * 1000),
+                            model=settings.OPENAI_TTS_MODEL, error="")
+            yield chunk
+        elif kind == "response.done":
+            response = msg.get("response") if isinstance(msg.get("response"), dict) else {}
+            if state["first"] and response.get("status") in ("failed", "cancelled", "incomplete"):
+                details = response.get("status_details") if isinstance(response.get("status_details"), dict) else {}
+                raise GptError(502, f"voice response {response.get('status')}: {json.dumps(details, ensure_ascii=False)[:200]}")
+            return
+        elif kind == "error":
+            raise GptError(502, str((msg.get("error") or {}).get("message") or msg)[:200])
+        # response.created, output_item.added, the transcript deltas, rate_limits.updated: nothing to do
+
+
+def _voice_failed(err) -> GptError:
+    LAST.update(error=f"tts stream: {type(err).__name__}: {str(err)[:120]}")
+    why = str(err)
+    if "401" in why:
+        why = "OpenAI refused the key (HTTP 401)"
+    elif "429" in why:
+        why = "OpenAI refused the voice (HTTP 429: rate limit or credits)"
+    return GptError(502, f"voice stream failed: {why}")
+
+
+def _tts_own(text: str, voice: str, sample_rate: int, started: float):
+    """The shared connection is busy: this line on a connection of its own, closed after it (never queued)."""
+    ws = None
+    try:
+        ws = _tts_connect(voice, sample_rate)
+        yield from _speak_on(ws, text, started, {"first": True})
+    except GptError:
+        raise
+    except GeneratorExit:
+        raise
+    except Exception as err:  # noqa: BLE001 — the caller falls back only when no sound came at all
+        raise _voice_failed(err) from err
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def tts_stream(text: str, *, voice: str | None = None, sample_rate: int = 24000):
     """Yield raw 16-bit mono PCM chunks as the voice speaks the text (Hindi and English on the same connection).
 
     Each line is its own out-of-band response (nothing accumulates on the connection). The connection is kept open
-    between sentences; a dead one is replaced once, silently. Raises GptError before the first chunk if the voice
-    cannot be reached, so the caller can fall back.
+    between sentences; a dead one is replaced once, silently. A line that finds the connection busy for more than
+    TTS_WAIT_SECONDS speaks on its own connection instead of waiting. Raises GptError before the first chunk if the
+    voice cannot be reached, so the caller can fall back.
     """
     global _tts_ws, _tts_key
     if not configured():
@@ -509,10 +575,14 @@ def tts_stream(text: str, *, voice: str | None = None, sample_rate: int = 24000)
     voice = voice_name(voice)
     key = (voice, sample_rate)
     started = time.monotonic()
-    with _tts_lock:
+    if not _tts_lock.acquire(timeout=TTS_WAIT_SECONDS):
+        log.warning("voice: the shared connection is busy after %.1f s; this line gets its own", TTS_WAIT_SECONDS)
+        yield from _tts_own(text, voice, sample_rate, started)
+        return
+    try:
         last_error = None
         for attempt in (1, 2):
-            first = True  # no sound yet: a connection that fails before the first chunk may be tried once more
+            state = {"first": True}  # no sound yet: a connection that fails before the first chunk may be tried once more
             try:
                 if _tts_ws is None or _tts_key != key:
                     if _tts_ws is not None:
@@ -522,31 +592,7 @@ def tts_stream(text: str, *, voice: str | None = None, sample_rate: int = 24000)
                             pass
                     _tts_ws = _tts_connect(voice, sample_rate)
                     _tts_key = key
-                ws = _tts_ws
-                ws.send(json.dumps({"type": "response.create", "response": {
-                    "conversation": "none", "output_modalities": ["audio"], "instructions": TTS_INSTRUCTIONS,
-                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": text[:4000]}]}]}}))
-                while True:
-                    msg = json.loads(ws.recv(timeout=20))
-                    kind = msg.get("type")
-                    if kind == "response.output_audio.delta":
-                        chunk = base64.b64decode(msg.get("delta") or "")
-                        if not chunk:
-                            continue
-                        if first:
-                            first = False
-                            LAST.update(at=time.strftime("%Y-%m-%dT%H:%M:%S"), latency_ms=int((time.monotonic() - started) * 1000),
-                                        model=settings.OPENAI_TTS_MODEL, error="")
-                        yield chunk
-                    elif kind == "response.done":
-                        response = msg.get("response") if isinstance(msg.get("response"), dict) else {}
-                        if first and response.get("status") in ("failed", "cancelled", "incomplete"):
-                            details = response.get("status_details") if isinstance(response.get("status_details"), dict) else {}
-                            raise GptError(502, f"voice response {response.get('status')}: {json.dumps(details, ensure_ascii=False)[:200]}")
-                        break
-                    elif kind == "error":
-                        raise GptError(502, str((msg.get("error") or {}).get("message") or msg)[:200])
-                    # response.created, output_item.added, the transcript deltas, rate_limits.updated: nothing to do
+                yield from _speak_on(_tts_ws, text, started, state)
                 return
             except GptError:
                 raise
@@ -566,15 +612,11 @@ def tts_stream(text: str, *, voice: str | None = None, sample_rate: int = 24000)
                 except Exception:  # noqa: BLE001
                     pass
                 _tts_ws = None
-                if attempt == 2 or not first:
+                if attempt == 2 or not state["first"]:
                     break
-        LAST.update(error=f"tts stream: {type(last_error).__name__}: {str(last_error)[:120]}")
-        why = str(last_error)
-        if "401" in why:
-            why = "OpenAI refused the key (HTTP 401)"
-        elif "429" in why:
-            why = "OpenAI refused the voice (HTTP 429: rate limit or credits)"
-        raise GptError(502, f"voice stream failed: {why}")
+        raise _voice_failed(last_error)
+    finally:
+        _tts_lock.release()
 
 
 def tts(text: str, *, voice: str | None = None, language: str = "hi", sample_rate: int = 24000, **_ignored) -> bytes:
