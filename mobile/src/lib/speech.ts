@@ -84,12 +84,22 @@ function finish(id: string, event: 'done' | 'error' | 'stopped' | 'timeout') {
 
 if (ttsAvailable) onTts((e) => finish(e.id, e.event));
 
+/** The longest a line may take before the voice is taken for hung. 13 Dec 2026, his "6 meetings" line: the old
+ *  5 s + 90 ms a letter ran out while the voice was still reading (a time such as "11:30" is said "साढ़े ग्यारह बजे",
+ *  far longer than its letters, and the voice may take a few seconds to start), the line counted as finished, the
+ *  mic opened and cut it after the fifth meeting. Now: 12 s to start, about 6 letters a second, and every number
+ *  counted as 8 letters more. A voice that really hangs is still given up on. */
+export function readingTimeMs(text: string): number {
+  const numbers = (text.match(/\d+/g) ?? []).length;
+  return 12000 + (text.length + numbers * 8) * 160;
+}
+
 function pump() {
   if (current || queue.length === 0) return;
   const item = queue.shift()!;
   const language = item.lang === 'hi' ? 'hi-IN' : accent;
   // If the engine never answers (lost connection, missing voice), give up after a generous reading time.
-  const watchdog = setTimeout(() => finish(item.id, 'timeout'), 5000 + item.text.length * 90);
+  const watchdog = setTimeout(() => finish(item.id, 'timeout'), readingTimeMs(item.text));
   current = { item, watchdog, startedAt: Date.now() };
   notify(true);
   if (ttsAvailable) {
