@@ -80,6 +80,11 @@ if grep -qE '^JARVIS_AI_PROVIDER=ollama' .env; then
   echo "==> Warming the local brain in the background (log: /tmp/jarvis-warm-brain.log)"
   # Its own session, every descriptor closed: the SSH session that ran this deploy must not wait on it.
   setsid -f .venv/bin/python manage.py warm_brain >/tmp/jarvis-warm-brain.log 2>&1 </dev/null || true
+else
+  # On Claude (13 Dec 2026): one throwaway reading, so the first sentence after a deploy is not the slow cold one.
+  # It does nothing when the brain is not Claude.
+  echo "==> Warming the reader in the background (log: /tmp/jarvis-warm-reader.log)"
+  setsid -f .venv/bin/python manage.py warm_reader >/tmp/jarvis-warm-reader.log 2>&1 </dev/null || true
 fi
 
 echo "==> JARVIS deployed at commit $(git -C "$APP_DIR" rev-parse --short HEAD)"

@@ -151,6 +151,23 @@ class ReaderTests(BaseCase):
         # A change among several parts: the full brain, nothing done.
         with _reads({"intent": "number", "who": "Aakash", "say": "", "also": [{"intent": "cancel", "target": "Sharma ji"}]}):
             self.assertIsNone(reader.read(self.md, "Aakash ka number batao aur Sharma ji wali cancel kar do"))
+
+    def test_two_questions_on_a_day_off_say_it_once_with_the_old_pending(self):
+        # 13 Dec 2026 (his Sunday off): "aaj mera kya kya kaam hai, kitni meeting hai…" said "आज छुट्टी है।" twice, and
+        # nothing of the work still pending.
+        from core.models import SharedTask  # noqa: PLC0415
+        today = tu.today_local()
+        PrivateTask.objects.filter(due_date=today).delete()
+        SharedTask.objects.filter(due_date=today).delete()
+        services.create_private_task(self.md, {"title": "Vendor list", "kind": Kind.TASK, "due_date": today - timedelta(days=2)})
+        real = services.get_prefs
+        with mock.patch.object(services, "get_prefs", side_effect=lambda u: {**real(u), "weeklyOff": [today.weekday()]}), \
+                _reads({"intent": "my_day", "day": "aaj", "say": "", "also": [{"intent": "my_count", "day": "aaj"}]}), \
+                mock.patch("core.act.run") as brain:
+            d = reader.read(self.md, "aaj mera kya kya kaam hai aur kitni meeting hai")
+        brain.assert_not_called()
+        self.assertEqual(d["reply_hi"].count("छुट्टी"), 1, d["reply_hi"])
+        self.assertIn("pending", d["reply_hi"])
         self.assertNotEqual(PrivateTask.objects.get(pk=self.sharma.pk).status, Status.CANCELLED)
 
     def test_two_meetings_at_once_are_said_and_haan_moves_one_by_code(self):
@@ -236,10 +253,12 @@ class ClaudeTests(SimpleTestCase):
         reply = mock.Mock(stop_reason="end_turn", content=[mock.Mock(type="text", text='{"intent": "my_next", "say": ""}')],
                           usage=mock.Mock(input_tokens=40, cache_read_input_tokens=1500, cache_creation_input_tokens=0, output_tokens=12))
         client = mock.Mock(**{"messages.create.return_value": reply})
+        client.with_options.return_value = client
         reader._CLAUDE_CLIENT.clear()  # noqa: SLF001
         with mock.patch("core.brains.client", return_value=client):
             self.assertTrue(reader.enabled())
             self.assertEqual(reader._ask("agli meeting kab h")["intent"], "my_next")  # noqa: SLF001
+        client.with_options.assert_called_with(timeout=reader.CLAUDE_TIMEOUT_SECONDS, max_retries=0)  # one try, a short wait
         kw = client.messages.create.call_args.kwargs
         self.assertEqual((kw["model"], kw["thinking"]), ("claude-sonnet-5-5", {"type": "between_tools"}))
         self.assertEqual(kw["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
@@ -254,6 +273,35 @@ class ClaudeTests(SimpleTestCase):
         with mock.patch("core.brains.client", return_value=client):
             self.assertIsNone(reader._ask("agli meeting kab h"))  # noqa: SLF001 — a refusal: the full brain reads it
         reader._CLAUDE_CLIENT.clear()  # noqa: SLF001
+
+    @override_settings(JARVIS_AI_PROVIDER="anthropic", JARVIS_READER=True)
+    def test_a_slow_claude_is_not_the_model_out_of_reach(self):
+        # 13 Dec 2026, live: the first sentences after the deploy took 12-26 s on Claude and got "मॉडल से जुड़ नहीं पा
+        # रहा". Slow = the full brain reads it, and the reader warms in the background; only no connection is "out of reach".
+        import anthropic  # noqa: PLC0415
+        import httpx  # noqa: PLC0415
+        request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        with mock.patch("core.reader._ask_claude", side_effect=anthropic.APITimeoutError(request=request)), \
+                mock.patch("core.reader.warm_in_background") as warming:
+            self.assertIsNone(reader._ask("hello kya haal hai"))  # noqa: SLF001
+        warming.assert_called_once()
+        with mock.patch("core.reader._ask_claude", side_effect=anthropic.APIConnectionError(request=request)), \
+                mock.patch("core.reader.warm_in_background") as warming:
+            self.assertEqual(reader._ask("hello kya haal hai"), reader._UNREACHABLE)  # noqa: SLF001
+        warming.assert_not_called()
+
+    @override_settings(JARVIS_AI_PROVIDER="anthropic", JARVIS_READER=True)
+    def test_the_warm_up_is_one_long_call_at_most_once_in_ten_minutes(self):
+        reader._WARM["at"] = None  # noqa: SLF001
+        with mock.patch("core.reader._ask_claude") as call:
+            self.assertIsNotNone(reader.warm())
+            self.assertIsNone(reader.warm())  # again at once: nothing
+        call.assert_called_once()
+        self.assertEqual(call.call_args.kwargs["timeout"], reader.WARM_TIMEOUT_SECONDS)
+        reader._WARM["at"] = None  # noqa: SLF001
+        with override_settings(JARVIS_AI_PROVIDER="ollama"), mock.patch("core.reader._ask_claude") as call:
+            self.assertIsNone(reader.warm())  # the Mac's model has its own warm-up
+        call.assert_not_called()
 
     @override_settings(JARVIS_AI_PROVIDER="openai", JARVIS_READER=True)
     def test_not_on_gpt(self):

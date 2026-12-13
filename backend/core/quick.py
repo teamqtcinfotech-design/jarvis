@@ -394,7 +394,11 @@ def _day_list(f, day_word: str, what: str) -> tuple[str, str]:
     elif kinds is None:
         items = [b for b in items if b["kind"] not in ("MEETING", "CALL")]
     if facts.get("off_day") and not items:
-        return (f"{en_day.capitalize()} is a day off.", f"{hi_day} छुट्टी है।")
+        en, hi = f"{en_day.capitalize()} is a day off.", f"{hi_day} छुट्टी है।"
+        if late:  # 13 Dec 2026: on his day off "mere kitne task hain" got only "आज छुट्टी है।"; the old pending still count
+            en += f" {late} older item{'s are' if late != 1 else ' is'} still pending."
+            hi += f" पहले के {late} अभी भी pending हैं।"
+        return en, hi
     if not items:
         en = f"No {noun_en}s {en_day}." if noun_en else f"Nothing {en_day}."
         hi = f"{hi_day} कोई {noun_hi} नहीं है।" if noun_hi else f"{hi_day} कुछ नहीं है।"

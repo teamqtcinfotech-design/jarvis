@@ -22,6 +22,7 @@ one the sentence says, a change needs its verb and never a "mat" / "nahi". On wi
 import json
 import logging
 import re
+import threading
 from time import monotonic
 
 import anthropic
@@ -32,6 +33,14 @@ from . import evidence, hinglish, ollama
 log = logging.getLogger("jarvis.reader")
 
 TIMEOUT_SECONDS = 15  # the Mac answers in 1-3 s; a longer wait is a model out of reach
+# Claude (13 Dec 2026, live: the first sentences after a deploy took 12-26 s, then 1.3-2 s). A new reading form is
+# prepared by Claude on its first use, and the hour's prompt is written cold; a slow reading is NOT a model out of reach.
+# A sentence waits at most this long, once, and then the full brain reads it; the slow first reading is finished in the
+# background (warm()) so the next sentence is quick. deploy.sh warms it right after every deploy (manage.py warm_reader).
+CLAUDE_TIMEOUT_SECONDS = 8
+WARM_TIMEOUT_SECONDS = 90
+_WARM_EVERY_SECONDS = 600
+_WARM: dict = {"lock": threading.Lock(), "at": None}
 _UNREACHABLE = "unreachable"
 MAX_TOKENS = 160
 
@@ -361,6 +370,8 @@ def _several(user, said: str, include_private: bool, intent: str, slots: dict, a
                     log.info("reader: no exact answer for the part %s — the full brain reads it", part_intent)
                     return None
                 en, hi = got[0], got[1]
+            if (hi or en) in lines_hi or (en or hi) in lines_en:
+                continue  # 13 Dec 2026: "aaj kya kaam hai, kitni meetings hain" on a day off said "आज छुट्टी है।" twice
             lines_en.append(en or hi)
             lines_hi.append(hi or en)
     finally:
@@ -377,15 +388,17 @@ _CLAUDE_CLIENT: dict = {}
 LAST: dict = {}  # the last call's tokens, for the log: prompt (all read), cached (of those), out
 
 
-def _ask_claude(text: str, user=None):
+def _ask_claude(text: str, user=None, timeout: float = CLAUDE_TIMEOUT_SECONDS):
     """The reader's one call on Claude: the prompt cached for an hour, the reading constrained to the schema, low
-    effort, and no thinking on Sonnet 5.5 (a reading needs none; it is the time and the cost of the call)."""
+    effort, and no thinking on Sonnet 5.5 (a reading needs none; it is the time and the cost of the call). One try:
+    a slow reading is handed to the full brain, never waited on twice."""
     from . import ai_usage, brains  # noqa: PLC0415
     from .models import AiUsage  # noqa: PLC0415
     model = settings.JARVIS_READER_MODEL
     client = _CLAUDE_CLIENT.get("client")
     if client is None:
         client = _CLAUDE_CLIENT["client"] = brains.client(TIMEOUT_SECONDS)
+    client = client.with_options(timeout=timeout, max_retries=0)
     extra = {"thinking": {"type": "between_tools"}} if model == "claude-sonnet-5-5" else {}
     response = client.messages.create(
         model=model, max_tokens=MAX_TOKENS + 400,
@@ -401,6 +414,42 @@ def _ask_claude(text: str, user=None):
     except Exception:  # noqa: BLE001 — the count is extra; the reading is the point
         log.debug("reader usage not recorded", exc_info=True)
     return response
+
+
+def warm() -> float | None:
+    """One throwaway reading on Claude with a long wait, so the reading form is prepared and the hour's prompt is
+    written before he speaks: after a deploy (manage.py warm_reader) and after a sentence whose reading was slow. At
+    most one at a time and one in _WARM_EVERY_SECONDS. The seconds it took; None when nothing was done."""
+    if not enabled() or _brain_is_local():
+        return None
+    if not _WARM["lock"].acquire(blocking=False):
+        return None
+    try:
+        now = monotonic()
+        if _WARM["at"] is not None and now - _WARM["at"] < _WARM_EVERY_SECONDS:
+            return None
+        _WARM["at"] = now
+        started = monotonic()
+        _ask_claude("Said: hello", None, timeout=WARM_TIMEOUT_SECONDS)
+        secs = monotonic() - started
+        log.info("reader: warmed on Claude in %.1f s", secs)
+        return secs
+    finally:
+        _WARM["lock"].release()
+
+
+def warm_in_background() -> None:
+    def run():
+        try:
+            warm()
+        except Exception as err:  # noqa: BLE001 — a warm-up that fails changes nothing; the next sentence tries again
+            log.warning("reader: the warm-up failed (%s)", type(err).__name__)
+    threading.Thread(target=run, name="reader-warm", daemon=True).start()
+
+
+def _brain_is_local() -> bool:
+    from . import brains  # noqa: PLC0415
+    return brains.local()
 
 
 # ------------------------------------------------------------------------------------------------- the model's call
@@ -419,7 +468,17 @@ def _ask(said: str, user=None, before: str = "") -> dict | None:
             LAST.update({k: ollama.LAST.get(k) for k in ("prompt_tokens", "cached_tokens", "output_tokens")})
         else:
             response = _ask_claude(text, user)
-    except (anthropic.APITimeoutError, anthropic.APIConnectionError) as err:
+    except anthropic.APITimeoutError:
+        if brains.local():
+            log.warning("reader: the model could not be reached (APITimeoutError): the honest line, no wait on the full brain")
+            return _UNREACHABLE
+        # Claude answered nothing in time: slow (a cold start), not gone. The full brain reads this sentence; the
+        # reading is finished in the background so the next one is quick.
+        log.warning("reader: Claude took over %s s (a cold start?): the full brain reads it; warming in the background",
+                    CLAUDE_TIMEOUT_SECONDS)
+        warm_in_background()
+        return None
+    except anthropic.APIConnectionError as err:
         log.warning("reader: the model could not be reached (%s): the honest line, no wait on the full brain", type(err).__name__)
         return _UNREACHABLE
     except Exception as err:  # noqa: BLE001 — the reader is a shortcut; the full brain is the road
