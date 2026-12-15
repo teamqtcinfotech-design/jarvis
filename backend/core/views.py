@@ -7,7 +7,7 @@ from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.http import Http404, HttpResponse, StreamingHttpResponse
 from rest_framework import status
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView, exception_handler as drf_exception_handler
@@ -688,6 +688,11 @@ class MePrefsView(APIView):
         patch = request.data if isinstance(request.data, dict) else {}
         return Response(services.set_prefs(request.user, patch))
 
+    def post(self, request):
+        # The same as PATCH, for the phone's background part (Android's HttpURLConnection cannot send PATCH): the
+        # floating button's silent switch ({"alertsSilent": "on" / "off"}, 15 Dec 2026).
+        return self.patch(request)
+
 
 class DiagnosticsView(APIView):
     """The phone sends what went wrong on it (short lines, never task titles); the same person can read them back.
@@ -1267,15 +1272,27 @@ class SectionView(APIView):
     """One section: rename, merge into another, switch off (work sections: the MD; personal: its owner)."""
     permission_classes = [IsMDOrPA]
 
+    @staticmethod
+    def _section(user, section_id):
+        """The section, unless it is somebody else's personal one: that one does not exist for this caller (15 Dec
+        2026: an empty change sent back the MD's personal section names to anyone who asked by number)."""
+        from .models import Section
+        section = Section.objects.filter(id=section_id).first()
+        if section is None or (section.kind == Section.Kind.PERSONAL and section.owner_id != user.id):
+            raise NotFound()
+        return section
+
     def patch(self, request, section_id):
         from . import sections
-        from .models import Section
-        section = Section.objects.get(id=section_id)
+        section = self._section(request.user, section_id)
         data = request.data if isinstance(request.data, dict) else {}
         if data.get("name"):
             sections.rename_section(request.user, section, str(data["name"]))
         if data.get("merge_into"):
-            dst = Section.objects.get(id=int(data["merge_into"]))
+            try:
+                dst = self._section(request.user, int(data["merge_into"]))
+            except (TypeError, ValueError):
+                raise NotFound() from None
             sections.merge_sections(request.user, section, dst)
         if data.get("active") is False and section.active:
             sections.delete_section(request.user, section)
@@ -1283,8 +1300,7 @@ class SectionView(APIView):
 
     def delete(self, request, section_id):
         from . import sections
-        from .models import Section
-        section = Section.objects.get(id=section_id)
+        section = self._section(request.user, section_id)
         sections.delete_section(request.user, section)
         return Response({"deleted": section.id})
 

@@ -191,6 +191,13 @@ class FilingTests(SectionsBase):
         names = [s["name"] for s in self.clients["kiran"].get("/api/v1/sections/").json()["results"]]
         self.assertIn("Ghar", names)
         self.assertNotIn("Ghar", [s["name"] for s in self.md_client.get("/api/v1/sections/").json()["results"]])  # hers alone
+        # Nor by its number (15 Dec 2026: an empty change sent back anyone's personal section name).
+        for other in (self.md_client, self.clients["seema"]):
+            r = other.patch(f"/api/v1/sections/{mine['id']}/", {}, format="json")
+            self.assertEqual(r.status_code, 404)
+            self.assertNotIn("Ghar", r.content.decode())
+            self.assertEqual(other.delete(f"/api/v1/sections/{mine['id']}/").status_code, 404)
+        self.assertEqual(self.clients["kiran"].patch(f"/api/v1/sections/{mine['id']}/", {}, format="json").json()["name"], "Ghar")
         # Merge and delete: the MD, with the tasks following.
         gst = organise.apply(self.md, {"what": "section", "do": "create", "name": "GST"})
         gst_id = Section.objects.get(name="GST").id

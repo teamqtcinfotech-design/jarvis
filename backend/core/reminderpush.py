@@ -22,9 +22,14 @@ LOOK_BACK = timedelta(seconds=45)   # a cycle that ran late still pushes what ca
 STATE: dict = {"checked_at": None, "pushed": []}  # keys pushed this process lifetime (bounded), so nothing goes twice
 
 
-def payload_for(item: dict) -> dict[str, str]:
-    """Everything the phone needs to show and speak the reminder without another round trip (FCM allows 4 KB)."""
+def payload_for(item: dict, silence: dict | None = None) -> dict[str, str]:
+    """Everything the phone needs to show and speak the reminder without another round trip (FCM allows 4 KB).
+    `silence`: the reader's silence_now (a meeting, quiet hours, or he made JARVIS silent): shown, never spoken."""
+    silence = silence or {}
     return {
+        "silent": "1" if silence.get("silent") else "",
+        # He made JARVIS silent (15 Dec 2026): also no sound and no pop-up, only a quiet line in the tray.
+        "hush": "1" if silence.get("why") == "muted" else "",
         "type": "reminder",
         "key": item["key"],
         "title": item["title"][:200],
@@ -49,7 +54,8 @@ def run(now: datetime | None = None) -> int:
     n = 0
     for user in User.objects.filter(is_active=True):  # everyone on the team
         try:
-            items = reminders_for(user, hours=1)["reminders"]
+            listing = reminders_for(user, hours=1)
+            items, silence = listing["reminders"], listing.get("silence") or {}
         except Exception:  # noqa: BLE001 — one person's list must not stop the other's
             log.exception("reminder list failed for %s", user.username)
             continue
@@ -60,7 +66,7 @@ def run(now: datetime | None = None) -> int:
             if not (since <= fire <= now):
                 continue
             try:
-                result = push.send_to_user(user, payload_for(item), urgent=item.get("priority") == "URGENT")
+                result = push.send_to_user(user, payload_for(item, silence), urgent=item.get("priority") == "URGENT")
             except Exception:  # noqa: BLE001
                 log.exception("reminder push failed")
                 continue

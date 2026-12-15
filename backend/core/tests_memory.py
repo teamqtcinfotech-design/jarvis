@@ -493,6 +493,87 @@ class SilenceNowTests(BaseCase):
         self.assertEqual(payload_for(alert)["silent"], "")
 
 
+class AlertsSilentTests(BaseCase):
+    """His ask, 15 Dec 2026: "notification band karo" / the floating button's bell: silent until turned back on, or for
+    a length, or a window; nothing spoken, no sound, urgent too; no suggestions; updates when asked."""
+
+    def setUp(self):
+        super().setUp()
+        services.set_prefs(self.md, {"meetingMode": False, "quietHoursEnabled": False})
+
+    def test_the_words_become_a_silence(self):
+        now = tu.combine_local(tu.today_local(), time(11, 40))
+        parse = services.parse_alerts_silent
+        self.assertEqual(parse("on", now), ("", "always"))
+        self.assertEqual(parse("band", now), ("", "always"))
+        self.assertEqual(parse("", now), ("", "always"))
+        self.assertEqual(parse("off", now), ("", ""))
+        self.assertEqual(parse("chalu", now), ("", ""))
+        self.assertEqual(parse("60", now), ("", (now + timedelta(minutes=60)).isoformat()))
+        self.assertEqual(parse("2 hours", now), ("", (now + timedelta(hours=2)).isoformat()))
+        self.assertEqual(parse("until 5", now)[1], tu.combine_local(tu.today_local(), time(17, 0)).isoformat())  # 5 at 11 AM: 5 PM
+        self.assertEqual(parse("17:30", now)[1], tu.combine_local(tu.today_local(), time(17, 30)).isoformat())
+        frm, until = parse("tomorrow 2-4", now)
+        tomorrow = tu.today_local() + timedelta(days=1)
+        self.assertEqual((frm, until), (tu.combine_local(tomorrow, time(14, 0)).isoformat(), tu.combine_local(tomorrow, time(16, 0)).isoformat()))
+        frm, until = parse("11:00-13:00", now)  # already running: from now
+        self.assertEqual((frm, until), ("", tu.combine_local(tu.today_local(), time(13, 0)).isoformat()))
+        with self.assertRaises(services.ServiceError):
+            parse("kuch bhi", now)
+
+    def test_silent_covers_its_window_only(self):
+        now = timezone.now()
+        self.assertFalse(services.alerts_silent({}, now))
+        self.assertTrue(services.alerts_silent({"alertsSilentUntil": "always"}, now))
+        later = {"alertsSilentFrom": (now + timedelta(hours=1)).isoformat(), "alertsSilentUntil": (now + timedelta(hours=2)).isoformat()}
+        self.assertFalse(services.alerts_silent(later, now))
+        self.assertTrue(services.alerts_silent(later, now + timedelta(minutes=90)))
+        self.assertFalse(services.alerts_silent(later, now + timedelta(hours=3)))
+
+    def test_on_by_voice_shorthand_quiets_pushes_and_suggestions_and_off_brings_them_back(self):
+        from core import suggest
+        services.set_prefs(self.md, {"alertsSilent": "on"})
+        self.assertEqual(services.silence_now(self.md)["why"], "muted")
+        alert = Alert.objects.create(recipient=self.md, kind=Alert.Kind.INFO, title="A note", body="b", spoken_text="Sir, a note.",
+                                     priority="URGENT")
+        data = payload_for(alert)
+        self.assertEqual((data["silent"], data["hush"]), ("1", "1"))  # urgent too (his choice)
+        from core.reminderpush import payload_for as reminder_payload
+        item = {"key": "k", "title": "t", "fire_at": timezone.now().isoformat()}
+        self.assertEqual(reminder_payload(item, services.silence_now(self.md))["hush"], "1")
+        self.assertTrue(suggest.silenced(self.md))
+        services.set_prefs(self.md, {"alertsSilent": "off"})
+        self.assertFalse(services.silence_now(self.md)["silent"])
+        self.assertEqual(payload_for(alert)["hush"], "")
+        self.assertFalse(suggest.silenced(self.md))
+
+    def test_the_phone_button_posts_the_same_switch(self):
+        r = self.md_client.post("/api/v1/me/prefs/", {"alertsSilent": "on"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(r.json()["alertsSilentUntil"], "always")
+        r = self.md_client.post("/api/v1/me/prefs/", {"alertsSilent": "off"}, format="json")
+        self.assertEqual(r.json()["alertsSilentUntil"], "")
+
+    def test_said_to_the_closed_app_strip_it_is_set_and_said_back(self):
+        cmd = _cmd(intent="set_setting", setting_key="alertsSilent", setting_value="on")
+        with mock.patch("core.ai_brain.interpret", return_value=cmd):
+            r = conversation.turn(self.md, "notification band karo")
+        self.assertEqual(r["action"], "setting_applied", r)
+        self.assertIn("until you turn it back on", r["show"])
+        self.assertTrue(services.alerts_silent(services.get_prefs(self.md)))
+        with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="set_setting", setting_key="alertsSilent", setting_value="off")):
+            r = conversation.turn(self.md, "notification chalu karo")
+        self.assertIn("speak again", r["show"])
+        self.assertFalse(services.alerts_silent(services.get_prefs(self.md)))
+
+    def test_the_line_said_when_set(self):
+        en, hi = services.describe_alerts_silent("", "always")
+        self.assertIn("until you turn it back on", en)
+        self.assertIn("अपडेट चाहिए तो पूछ लीजिए", hi)
+        en, _hi = services.describe_alerts_silent("", "")
+        self.assertIn("speak again", en)
+
+
 class ClosedAppOfferTests(BaseCase):
     def offer(self, items):
         # Through the endpoint the phone uses, so the request validator is part of the test (27 Nov 2026: it refused
@@ -502,7 +583,8 @@ class ClosedAppOfferTests(BaseCase):
         self.assertEqual(r.status_code, 200, r.content)
         return r.json()
 
-    def test_yes_reads_the_first_with_its_question_and_counts_the_rest(self):
+    def test_yes_reads_them_all_at_once_and_asks_the_one_question_last(self):
+        # His word, 15 Dec 2026: "give all at once, don't give in sequence" (it used to read one, then "one more?").
         when = tu.now_local() + timedelta(minutes=20)
         task = services.create_private_task(self.md, {"title": "Call the bank", "kind": Kind.CALL, "due_date": when.date(),
                                                       "due_time": when.time().replace(second=0, microsecond=0)})
@@ -515,17 +597,13 @@ class ClosedAppOfferTests(BaseCase):
             r = conversation.turn(self.md, "haan")
         self.assertEqual(r["action"], "asking")
         self.assertTrue(r["show"].startswith(due["spoken"]), r)
-        self.assertIn(due["question"]["en"], r["show"])
-        self.assertNotIn("Pay the vendor", r["show"])  # one at a time
+        self.assertIn(" Pay the vendor. ", r["show"])  # read with the first, the name said once
+        self.assertTrue(r["show"].endswith(due["question"]["en"]), r)
         with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="confirm_pending")):
             r = conversation.turn(self.md, "ho gaya")
         self.assertIn("Marked as done", r["show"])
         self.assertEqual(PrivateTask.objects.get(id=task.id).status, "COMPLETED")
-        self.assertTrue(r["show"].endswith("Sir, one more. Shall I tell you?"), r)  # the next is counted, not read
-        with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="confirm_pending")):
-            r = conversation.turn(self.md, "haan")
-        self.assertEqual(r["show"], "Sir, pay the vendor.")
-        self.assertEqual(r["action"], "read_missed")
+        self.assertNotIn("more", r["show"])  # nothing left to count
 
     def test_batao_and_nahi_to_the_count_are_taken_without_the_model(self):
         # 27 Nov 2026: "batao batao" was read by the model as "tell me something"; a plain yes or no never reaches it now.
@@ -546,7 +624,7 @@ class ClosedAppOfferTests(BaseCase):
         self.assertEqual(r["action"], "snoozed")
         self.assertTrue(ReminderSnooze.objects.filter(user=self.md, key="k1").exists())
 
-    def test_a_no_to_one_read_item_keeps_the_rest_and_a_first_without_a_question_counts_the_next(self):
+    def test_three_are_read_in_one_breath_and_a_no_to_the_one_question_ends_it(self):
         when = tu.now_local() + timedelta(minutes=20)
         services.create_private_task(self.md, {"title": "Call the bank", "kind": Kind.CALL, "due_date": when.date(),
                                                "due_time": when.time().replace(second=0, microsecond=0)})
@@ -555,22 +633,26 @@ class ClosedAppOfferTests(BaseCase):
                  {"kind": "reminder", "key": due["key"], "title": "Call the bank", "spoken": due["spoken"], "question": due["question"]},
                  {"kind": "reminder", "key": "k2", "title": "Pay the vendor", "spoken": "Sir, pay the vendor.", "question": None}]
         self.offer(items)
-        # The first has no question of its own: it is read and the next is counted in the same breath.
         with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="confirm_pending")):
             r = conversation.turn(self.md, "haan")
-        self.assertEqual(r["show"], "Sir, Nikki sent a note. Sir, 2 more. Shall I tell you?")
+        self.assertTrue(r["show"].startswith("Sir, Nikki sent a note. "), r)
+        self.assertIn(" Pay the vendor. ", r["show"])
+        self.assertNotIn("more. Shall I tell you?", r["show"])  # never "one more?" after each
+        self.assertTrue(r["show"].endswith(due["question"]["en"]), r)  # the one question, at the end
         self.assertEqual(r["action"], "asking")
-        with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="confirm_pending")):
-            r = conversation.turn(self.md, "haan")
-        self.assertTrue(r["show"].startswith(due["spoken"]))
-        # "Nahi" to the bank call's own question leaves that one, and the last is still counted, not lost.
+        # "Nahi" to the bank call's own question leaves that one; nothing else waits.
         with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="cancel_pending")):
             r = conversation.turn(self.md, "nahi")
         self.assertTrue(r["show"].startswith("Okay, leaving it."), r)
-        self.assertTrue(r["show"].endswith("Sir, one more. Shall I tell you?"), r)
+        self.assertNotIn("more", r["show"])
+
+    def test_with_no_questions_all_are_read_and_nothing_is_asked(self):
+        items = [{"kind": "reminder", "key": "k1", "title": "Call the bank", "spoken": "Sir, call the bank.", "question": None},
+                 {"kind": "reminder", "key": "k2", "title": "Pay the vendor", "spoken": "Sir, pay the vendor.", "question": None}]
+        self.offer(items)
         with mock.patch("core.ai_brain.interpret", return_value=_cmd(intent="confirm_pending")):
             r = conversation.turn(self.md, "haan")
-        self.assertEqual(r["show"], "Sir, pay the vendor.")
+        self.assertEqual((r["show"], r["action"]), ("Sir, call the bank. Pay the vendor.", "read_missed"))
 
     def test_no_brings_them_back_at_the_usual_later_time(self):
         alert = Alert.objects.create(recipient=self.md, kind=Alert.Kind.INFO, title="A note", body="b", spoken_text="Sir, a note.")

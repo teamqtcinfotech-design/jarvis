@@ -2990,6 +2990,14 @@ def ai_context(user: User, include_private: bool = True) -> dict:
     ctx["settings"]["routineAdd"] = {"now": "", "allowed": "Label HH:MM-HH:MM [daily | weekdays | mon,wed | mon-sat]",
                                      "means": "add a fixed block to the routine (gym, lunch, market) that JARVIS keeps free"}
     ctx["settings"]["routineRemove"] = {"now": "", "allowed": "the block's label", "means": "remove a fixed block from the routine"}
+    silent_until = str(current.get("alertsSilentUntil") or "")
+    ctx["settings"]["alertsSilent"] = {
+        "now": ("on until turned back on" if silent_until == "always" else f"on until {silent_until}") if alerts_silent(current) else "off",
+        "allowed": "on (until turned back on) | off | minutes as a number (60) | until HH:MM | HH:MM-HH:MM, with 'tomorrow' for tomorrow",
+        "means": "JARVIS silent: reminders, notifications, alerts and suggestions are not spoken and make no sound, kept "
+                 "quietly in the tray until asked for ('notification band karo', 'reminders band karo', 'silent kar do', "
+                 "'1 ghante ke liye chup', 'kal 2 se 4 notification band rakhna' = on / a length / a window; "
+                 "'notification chalu karo', 'silent hatao' = off)"}
     # The routine in plain words, so "office kab tak hai" / "Sunday off hai?" can be answered.
     from . import scheduling  # local import: scheduling reads prefs from here
     ctx["routine"] = scheduling.routine_summary(current)
@@ -3128,6 +3136,12 @@ PREF_SCHEMA = {
     "walkieEnabled": {"type": "bool", "default": True, "say": "walkie-talkie"},
     "walkieQuietUntil": {"type": "text", "default": "", "say": "walkie-talkie quiet until", "hidden": True},
     "walkieAnyoneStarts": {"type": "bool", "default": True, "say": "anyone may start a walkie-talkie talk (off = only the MD)", "md_only": True},
+    # Silent (his ask, 15 Dec 2026: "notification band karo", the floating button's bell): reminders, alerts and
+    # suggestions are not spoken, make no sound and open no strip, urgent ones too; they wait quietly in the tray and
+    # are told when he asks ("kya update hai"). Set by voice or the button through "alertsSilent" (see
+    # expand_pref_patch). Until "always" = until he turns it back on; From = a silence planned for later.
+    "alertsSilentFrom": {"type": "text", "default": "", "say": "silent from", "hidden": True},
+    "alertsSilentUntil": {"type": "text", "default": "", "say": "silent until", "hidden": True},
 }
 _TRUE_WORDS = {"on", "true", "yes", "1", "haan", "han", "ha", "enable", "enabled", "chalu", "chaalu", "start"}
 _FALSE_WORDS = {"off", "false", "no", "0", "nahi", "nahin", "disable", "disabled", "band", "stop"}
@@ -3424,6 +3438,9 @@ def expand_pref_patch(patch: dict, current: dict | None = None) -> dict:
     routineAdd 'Gym 07:00-08:00 daily' / routineRemove 'gym' -> the full routineBlocks list (needs ``current``).
     """
     patch = dict(patch)
+    if "alertsSilent" in patch:
+        frm, until = parse_alerts_silent(patch.pop("alertsSilent"))
+        patch.update({"alertsSilentFrom": frm, "alertsSilentUntil": until})
     if "walkieQuiet" in patch:
         # "walkie quiet for 30 minutes" -> quiet until then; "off" / 0 -> quiet over.
         raw = str(patch.pop("walkieQuiet")).strip().lower()
@@ -3485,6 +3502,9 @@ def silence_now(user: User, prefs: dict | None = None, now: datetime | None = No
     Returns {"silent": bool, "why": "meeting" | "quiet_hours" | ""}."""
     prefs = prefs if prefs is not None else get_prefs(user)
     now = now or timezone.now()
+    if alerts_silent(prefs, now):
+        # He made JARVIS silent ("notification band karo", the floating button): urgent ones too (his choice).
+        return {"silent": True, "why": "muted", "until": str(prefs.get("alertsSilentUntil") or "")}
     if prefs.get("meetingMode"):
         return {"silent": True, "why": "meeting"}
     override = meeting_override_until(prefs)
@@ -3495,6 +3515,114 @@ def silence_now(user: User, prefs: dict | None = None, now: datetime | None = No
     if quiet_until(prefs, now) is not None:
         return {"silent": True, "why": "quiet_hours"}
     return {"silent": False, "why": ""}
+
+
+_SILENT_ON = {"on", "yes", "true", "mute", "muted", "silent", "silence", "band", "bandh", "always", "forever", "haan", "quiet", "chup"}
+_SILENT_OFF = {"off", "no", "false", "unmute", "chalu", "chaalu", "resume", "normal", "khatam", "hatao", "over", "nahi", "end"}
+_SILENT_MINUTES = re.compile(r"(\d{1,4})\s*(?:min|mins|minute|minutes|मिनट)\b", re.IGNORECASE)
+_SILENT_HOURS = re.compile(r"(\d{1,2})\s*(?:hr|hrs|hour|hours|ghanta|ghante|ghanton|घंटा|घंटे|घंटों)\b", re.IGNORECASE)
+
+
+def _iso_or_none(raw) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(raw)) if raw else None
+    except ValueError:
+        return None
+
+
+def alerts_silent(prefs: dict, now: datetime | None = None) -> bool:
+    """He made JARVIS silent and that silence covers this moment (see alertsSilentFrom / alertsSilentUntil)."""
+    until = str((prefs or {}).get("alertsSilentUntil") or "")
+    if not until:
+        return False
+    now = now or timezone.now()
+    start = _iso_or_none(prefs.get("alertsSilentFrom"))
+    if start and now < start:
+        return False
+    if until == "always":
+        return True
+    end = _iso_or_none(until)
+    return bool(end and now < end)
+
+
+def parse_alerts_silent(raw, now: datetime | None = None) -> tuple[str, str]:
+    """What "alertsSilent" was set to (by voice through the brain, or by the floating button) -> (from, until) as kept:
+      on / mute / band / ""           -> ("", "always"): until he turns it back on (his choice, 15 Dec 2026)
+      off / chalu / unmute            -> ("", ""): voice and sound back
+      a length: 60 / "2 hours"         -> from now for that long
+      one time: "until 17:00", "5 tak" -> from now until the next such time ("5" at 11 AM is 5 PM)
+      two times: "14:00-16:00", "kal 2 se 4" -> that window (tomorrow when said, or when it is over for today;
+                                            a bare 1 to 7 is afternoon)."""
+    now = now or timezone.now()
+    s = str(raw if raw is not None else "").strip().lower()
+    if not re.search(r"\d", s):
+        words = set(re.findall(r"[a-zऀ-ॿ]+", s))
+        if words & _SILENT_OFF:
+            return "", ""
+        if not words or words & _SILENT_ON:
+            return "", "always"
+        raise ServiceError("invalid", "Say on or off for silent, or for how long.", 422)
+    minutes = 0
+    if m := _SILENT_HOURS.search(s):
+        minutes = int(m.group(1)) * 60
+    if m := _SILENT_MINUTES.search(s):
+        minutes += int(m.group(1))
+    if not minutes and re.fullmatch(r"\d{1,4}", s):
+        minutes = int(s)
+    if minutes:
+        return "", (now + timedelta(minutes=max(1, min(minutes, 7 * 24 * 60)))).isoformat()
+    local = tu.to_local(now)
+    day = local.date() + timedelta(days=1 if re.search(r"\b(kal|tomorrow)\b|कल", s) else 0)
+    times = []
+    for t in _TIME_TOKEN.finditer(s):
+        hhmm = _parse_time_text(t.group(0))
+        times.append((int(hhmm[:2]), int(hhmm[3:]), (t.group(3) or "").lower().replace(".", "") in ("am", "pm")))
+    if not times:
+        raise ServiceError("invalid", "Say for how long, or until what time, to keep silent.", 422)
+
+    def at(d, h, mi):
+        return datetime.combine(d, time(h % 24, mi), tzinfo=tu.IST) + timedelta(days=h // 24)
+
+    if len(times) == 1:
+        h, mi, said = times[0]
+        options = [h] + ([h + 12] if not said and h < 12 else [])
+        ahead = sorted(x for d in (day, day + timedelta(days=1)) for hh in options for x in [at(d, hh, mi)] if x > now)
+        return "", ahead[0].isoformat()
+    (sh, sm, s_said), (eh, em, e_said) = times[0], times[1]
+    if not s_said and 1 <= sh <= 7:
+        sh += 12
+    if not e_said and (1 <= eh <= 7 or (eh, em) <= (sh, sm)) and eh < 12:
+        eh += 12
+    start, end = at(day, sh, sm), at(day, eh, em)
+    if end <= start:
+        end += timedelta(days=1)
+    if end <= now:  # that time today is over: tomorrow's
+        start, end = start + timedelta(days=1), end + timedelta(days=1)
+    return ("" if start <= now else start.isoformat()), end.isoformat()
+
+
+def describe_alerts_silent(frm: str, until: str, now: datetime | None = None) -> tuple[str, str]:
+    """The line JARVIS says when silent is set or ended (English, Hindi)."""
+    if not until:
+        return ("Okay, reminders and notifications will speak again.", "ठीक है, अब रिमाइंडर और नोटिफ़िकेशन फिर से बोलूँगा।")
+    tail_en = "Ask for updates any time."
+    tail_hi = "अपडेट चाहिए तो पूछ लीजिए।"
+    if until == "always":
+        return (f"Okay, silent: no reminder or notification will speak or ring until you turn it back on. {tail_en}",
+                f"ठीक है, साइलेंट कर दिया: जब तक आप चालू न कहें, कोई रिमाइंडर या नोटिफ़िकेशन न बोलेगा, न बजेगा। {tail_hi}")
+    now = now or timezone.now()
+    today = tu.to_local(now).date()
+
+    def when(raw):
+        d = tu.to_local(datetime.fromisoformat(raw))
+        tomorrow = d.date() > today
+        return (("tomorrow " if tomorrow else "") + tu.fmt_time(d)), (("कल " if tomorrow else "") + tu.fmt_time_hi(d))
+
+    end_en, end_hi = when(until)
+    if frm:
+        start_en, start_hi = when(frm)
+        return (f"Okay, silent from {start_en} to {end_en}. {tail_en}", f"ठीक है, {start_hi} से {end_hi} तक साइलेंट रहेगा। {tail_hi}")
+    return (f"Okay, silent until {end_en}. {tail_en}", f"ठीक है, {end_hi} तक साइलेंट रहेगा। {tail_hi}")
 
 
 def set_pref_quiet(user: User, key: str, value) -> None:

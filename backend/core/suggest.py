@@ -242,8 +242,19 @@ def _nos_key(user) -> str:
 
 
 def quiet(user) -> bool:
-    """Two noes in a row a moment ago: no offers for a while."""
-    return cache.get(_quiet_key(user)) is not None
+    """Two noes in a row a moment ago, or he made JARVIS silent: no offers for a while."""
+    return cache.get(_quiet_key(user)) is not None or silenced(user)
+
+
+def silenced(user) -> bool:
+    """He made JARVIS silent ("notification band karo", the floating button; 15 Dec 2026): no suggestions at all, not
+    even the free-time line after a day's list."""
+    from . import services  # noqa: PLC0415
+
+    try:
+        return user is not None and services.alerts_silent(services.get_prefs(user))
+    except Exception:  # noqa: BLE001 — the suggestion question must never break an answer
+        return False
 
 
 def _mine(f, item: dict) -> bool:
@@ -319,7 +330,7 @@ def for_day(f, day: date, facts: dict, offers: bool = False) -> Tip | None:
     None. With `offers`, the lines end in one question a yes carries out (the work that fits, put in the free time;
     else a reminder to the team member whose work is late), the question last so "haan" next answers it. Nothing is
     remembered here: the caller calls remember() and keep_offer() once the lines are actually said."""
-    if day < f.today:
+    if day < f.today or silenced(f.user):
         return None
     free = _free_line(f, day, facts)
     named = {str(free[2]["id"])} if free and free[2] else set()
@@ -530,7 +541,7 @@ def after(user, draft: dict, include_private: bool, since) -> dict:
 
 
 def _after(user, draft: dict, include_private: bool, since) -> dict:
-    if not enabled() or not isinstance(draft, dict) or draft.get("silent") or draft.get("duplicate"):
+    if not enabled() or not isinstance(draft, dict) or draft.get("silent") or draft.get("duplicate") or silenced(user):
         return draft
     line = " ".join(str(draft.get("speak_text") or "").split())
     if not line:

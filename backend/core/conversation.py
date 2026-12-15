@@ -238,7 +238,7 @@ def turn(user: User, text: str, *, event: str = "", locked: bool = False, privat
         items = list(offer.get("items") or [])
         chosen = [i for k in keys for i in items if (i.get("key") or ("alert:" + str(i.get("id") or ""))) == k]
         rest = [i for i in items if i not in chosen]
-        resp = _read_offered(state, {**offer, "items": chosen + rest}, said_in, address, address_hi)
+        resp = _read_offered(state, {**offer, "items": chosen + rest}, said_in, address, address_hi, upto=len(chosen) or None)
     elif action == "confirm_pending":
         if asked:
             state["asked"] = None
@@ -347,20 +347,35 @@ def _more_line(n: int, address: str, address_hi: str) -> tuple[str, str]:
     return en, hi
 
 
-def _read_offered(state: dict, offer: dict, lang: str, address: str, address_hi: str) -> dict:
-    """"Haan" to the count: the first offered item is read with its question (and becomes the thing asked about);
-    the rest wait for the next count. One with no question of its own is followed by that count straight away."""
+def _drop_address(line: str, address: str, address_hi: str) -> str:
+    """"Sir, pay the vendor." -> "Pay the vendor.": the second and later lines of one read-out, so the name is said once."""
+    for a in (address, address_hi):
+        if a and line.startswith(f"{a}, "):
+            rest = line[len(a) + 2:]
+            return rest[:1].upper() + rest[1:]
+    return line
+
+
+def _read_offered(state: dict, offer: dict, lang: str, address: str, address_hi: str, upto: int | None = None) -> dict:
+    """"Haan" to the count: everything offered is read in one go (his word, 15 Dec 2026: "give all at once, don't give
+    in sequence, 'Sir ek reminder hai' again and again"); "those first" (read_some) reads the [upto] chosen ones and
+    counts the rest. If one of those read has a question, it is asked at the end (and becomes the thing asked about);
+    with several questions none is asked: he answers any of them in his own words."""
     items = list(offer.get("items") or [])
     if not items:
         state["offer"] = None
         return _resp(f"{address}, nothing is waiting.", *_twin(lang, f"{address_hi}, कुछ भी बाकी नहीं है।"), listen=True, action="answer")
-    first, rest = items[0], items[1:]
+    take = len(items) if upto is None else max(1, min(upto, len(items)))
+    now, rest = items[:take], items[take:]
     state["offer"] = {**offer, "items": rest} if rest else None
-    q = first.get("question") if isinstance(first.get("question"), dict) else None
-    hindi = bool(lang_mod.DEVANAGARI.search(first.get("spoken") or ""))
-    question = (q.get("hi") if hindi else q.get("en")) if q else ""
-    line = f"{first.get('spoken') or first.get('title') or ''} {question or ''}".strip()
-    if q:
+    hindi = bool(lang_mod.DEVANAGARI.search(now[0].get("spoken") or ""))
+    lines = [str(i.get("spoken") or i.get("title") or "").strip() for i in now]
+    line = " ".join(l if k == 0 else _drop_address(l, address, address_hi) for k, l in enumerate(lines) if l)
+    asks = [i for i in now if isinstance(i.get("question"), dict) and i["question"]]
+    if len(asks) == 1:
+        first, q = asks[0], asks[0]["question"]
+        question = q.get("hi") if hindi else q.get("en")
+        line = f"{line} {question or ''}".strip()
         state["asked"] = {"kind": first.get("kind") or "reminder", "key": first.get("key") or "", "id": first.get("id") or "",
                           "title": first.get("title") or "", "question": q.get("en") or ""}
         return _resp(line, line, "hi" if hindi else "en", listen=True, action="asking")
@@ -477,13 +492,16 @@ def _place_titles(user: User, alert_id: str) -> list[str]:
     return [str(p.get("title") or "") for p in (q.get("plan") or []) if isinstance(p, dict) and p.get("title")]
 
 
-def _task_ref_from_key(key: str) -> dict | None:
-    """A reminder key ("private:<id>:t1700000000:due") -> the task it is about, with its current version."""
+def _task_ref_from_key(key: str, user: User) -> dict | None:
+    """A reminder key ("private:<id>:t1700000000:due") -> the task it is about, with its current version. A personal
+    item only when it is the speaker's own (the key comes from the phone)."""
     parts = (key or "").split(":")
     if len(parts) < 2 or parts[0] not in ("private", "shared"):
         return None
-    model = PrivateTask if parts[0] == "private" else SharedTask
-    task = model.objects.filter(id=parts[1]).first()
+    if parts[0] == "private":
+        task = PrivateTask.objects.filter(id=parts[1], owner=user).first()
+    else:
+        task = SharedTask.objects.filter(id=parts[1]).first()
     return {"scope": parts[0], "id": str(task.id), "version": task.version, "title": task.title} if task else None
 
 
@@ -515,7 +533,7 @@ def _answer_asked(user: User, asked: dict, yes: bool, address: str, address_hi: 
             if not yes:
                 ReminderAck.objects.get_or_create(user=user, key=key)  # leave it: it goes quiet, stays on the list
                 return _resp("Okay, leaving it.", *_twin(lang, "ठीक है, रहने देता हूँ।"), listen=True, action="answer")
-            ref = _task_ref_from_key(key)
+            ref = _task_ref_from_key(key, user)
             if ref is None:
                 raise ObjectDoesNotExist
             to_sir = _complete_one(user, ref)

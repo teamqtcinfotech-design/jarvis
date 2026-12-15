@@ -147,6 +147,21 @@ class RingUntilSeenTests(BaseCase):
         _t, urgent = self.give("Server is down", Priority.URGENT)
         self.assertEqual(urgent.rings, 1)
 
+    def test_jarvis_on_silent_rings_nothing_urgent_too_and_nobody_is_told_not_seen(self):
+        # His ask, 15 Dec 2026: "notification band karo" / the floating button's bell, urgent too (his choice).
+        _t, alert = self.give("Server is down", Priority.URGENT)
+        services.set_prefs(self.sunil, {"alertsSilent": "on"})
+        self.sent.clear()
+        out = ringing.run(alert.ring_started_at + timedelta(minutes=45))  # past the full ringing time
+        self.assertEqual((out["rung"], out["given_up"]), (0, 0))
+        self.assertEqual(self.pushes("ring", "sunil"), [])
+        alert.refresh_from_db()
+        self.assertIsNone(alert.ring_started_at)  # its ringing time starts afresh when the silence ends
+        from core import push
+        self.assertEqual(push.payload_for(alert)["hush"], "1")
+        services.set_prefs(self.sunil, {"alertsSilent": "off"})
+        self.assertEqual(ringing.run(alert.next_ring_at + timedelta(minutes=50))["rung"], 1)
+
     # ---------------------------------------------------------------- seen
     def test_seen_stops_the_ringing_tells_the_giver_and_asks_by_when(self):
         task, alert = self.give()

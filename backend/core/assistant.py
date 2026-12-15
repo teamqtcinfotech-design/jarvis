@@ -1720,8 +1720,8 @@ def _slot_of(user: User, draft: dict):
         if len(targets) != 1 or not ({"due_date", "due_time"} & changes.keys()):
             return None
         task = _target_task(targets[0])
-        if task is None:
-            return None
+        if task is None or (isinstance(task, PrivateTask) and task.owner_id != user.id):
+            return None  # someone else's personal item is never looked at (the card is the phone's: untrusted)
         if isinstance(task, SharedTask):
             if task.assignee_type == SharedTask.Assignee.STAFF:
                 return None  # a staff member's diary is not ours to judge
@@ -1749,6 +1749,17 @@ def _slot_of(user: User, draft: dict):
             return None
     return whose, draft.get("kind") or Kind.TASK, draft.get("due_date") or "", draft.get("due_time") or "", \
         draft.get("duration_minutes"), [], subject
+
+
+def _may_know(user: User, person: User, c: dict) -> bool:
+    """May the speaker be told WHAT this clash in `person`'s diary is? Their own diary: yes. Anyone else's private item
+    or routine block (gym, doctor): never. The MD's diary, to anyone but the MD: only that he is busy, never with
+    what (15 Dec 2026: the MD's private work must never reach the PA). Someone else's official work: yes."""
+    if person is None or person.id == user.id:
+        return True
+    if c.get("routine") or c.get("private"):
+        return False
+    return not (person.is_md and not user.is_md)
 
 
 def _insert_notes(reply: str, notes: list[str], hindi: bool = False) -> str:
@@ -1806,7 +1817,11 @@ def _advise_schedule(user: User, draft: dict, address: str, asked: int = 1) -> N
                 review["suggested"] = None
     else:
         review["clashes"], review["suggested"] = [], None
-    anonymous = whose == "md"  # the team only ever hears that the MD is busy, never with what
+    def hidden(x: dict) -> bool:
+        # The team only ever hears that the MD is busy, never with what; nobody hears what is in anyone else's private
+        # items or routine (15 Dec 2026: the PA moving one of the MD's meetings heard his personal item's name).
+        return whose == "md" or not _may_know(user, subject, x)
+
     pa_name = subject.spoken_name  # the person whose diary it is, when it is someone else's
     address_hi = services.address_hi_of(user)
     sir, sir_hi = services.md_address(), services.md_address_hi()
@@ -1834,7 +1849,10 @@ def _advise_schedule(user: User, draft: dict, address: str, asked: int = 1) -> N
     if load.get("heavy"):
         n = load["count"]
         who = {"self": "", "person": f"{pa_name} ", "md": f"{sir} "}[whose]
-        warnings.append(f"{who}{day_en if who else day_cap} already has {n} items")  # shown, not said
+        if whose == "self":
+            warnings.append(f"{day_cap} already has {n} items")  # shown, not said
+        else:
+            warnings.append(f"{who}{day_en} is already a full day")  # no count: it would include their private items
     if review.get("off_day"):
         notes_en.append(f"{day_cap} is a weekly off.")
         notes_hi.append(f"{day_hi} छुट्टी का दिन है।")
@@ -1854,14 +1872,15 @@ def _advise_schedule(user: User, draft: dict, address: str, asked: int = 1) -> N
         # two meetings): the question is about the meeting, and the routine block is mentioned beside it.
         c = next((x for x in clashes if not x.get("routine")), clashes[0])
         block = next((x for x in clashes if x.get("routine")), None)
-        if block and block is not c:
+        if block and block is not c and not hidden(block):
             notes_en.append(f"That is during {block['title']} too.")
             notes_hi.append(f"उस समय {block['title']} भी है।")
         span = f"{tu.fmt_time(c['start'])}–{tu.fmt_time(c['end'])}"
-        if anonymous:
-            head_en = f"{address}, {item} {when_en}: {sir} is busy then ({span})."
-            head_hi = f"{address_hi}, {when_hi} {item}: {sir_hi} उस समय बिज़ी हैं।"
-            warnings.append(f"{sir} is busy {span}")
+        if hidden(c):
+            busy_en, busy_hi = (sir, sir_hi) if subject.is_md else (pa_name, pa_name)
+            head_en = f"{address}, {item} {when_en}: {busy_en} is busy then ({span})."
+            head_hi = f"{address_hi}, {when_hi} {item}: {busy_hi} उस समय बिज़ी हैं।"
+            warnings.append(f"{busy_en} is busy {span}")
         else:
             has = {"self": "you already have", "person": f"{pa_name} already has"}.get(whose, "there is already")
             head_en = f"{address}, {item} {when_en}: {has} {c['title']} then."
@@ -1950,9 +1969,9 @@ def _advise_schedule(user: User, draft: dict, address: str, asked: int = 1) -> N
         "notes_hi": notes_hi,
         # The meeting in the way, with what is needed to move or cancel it when he says so by name ("SBI wali aage
         # karo", "Mehta wali hata do"); the team only ever hears that the MD is busy, never with what.
-        "clashes": [{"title": "" if anonymous else c["title"], "start": c["start"].isoformat(), "end": c["end"].isoformat(),
+        "clashes": [{"title": "" if hidden(c) else c["title"], "start": c["start"].isoformat(), "end": c["end"].isoformat(),
                      "label": f"{tu.fmt_time(c['start'])}–{tu.fmt_time(c['end'])}",
-                     **({} if anonymous or c.get("routine") else {"id": c.get("id", ""), "scope": c.get("scope", ""), "kind": c.get("kind", ""),
+                     **({} if hidden(c) or c.get("routine") else {"id": c.get("id", ""), "scope": c.get("scope", ""), "kind": c.get("kind", ""),
                                                                  "priority": c.get("priority", ""), "version": c.get("version")})}
                     for c in clashes[:3]],
         "suggested": ({"due_date": sug["due_date"], "due_time": sug["due_time"], "label": alt_en} if sug else None),
@@ -1960,7 +1979,7 @@ def _advise_schedule(user: User, draft: dict, address: str, asked: int = 1) -> N
         "default": default if clashes else "",   # the one way out proposed aloud; a plain yes takes it
         # His own meeting or call over another one: never saved like this, whatever is said (he must pick a way out).
         "hard": bool(whose == "self" and kind in (Kind.MEETING, Kind.CALL) and any(not c.get("routine") for c in clashes)),
-        "load": {"count": load.get("count", 0), "heavy": bool(load.get("heavy"))} if load else None,
+        "load": {"count": load.get("count", 0) if whose == "self" else 0, "heavy": bool(load.get("heavy"))} if load else None,
         "off_day": bool(review.get("off_day")),
         "base_reply": draft.get("spoken_reply", ""),
     }
@@ -2018,13 +2037,15 @@ def _advise_group(user: User, draft: dict, address: str, people: list, kind: str
             busy_en.append(f"you have {c['title']}")
             busy_hi.append(f"आपकी {c['title']} है")
             hard = hard or not c.get("routine")
-        elif p.is_md and not user.is_md:
-            busy_en.append(f"{sir} is busy")
-            busy_hi.append(f"{sir_hi} बिज़ी हैं")
+        elif not _may_know(user, p, c):
+            # The MD (to anyone else), and anyone's private item or routine: only that they are busy, never with what.
+            busy_en.append(f"{sir if p.is_md else p.spoken_name} is busy")
+            busy_hi.append(f"{sir_hi if p.is_md else p.spoken_name} बिज़ी हैं")
         else:
             busy_en.append(f"{p.spoken_name} has {c['title']}")
             busy_hi.append(f"{p.spoken_name} की {c['title']} है")
-        warnings.append(f"{'You' if p.id == user.id else p.spoken_name}: {c['title']} ({tu.fmt_time(c['start'])}–{tu.fmt_time(c['end'])})")
+        what = c["title"] if _may_know(user, p, c) else "busy"
+        warnings.append(f"{'You' if p.id == user.id else (sir if p.is_md else p.spoken_name)}: {what} ({tu.fmt_time(c['start'])}–{tu.fmt_time(c['end'])})")
     if busy_en:
         head_en = f"{address}, {item} with {who_all} {when_en}: " + "; ".join(busy_en) + " then."
         head_hi = f"{address_hi}, {when_hi} {who_all_hi} के साथ {item}: उस समय " + "; ".join(busy_hi) + "।"
@@ -2044,7 +2065,7 @@ def _advise_group(user: User, draft: dict, address: str, people: list, kind: str
         question_en, question_hi = _insert_notes(question_en, notes_en), _insert_notes(question_hi, notes_hi, hindi=True)
     draft["schedule"] = {
         "for": "group", "asked": asked, "question": question_en, "question_hi": question_hi, "notes": notes_en, "notes_hi": notes_hi,
-        "clashes": [{"title": "" if (c["person"].is_md and not user.is_md) else c["title"], "start": c["start"].isoformat(),
+        "clashes": [{"title": c["title"] if _may_know(user, c["person"], c) else "", "start": c["start"].isoformat(),
                      "end": c["end"].isoformat(), "label": f"{tu.fmt_time(c['start'])}–{tu.fmt_time(c['end'])}",
                      "who": "You" if c["person"].id == user.id else c["person"].spoken_name} for c in clashes[:4]],
         "suggested": ({"due_date": sug["due_date"], "due_time": sug["due_time"], "label": alt_en} if sug else None),
@@ -2089,9 +2110,10 @@ def _already_there(action: str, user: User, title: str, when: datetime | None) -
     owner = user if action in {"private_task", "own_task", "pa_self_task"} else services.get_md() if action == "md_request" else None
     if owner is None or when is None or not title:
         return False
-    user = owner
     want = " ".join((title or "").lower().split())
-    for item in scheduling.commitments(user, tu.to_local(when).date()):
+    for item in scheduling.commitments(owner, tu.to_local(when).date()):
+        if item.get("private") and owner.id != user.id:
+            continue  # someone else's personal item: "already there" would confirm a guess at its name
         if " ".join((item.get("title") or "").lower().split()) == want and abs((item["start"] - when).total_seconds()) <= 120:
             return True
     return False
@@ -3291,7 +3313,11 @@ def _draft_for(user: User, cmd: dict, intent: str, full_text: str, reply_languag
             draft["setting_key"] = key
             draft["setting_value"] = value
             draft["setting_patch"] = clean
-            if not draft["spoken_reply"]:
+            if key == "alertsSilent":
+                # The silent switch: one plain line of what was done, and how to get the updates meanwhile.
+                en, hi = services.describe_alerts_silent(clean.get("alertsSilentFrom", ""), clean.get("alertsSilentUntil", ""))
+                _say(draft, en, hi)
+            elif not draft["spoken_reply"]:
                 what = ", ".join(services.describe_pref(k, v) for k, v in clean.items())
                 _say(draft, f"Done: {what}.", f"हो गया: {what}।")
         except services.ServiceError as err:

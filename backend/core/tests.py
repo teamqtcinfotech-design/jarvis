@@ -11,7 +11,7 @@ import hashlib
 import hmac
 from unittest import mock
 
-from core import act, hinglish_parser, services
+from core import act, assistant, hinglish_parser, services
 from core import timeutils as tu
 from core.models import (
     Alert, EventInbox, IntegrationCommand, Kind, Priority, PrivateTask, SharedTask, StaffMember, TaskPanelLink,
@@ -57,6 +57,12 @@ class BaseCase(TestCase):
 
 
 class PrivacyBoundaryTests(BaseCase):
+    def test_a_reminder_key_from_the_phone_never_opens_someone_elses_personal_item(self):
+        from core import conversation  # noqa: PLC0415
+        key = f"private:{self.private.id}:t1700000000:due"
+        self.assertIsNone(conversation._task_ref_from_key(key, self.pa))  # noqa: SLF001
+        self.assertEqual(conversation._task_ref_from_key(key, self.md)["title"], SECRET)  # noqa: SLF001
+
     def test_pa_cannot_list_or_read_private_tasks(self):
         # Her own personal list holds only her own items: never the MD's.
         r = self.pa_client.get("/api/v1/private-tasks/")
@@ -1120,6 +1126,8 @@ class PushTests(BaseCase):
         self.assertEqual((data["type"], data["kind"], data["priority"]), ("alert", "TASK_ASSIGNED", "HIGH"))
         self.assertIn("Courier the contract", data["spoken"])
         self.assertNotIn(SECRET, json.dumps(data))
+        # Who it is for, so a phone where someone else has signed in since drops it unseen (15 Dec 2026).
+        self.assertEqual(data["to"], "pa")
 
     def test_token_moves_with_the_login_and_dead_tokens_are_dropped(self):
         from core.models import PushDevice
@@ -1361,6 +1369,59 @@ class SchedulingTests(BaseCase):
         task = SharedTask.objects.filter(created_by=self.pa, assignee_type="MD").latest("created_at")
         self.assertEqual(tu.to_local(task.due_at).time(), time(17, 0))
         self.assert_no_secret(self.pa_client.get("/api/v1/alerts/"))
+
+    def _sirs_clashing_day(self):
+        """A day where 4 PM holds Sir's personal item and his routine block, and his official Vendor Review is at 11."""
+        day = _workday()
+        services.create_private_task(self.md, {"title": SECRET + " clinic", "kind": Kind.MEETING, "priority": Priority.NORMAL,
+                                               "due_date": day, "due_time": time(16, 0)})
+        self.md_client.patch("/api/v1/me/prefs/", {"routineAdd": "Physio 16:00-17:00 daily"}, format="json")
+        official = services.create_person_task(self.pa, self.md, {"title": "Vendor Review", "kind": Kind.MEETING,
+                                                                  "priority": Priority.NORMAL, "due_date": day,
+                                                                  "due_time": time(11, 0)}, compose_note=False)
+        self.assertEqual(official.assignee_user_id, self.md.id)
+        return day, official
+
+    def test_pa_moving_sirs_meeting_never_hears_his_personal_item_or_routine(self):
+        # 15 Dec 2026: the PA moving one of his official meetings onto his personal item was told its name.
+        day, official = self._sirs_clashing_day()
+
+        def move_to_four():
+            return {"action": "change_task", "targets": [{"id": str(official.id), "scope": "shared", "title": "Vendor Review"}],
+                    "changes": {"due_date": day.isoformat(), "due_time": "16:00"}, "spoken_reply": "Move it to 4?"}
+        draft = move_to_four()
+        assistant._advise_schedule(self.pa, draft, "Priya")  # noqa: SLF001
+        self.assertIn("Sir is busy then", draft["spoken_reply"])
+        seen = json.dumps(draft, default=str)
+        self.assertNotIn(SECRET, seen)
+        self.assertNotIn("Physio", seen)
+        self.assertNotIn(str(self.private.id), seen)
+        self.assertTrue(all(not c.get("title") and "id" not in c for c in draft["schedule"]["clashes"]))
+        # Sir moving the same meeting is told what is in the way: it is his own diary.
+        draft = move_to_four()
+        assistant._advise_schedule(self.md, draft, "Sir")  # noqa: SLF001
+        self.assertIn(SECRET, json.dumps(draft, default=str))
+
+    def test_a_meeting_with_sir_and_others_names_nobody_elses_personal_items(self):
+        # 15 Dec 2026: the card's notes for a group meeting carried Sir's item names (the spoken line already did not).
+        day, _official = self._sirs_clashing_day()
+        nikki = User.objects.create_user("nikki", password="nikki-pass-12345", role=User.Role.TM, display_name="Nikki")
+        services.create_private_task(nikki, {"title": "Nikki's own dentist", "kind": Kind.MEETING, "priority": Priority.NORMAL,
+                                             "due_date": day, "due_time": time(16, 0)})
+        draft = {"action": "person_meeting", "title": "Budget talk", "kind": Kind.MEETING, "due_date": day.isoformat(),
+                 "due_time": "16:00", "assignees": [{"id": nikki.id}, {"id": self.md.id}], "spoken_reply": "Set it?"}
+        assistant._advise_schedule(self.pa, draft, "Priya")  # noqa: SLF001
+        seen = json.dumps(draft, default=str)
+        self.assertNotIn(SECRET, seen)
+        self.assertNotIn("Physio", seen)
+        self.assertNotIn("dentist", seen)
+        self.assertIn("Sir is busy", draft["spoken_reply"])
+        self.assertIn("Nikki is busy", draft["spoken_reply"])
+
+    def test_a_request_to_sir_never_confirms_a_guess_at_his_personal_item(self):
+        when = self.private.due_at
+        self.assertFalse(assistant._already_there("md_request", self.pa, SECRET, when))  # noqa: SLF001
+        self.assertTrue(assistant._already_there("private_task", self.md, SECRET, when))  # noqa: SLF001
 
     def test_a_task_for_mansi_is_given_even_when_she_is_busy(self):
         day = _workday()

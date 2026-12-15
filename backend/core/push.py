@@ -153,6 +153,8 @@ def payload_for(alert: Alert) -> dict[str, str]:
         "quiet": "1" if ringing and silence["silent"] else "",
         # The always-on part must not speak this now (his rule, 26 Nov 2026: in a meeting, in quiet hours, silent).
         "silent": "1" if silence["silent"] else "",
+        # He made JARVIS silent (15 Dec 2026): also no sound and no pop-up, only a quiet line in the tray.
+        "hush": "1" if silence.get("why") == "muted" else "",
         "seen_label": ("देख लिया" if hindi else "Seen") if ringing else "",
     }
 
@@ -184,6 +186,9 @@ def send_to_user(user, data: dict[str, str], urgent: bool = False) -> dict:
     devices = list(PushDevice.objects.filter(user=user).order_by("-updated_at")[:MAX_DEVICES_PER_USER])
     if not devices:
         return {"sent": 0, "removed": 0, "devices": 0}
+    # Who it is for: a phone where someone else is signed in now (the token had not moved yet) drops it unseen
+    # (15 Dec 2026: the MD's things must never reach the PA's screen or voice).
+    data = {**data, "to": user.username}
     results = _deliver([d.token for d in devices], data, urgent)
     sent = removed = 0
     for device, (ok, code) in zip(devices, results):

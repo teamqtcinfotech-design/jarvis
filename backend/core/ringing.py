@@ -130,9 +130,16 @@ def _ring_person(person, now: datetime, out: dict) -> None:
             _stop(alert)
         return
     hold = services.quiet_until(prefs, now)
+    muted = services.alerts_silent(prefs, now)
     ring_for = services.ring_for(prefs)
     together: list[Alert] = []
     for alert in waiting:
+        if muted:
+            # He made JARVIS silent (15 Dec 2026), urgent ones too: no ring, and nobody is told "not seen" meanwhile;
+            # the ringing time starts afresh when the silence ends.
+            if alert.ring_started_at is not None:
+                Alert.objects.filter(id=alert.id).update(ring_started_at=None)
+            continue
         urgent = alert.priority == Priority.URGENT
         if hold and not urgent:
             # Quiet hours: no ring until they end; the ringing time starts afresh then.
