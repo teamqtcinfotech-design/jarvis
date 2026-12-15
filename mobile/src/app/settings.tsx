@@ -668,6 +668,7 @@ function BackgroundSection() {
         address: addressOf(user),
         addressHi: addressHiOf(user),
         isMd: isMD,
+        username: user?.username,
         paName: dash?.pa_name ?? '',
         voiceAccent: prefs.voiceAccent,
         listenLang: prefs.listenLang === 'hi-IN' ? 'hi-IN' : 'en-IN',

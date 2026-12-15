@@ -27,7 +27,7 @@ import { useSession } from './session';
 import { useDashboard } from './useDashboard';
 import { say } from './speech';
 import type { AlertQuestion, Priority, Reminder, ServerAlert } from './types';
-import { onPush, wakeConsumeOpenKey, wakeSupported } from './wake';
+import { onPush, silentNow, wakeConsumeOpenKey, wakeSupported } from './wake';
 
 Notifications.setNotificationHandler({
   handleNotification: async () => {
@@ -930,6 +930,12 @@ export function AlertEngineProvider({ children }: { children: React.ReactNode })
       }
       if (now < quietRef.current) {
         // "Mujhse abhi bolo mat": kept, shown without a sound, counted when the quiet ends.
+        hold(item, 'quiet');
+        return null;
+      }
+      if (silentNow(prefsRef.current.alertsSilentFrom, prefsRef.current.alertsSilentUntil, now)) {
+        // JARVIS on silent (his ask, 15 Dec 2026: "notification band karo", the floating button's bell), urgent too:
+        // kept quietly, never spoken; he hears them when he asks for updates.
         hold(item, 'quiet');
         return null;
       }

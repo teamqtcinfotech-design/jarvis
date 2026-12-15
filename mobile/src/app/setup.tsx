@@ -85,6 +85,7 @@ export default function Setup() {
           address: addressOf(user),
           addressHi: addressHiOf(user),
           isMd: isMD,
+          username: user.username,
           voiceAccent: prefs.voiceAccent,
           listenLang: prefs.listenLang === 'hi-IN' ? 'hi-IN' : 'en-IN',
           replyLang: prefs.replyLanguage === 'auto' ? user.language : prefs.replyLanguage,

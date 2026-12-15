@@ -2882,6 +2882,7 @@ export function ConversationProvider({ children }: { children: React.ReactNode }
               address: addressOf(user),
               addressHi: addressHiOf(user),
               isMd: user.role === 'MD',
+              username: user.username,
               paName,
               hints,
               voiceAccent: prefs.voiceAccent,

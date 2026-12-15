@@ -3,16 +3,23 @@ package com.qtcinfotech.jarvis.wake
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.util.Log
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * The voice-only conversation that runs when "Hey JARVIS" is heard while the app is closed (phone locked or not):
@@ -50,7 +57,36 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     private val accent: String get() = prefs.getString(WakeBus.KEY_VOICE_ACCENT, "hi-IN") ?: "hi-IN"
     /** The language JARVIS is speaking to him: the server says so with every reply; before the first, the app's last word. */
     private var replyLang: String = prefs.getString(WakeBus.KEY_REPLY_LANG, "en") ?: "en"
-    private val overlay = OverlayOrb(context, onPause = { main.post { if (paused) resume() else pause() } }) { end() }
+    private val overlay = OverlayOrb(context, onPause = { main.post { if (paused) resume() else pause() } }, onMic = { main.post { micTap() } }) { end() }
+    /** The recogniser is taking his words right now (between startListening and its result or error). */
+    @Volatile private var hearing = false
+    /** His words are with the server and its reply has not come yet. */
+    @Volatile private var thinking = false
+    /** This service's own microphone, handed to the recogniser while the app is closed (see MicFeed). */
+    private var feed: MicFeed? = null
+    /** The round being heard runs on the handed-over sound: its recogniser is thrown away when the round ends. */
+    private var fedRound = false
+    /** What the recogniser has heard so far in this round (its live words); shown on the strip as he speaks. */
+    private var partialText = ""
+
+    /** The Mic on the strip (14 Dec 2026, his ask): after a pause it carries on; while JARVIS speaks it stops him and
+     *  listens; while nothing is being heard (the round ended quiet) it listens again. Already listening: nothing. */
+    private fun micTap() {
+        if (!active) return
+        if (paused) {
+            resume()
+            return
+        }
+        silenceRounds = 0
+        retries = 0
+        patient = true
+        if (speakingNow) {
+            barged = true  // the line's "then" listens, whatever the reply was
+            TtsEngine.stop()
+            return
+        }
+        if (!hearing && !thinking) listen()
+    }
     // Pause (his ask, 11 Dec 2026): nothing heard or said until "Carry on"; where it was is kept (see Resume.kt).
     @Volatile private var paused = false
     private var pausedAt = 0L
@@ -148,10 +184,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         restLang = speakingLang
         asked = if (rest.isEmpty() && patient && lastSay.trim().endsWith("?")) lastSay.trim() else ""
         listenRound += 1  // the safety timer of the round being heard is void
-        try {
-            recognizer?.cancel()
-        } catch (_: Throwable) {
-        }
+        roundOver(cancel = true)
         if (speakingNow) TtsEngine.stop()  // its "done" is not the end of the line while paused (speakThen)
         speakingNow = false
         overlay.paused(true)
@@ -193,12 +226,38 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         overlay.hide()
         main.post {
             listenRound += 1
+            roundOver(cancel = true)
+            thinking = false
+            notifier.restoreServiceNotification()
+        }
+    }
+
+    /**
+     * The round being heard is over (answered, failed, paused or closed): the microphone is let go, and a recogniser
+     * that ran on the handed-over sound is thrown away so the next round gets a fresh one. 14 Dec 2026, his phone's
+     * log: after one such session the recogniser said "not connected" and Google's answers never reached JARVIS
+     * again ("haan batao" heard three times, the strip still on Listening); a fresh recogniser worked every time.
+     */
+    private fun roundOver(cancel: Boolean) {
+        hearing = false
+        if (fedRound) {
+            fedRound = false
+            dropRecognizer()
+        } else if (cancel) {
             try {
                 recognizer?.cancel()
             } catch (_: Throwable) {
             }
-            notifier.restoreServiceNotification()
         }
+        stopFeed()
+    }
+
+    private fun dropRecognizer() {
+        try {
+            recognizer?.destroy()
+        } catch (_: Throwable) {
+        }
+        recognizer = null
     }
 
     fun destroy() {
@@ -217,6 +276,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         if (!active) return
         notifier.showConversation(if (text.isEmpty()) "Listening…" else "You: $text")
         overlay.update(if (text.isEmpty()) null else "“$text”", "thinking")
+        thinking = true
         net.execute {
             val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
             val locked = km.isKeyguardLocked
@@ -232,6 +292,7 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     }
 
     private fun handle(resp: JSONObject?) {
+        thinking = false
         if (!active) return
         if (paused) {
             // Paused while the server worked: its line was never said; carrying on says it whole.
@@ -313,15 +374,40 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
             ensureRecognizer()
             notifier.showConversation("Listening…")
             overlay.update(null, "listening")
+            stopFeed()
+            val fed = openFeed()
+            fedRound = fed != null
+            partialText = ""
+            Log.i(TAG, "listening (${if (fed != null) "own microphone handed over" else "recogniser's microphone"})")
             try {
-                recognizer?.startListening(intent())
+                recognizer?.startListening(intent(fed))
+                hearing = true
             } catch (e: Throwable) {
                 Log.w(TAG, "startListening failed: ${e.message}")
+                roundOver(cancel = false)
                 end()
                 return@post
             }
             armSafetyTimer(LISTEN_TIMEOUT_MS)
         }
+    }
+
+    /** This service's microphone for the recogniser (Android 13+), or null for the recogniser's own (older phones, or
+     *  the microphone could not be opened). */
+    private fun openFeed(): MicFeed? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        return try {
+            MicFeed { overlay.level(it) }.also { feed = it }
+        } catch (e: Throwable) {
+            Log.w(TAG, "own microphone for the recogniser not available (${e.message}); the recogniser opens its own")
+            null
+        }
+    }
+
+    private fun stopFeed() {
+        val f = feed ?: return
+        feed = null
+        f.stop()
     }
 
     /**
@@ -333,23 +419,38 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         main.postDelayed({
             if (active && round == listenRound) {
                 Log.w(TAG, "speech service did not answer; giving the microphone back")
-                try {
-                    recognizer?.destroy()
-                } catch (_: Throwable) {
-                }
-                recognizer = null  // a fresh one next time
+                roundOver(cancel = false)
+                dropRecognizer()  // a fresh one next time
                 end()
             }
         }, ms)
     }
 
-    private fun intent(): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    private fun intent(fed: MicFeed? = null): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        if (fed != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // The words come from this service's microphone, not from the recogniser opening its own (see MicFeed).
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, fed.readSide)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, MicFeed.RATE)
+            // The phone's own (offline) recogniser only. 15 Dec 2026 log: with the sound handed over, Google ran both;
+            // the offline one caught his words every round, the online one often answered "no speech", and that empty
+            // answer is what came back, so JARVIS asked "Himanshu?" again and again.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            // Answers as segments, the way the app's own chat recogniser gets them (expo-speech-recognition). Without
+            // this, Google's service runs the handed-over sound as one long "ambient" session and keeps the answer to
+            // itself (15 Dec 2026 log, 09:14: "haa batao" recognised twice, "#onResults withSpeech: true" inside
+            // Google, nothing ever reached JARVIS, the strip on Listening until Close).
+            putExtra(RecognizerIntent.EXTRA_SEGMENTED_SESSION, RecognizerIntent.EXTRA_AUDIO_SOURCE)
+        }
         putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         // The app's listening setting: Indian English (understands Hinglish too), or Hindi for pure-Hindi speakers.
         putExtra(RecognizerIntent.EXTRA_LANGUAGE, prefs.getString(WakeBus.KEY_LISTEN_LANG, "en-IN") ?: "en-IN")
         putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        // His words as he speaks, when the sound is handed over: shown on the strip, and the answer if the recogniser
+        // never sends its own (see onEndOfSpeech).
+        putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, fed != null)
         putExtra("android.speech.extras.SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS", 1200L)
         putExtra("android.speech.extras.SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS", 1200L)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -367,17 +468,76 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
             if (active) armSafetyTimer(SPEECH_TIMEOUT_MS)  // he is talking: give a long sentence its time
         }
         override fun onRmsChanged(rmsdB: Float) {
-            overlay.level(rmsdB)  // the waves on screen move with his voice
+            if (feed == null) overlay.level(rmsdB)  // the waves on screen move with his voice (MicFeed sets it when it feeds)
         }
         override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {}
-        override fun onPartialResults(partialResults: Bundle?) {}
+        // He stopped speaking. With the sound handed over, Google's service keeps its session open and holds an answer
+        // its offline recogniser made (15 Dec 2026 log: "haa batao" recognised at 09:16:03, never sent, the strip on
+        // Listening until Close). So it is told to finish now, which sends the answer; if nothing comes within
+        // ANSWER_WAIT_MS, the words already heard as he spoke are the answer.
+        // The segment normally comes on its own within a moment; only if it does not is the recogniser told to finish.
+        // (He starts talking again meanwhile: onBeginningOfSpeech moves the round on and this wait is void.)
+        override fun onEndOfSpeech() {
+            Log.i(TAG, "end of speech")
+            if (!fedRound || !hearing) return
+            val round = listenRound
+            main.postDelayed({
+                if (!(active && hearing && round == listenRound)) return@postDelayed
+                Log.i(TAG, "no segment yet; asking the recogniser to finish")
+                try {
+                    recognizer?.stopListening()
+                } catch (_: Throwable) {
+                }
+                main.postDelayed({
+                    if (active && hearing && round == listenRound) {
+                        Log.i(TAG, "no answer from the recogniser; taking the ${partialText.length} letters heard as he spoke")
+                        heardRound(Bundle().apply {
+                            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(partialText))
+                        })
+                    }
+                }, ANSWER_WAIT_MS)
+            }, SEGMENT_WAIT_MS)
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (!hearing) return
+            val words = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+            if (words.isEmpty()) return
+            if (partialText.isEmpty()) Log.i(TAG, "live words arriving")
+            partialText = words
+            overlay.update("“$words”", "listening")  // his words on the strip as he speaks, as in the chat
+        }
         override fun onEvent(eventType: Int, params: Bundle?) {}
 
         override fun onResults(results: Bundle?) {
+            Log.i(TAG, "answer from the recogniser (${if (hearing) "taken" else "round already over"})")
+            heardRound(results)
+        }
+
+        // With the sound handed over (MicFeed), the session is a segmented one (see intent): each stretch of speech
+        // comes as a segment. The first segment with words is the round's answer: the round's recogniser is thrown
+        // away there, which ends its session. An empty segment (a cough, the room) is not an answer: keep listening.
+        override fun onSegmentResults(segmentResults: Bundle) {
+            val words = segmentResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+            Log.i(TAG, "segment from the recogniser: ${words.length} letters (${if (hearing) "this round" else "round already over"})")
+            if (words.isEmpty() && partialText.isEmpty()) return
+            heardRound(segmentResults)
+        }
+
+        override fun onEndOfSegmentedSession() {
+            Log.i(TAG, "recogniser session ended")
+            heardRound(null)  // still waiting: the session ended with nothing said, a quiet round
+        }
+
+        fun heardRound(results: Bundle?) {
+            if (!hearing) return  // this round's answer was already taken, or the round was stopped
             listenRound += 1  // answered: the safety timer for this round is void
+            roundOver(cancel = false)
             if (!active || paused) return
+            // The recogniser's answer; an empty one after live words were heard (it can finish empty) is those words.
             val heard = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
+                .ifEmpty { partialText }
+            Log.i(TAG, "round over: ${heard.length} letters")
             if (heard.isEmpty()) {
                 silence()
                 return
@@ -413,7 +573,10 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
         }
 
         override fun onError(error: Int) {
+            Log.i(TAG, "recogniser error $error${if (hearing) "" else " (round already over, ignored)"}")
+            if (!hearing) return  // a late word from a round already over (or a recogniser thrown away)
             listenRound += 1
+            roundOver(cancel = false)
             if (!active || paused) return
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> silence()
@@ -461,10 +624,109 @@ class ConversationLoop(private val context: Context, private val notifier: WakeN
     private fun isGreeting(text: String): Boolean =
         text.lowercase().replace(Regex("[^\\p{L}\\p{N} ]"), " ").split(Regex("\\s+")).any { it in GREETINGS }
 
+    /**
+     * This service's own microphone, handed to the phone's speech recogniser through a pipe (Android 13's
+     * EXTRA_AUDIO_SOURCE). 14 Dec 2026, his report: with the app closed an alert asked "क्या मैं बताऊँ?", the strip
+     * said Listening, and nothing he said was ever heard. With the app closed the recogniser, opening the microphone
+     * itself, gets silence on his Xiaomi (21 Nov: "no speech" 7 times out of 7 while this service heard him clearly).
+     * The foreground service may use the microphone, so it records and passes the sound on. The waves follow it.
+     * One feed per listening round: made just before startListening, stopped when the round ends.
+     */
+    private class MicFeed(private val onLevel: (Float) -> Unit) {
+        private val pipe: Array<ParcelFileDescriptor> = ParcelFileDescriptor.createPipe()
+        /** The end the recogniser reads from; it goes with the intent. */
+        val readSide: ParcelFileDescriptor get() = pipe[0]
+        private val out = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+        private val record: AudioRecord = openRecord()
+        @Volatile private var running = true
+        private val pump = Thread({ pumpLoop() }, "jarvis-mic-feed").apply { start() }
+
+        /** Opened and recording, or it throws (and leaves nothing open behind it). */
+        private fun openRecord(): AudioRecord {
+            var rec: AudioRecord? = null
+            try {
+                val minBuf = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, CHUNK * 2 * 8))
+                check(rec.state == AudioRecord.STATE_INITIALIZED) { "microphone did not open" }
+                rec.startRecording()
+                check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "microphone did not start" }
+                return rec
+            } catch (e: Throwable) {
+                try {
+                    rec?.release()
+                } catch (_: Throwable) {
+                }
+                closeQuietly(out)
+                closeQuietly(pipe[0])
+                throw e
+            }
+        }
+
+        private fun pumpLoop() {
+            val chunk = ShortArray(CHUNK)
+            val bytes = ByteArray(CHUNK * 2)
+            try {
+                while (running) {
+                    val n = record.read(chunk, 0, chunk.size)
+                    if (n < 0) break  // the microphone went away: the recogniser sees the end of the sound
+                    if (n == 0) continue
+                    var sum = 0.0
+                    for (i in 0 until n) {
+                        val s = chunk[i].toInt()
+                        sum += (s * s).toDouble()
+                        bytes[2 * i] = (s and 0xff).toByte()          // 16-bit little-endian, as the recogniser expects
+                        bytes[2 * i + 1] = ((s shr 8) and 0xff).toByte()
+                    }
+                    out.write(bytes, 0, n * 2)
+                    // About -2 when quiet to 10 when loud, the same scale as the recogniser's own level.
+                    onLevel((20.0 * log10(max(1.0, sqrt(sum / n)) / 300.0)).toFloat())
+                }
+            } catch (_: Throwable) {
+                // The recogniser closed its end, or stop() closed ours: this round's sound is over.
+            } finally {
+                try {
+                    record.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    record.release()
+                } catch (_: Throwable) {
+                }
+                closeQuietly(out)
+            }
+        }
+
+        /** The round is over: the microphone is let go (so "Hey JARVIS" can have it again) and the pipe is closed. */
+        fun stop() {
+            running = false
+            closeQuietly(out)  // a write waiting on a full pipe ends at once
+            closeQuietly(pipe[0])
+            try {
+                pump.join(250)
+            } catch (_: InterruptedException) {
+            }
+        }
+
+        private fun closeQuietly(c: java.io.Closeable) {
+            try {
+                c.close()
+            } catch (_: Throwable) {
+            }
+        }
+
+        companion object {
+            const val RATE = 16_000
+            private const val CHUNK = 640  // 40 ms
+        }
+    }
+
     companion object {
         private const val TAG = "JarvisWake"
         private const val LISTEN_TIMEOUT_MS = 15_000L   // nothing heard and no word from the speech service
         private const val SPEECH_TIMEOUT_MS = 30_000L   // he started talking: the longest one sentence may take
+        private const val SEGMENT_WAIT_MS = 1_500L      // he stopped talking: how long the segment may take by itself
+        private const val ANSWER_WAIT_MS = 2_000L       // then, told to finish: how long the recogniser's answer may take
         /** Replies after which nothing is being asked of him. */
         private val RESTFUL = setOf("answer", "saved", "setting_applied", "dismiss", "briefing", "read_missed", "snoozed")
         /** Words the room says on its own; never an instruction when they are all that was heard after a wake. */

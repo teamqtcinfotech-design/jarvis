@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -64,6 +65,7 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
             if (!shown) return@post
             shown = false
             try {
+                view?.closeBell()
                 view?.stop()
                 wm.removeView(view)
             } catch (_: Throwable) {
@@ -77,7 +79,7 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
         val size = dp(SIZE_DP)
         val metrics = context.resources.displayMetrics
         return WindowManager.LayoutParams(
-            size, size, type,
+            size, size, type,  // the orb alone; holding it opens the silent bell under it (the window grows for it)
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
@@ -89,7 +91,8 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
         }
     }
 
-    /** Drag and tap on the orb: a small move is a tap, a longer one carries it and lets it settle on an edge. */
+    /** Drag and tap on the orb: a small move is a tap, a longer one carries it and lets it settle on an edge. Holding
+     *  it opens the silent bell under it (his ask, 15 Dec 2026: no bell always on show; hold, then tap the bell). */
     private inner class OrbView(context: Context) : View(context) {
         private val began = SystemClock.uptimeMillis()
         private var running = false
@@ -128,6 +131,14 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
         override fun onDraw(canvas: Canvas) {
             val w = width.toFloat()
             val cx = w / 2f
+            val clock = SystemClock.uptimeMillis()
+            if (clock - silentReadAt > 1000L) {  // read once a second, not every frame
+                silentReadAt = clock
+                silentCached = WakeBus.silentNow(context)
+            }
+            val silent = silentCached
+            if (bellOpen && height > width) drawBell(canvas, w, silent)
+            picture.alpha = if (silent) 140 else 255  // on silent the orb is dimmed, so it shows at a glance
             val t = (SystemClock.uptimeMillis() - began) / 1000f
             // A soft teal glow that breathes behind the orb.
             val pulse = 1f + 0.05f * sin(t * 1.6f)
@@ -159,12 +170,22 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
                     startX = p.x
                     startY = p.y
                     dragging = false
+                    held = false
+                    main.removeCallbacks(holdCheck)
+                    if (event.y <= width) main.postDelayed(holdCheck, HOLD_MS)  // held on the orb: the bell opens
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    if (!dragging && (abs(dx) > slop || abs(dy) > slop)) dragging = true
+                    if (!dragging && !held && (abs(dx) > slop || abs(dy) > slop)) {
+                        dragging = true
+                        main.removeCallbacks(holdCheck)
+                        if (bellOpen) {
+                            closeBell()  // carried away: the bell folds first, so the drag starts from the orb's place
+                            startY = p.y
+                        }
+                    }
                     if (dragging) {
                         p.x = (startX + dx).toInt()
                         p.y = (startY + dy).toInt()
@@ -176,11 +197,17 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
                     return true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    main.removeCallbacks(holdCheck)
                     if (!dragging) {
-                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        if (event.actionMasked == MotionEvent.ACTION_UP && !held) {
                             performClick()
-                            onTap()
+                            when {
+                                bellOpen && event.y > width -> toggleSilent()  // the bell, opened by holding
+                                bellOpen -> closeBell()                        // a tap on the orb folds it, nothing more
+                                else -> onTap()                                // talk to JARVIS
+                            }
                         }
+                        held = false
                         return true
                     }
                     settle(p)
@@ -195,13 +222,115 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
             return true
         }
 
+        private var silentReadAt = 0L
+        private var silentCached = false
+        private val pill = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val bellText = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+        private val pillBox = RectF()
+        private var held = false                 // this touch opened the bell: letting go does nothing more
+        var bellOpen = false
+            private set
+        private var yBeforeBell: Int? = null     // moved up to make room for the bell near the bottom: put back after
+        private val holdCheck = Runnable {
+            if (!dragging) {
+                held = true
+                openBell()
+            }
+        }
+        private val foldBell = Runnable { closeBell() }
+
+        /** Held: the window grows to show the bell under the orb (lifted a little when the orb sits at the bottom), with
+         *  a short buzz. It folds by itself after a few seconds untouched. */
+        private fun openBell() {
+            val p = params ?: return
+            if (bellOpen) return
+            bellOpen = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            val need = dp(SIZE_DP) + dp(BELL_DP + BELL_GAP_DP)
+            val maxY = resources.displayMetrics.heightPixels - need - dp(8f)
+            yBeforeBell = null
+            if (p.y > maxY) {
+                yBeforeBell = p.y
+                p.y = maxY
+            }
+            p.height = need
+            try {
+                wm.updateViewLayout(this, p)
+            } catch (_: Throwable) {
+            }
+            silentReadAt = 0L  // the bell shows the switch as it is right now
+            invalidate()
+            main.removeCallbacks(foldBell)
+            main.postDelayed(foldBell, BELL_OPEN_MS)
+        }
+
+        /** The bell folds back: the orb alone again, where it was. */
+        fun closeBell() {
+            main.removeCallbacks(foldBell)
+            if (!bellOpen) return
+            bellOpen = false
+            val p = params ?: return
+            p.height = dp(SIZE_DP)
+            yBeforeBell?.let { p.y = it }
+            yBeforeBell = null
+            if (shown) {
+                try {
+                    wm.updateViewLayout(this, p)
+                } catch (_: Throwable) {
+                }
+            }
+            invalidate()
+        }
+
+        /** The silent bell under the orb: 🔔 on a dark pill while JARVIS speaks, 🔕 on amber while it is silent. */
+        private fun drawBell(canvas: Canvas, w: Float, silent: Boolean) {
+            val top = w + dp(BELL_GAP_DP)
+            val pillW = w * 0.78f
+            pillBox.set((w - pillW) / 2f, top, (w + pillW) / 2f, top + dp(BELL_DP))
+            pill.color = if (silent) Color.argb(235, 214, 120, 32) else Color.argb(185, 18, 32, 38)
+            val r = pillBox.height() / 2f
+            canvas.drawRoundRect(pillBox, r, r, pill)
+            bellText.textSize = pillBox.height() * 0.62f
+            val y = pillBox.centerY() - (bellText.descent() + bellText.ascent()) / 2f
+            canvas.drawText(if (silent) "🔕" else "🔔", pillBox.centerX(), y, bellText)
+        }
+
+        /** The bell was tapped: JARVIS silent until it is tapped again (his choice, 15 Dec 2026), or back on. Takes effect
+         *  here at once; the server is told so the app, the pushes and the other phone parts follow. */
+        private fun toggleSilent() {
+            val on = !WakeBus.silentNow(context)
+            WakeBus.silentSetAt = System.currentTimeMillis()
+            WakeBus.setSilent(context, "", if (on) "always" else "")
+            silentCached = on
+            silentReadAt = SystemClock.uptimeMillis()
+            invalidate()
+            main.removeCallbacks(foldBell)
+            main.postDelayed(foldBell, BELL_AFTER_TAP_MS)  // the new state shows for a moment, then the bell folds
+            val hindi = prefs.getString(WakeBus.KEY_REPLY_LANG, "") == "hi"
+            val line = when {
+                on && hindi -> "JARVIS साइलेंट: कोई रिमाइंडर या नोटिफ़िकेशन न बोलेगा, न बजेगा। चालू करने के लिए बटन दबाकर रखिए और घंटी फिर दबाइए।"
+                on -> "JARVIS is silent: no reminder or notification will speak or ring. To turn them on, hold the button and tap the bell again."
+                hindi -> "JARVIS फिर से बोलेगा: रिमाइंडर और नोटिफ़िकेशन चालू।"
+                else -> "JARVIS will speak again: reminders and notifications are on."
+            }
+            try {
+                android.widget.Toast.makeText(context, line, android.widget.Toast.LENGTH_LONG).show()
+            } catch (_: Throwable) {
+            }
+            android.util.Log.i("JarvisWake", "floating button: silent ${if (on) "on" else "off"}")
+            Thread {
+                val saved = Api.post(context, "/me/prefs/", org.json.JSONObject().put("alertsSilent", if (on) "on" else "off"), 15000)
+                if (saved == null) android.util.Log.w("JarvisWake", "floating button: the server was not told (it is set on this phone)")
+            }.start()
+        }
+
         /** Let go: the orb slides to the nearest side edge and stays inside the screen; the place is remembered. */
         private fun settle(p: WindowManager.LayoutParams) {
             val metrics = resources.displayMetrics
             val size = width
             val edgeX = if (p.x + size / 2 < metrics.widthPixels / 2) dp(6f) else metrics.widthPixels - size - dp(6f)
             val top = dp(40f)
-            val bottom = metrics.heightPixels - size - dp(40f)
+            val bottom = metrics.heightPixels - height - dp(40f)
             p.x = edgeX
             p.y = p.y.coerceIn(top, bottom)
             try {
@@ -214,5 +343,10 @@ class FloatingBubble(private val context: Context, private val onTap: () -> Unit
 
     companion object {
         private const val SIZE_DP = 58f
+        private const val BELL_DP = 30f      // the silent bell's pill under the orb (shown only after holding it)
+        private const val BELL_GAP_DP = 4f
+        private const val HOLD_MS = 550L               // how long a hold opens the bell
+        private const val BELL_OPEN_MS = 5_000L        // the bell folds by itself when it is not tapped
+        private const val BELL_AFTER_TAP_MS = 1_500L   // after a tap: long enough to see 🔔 turn 🔕
     }
 }

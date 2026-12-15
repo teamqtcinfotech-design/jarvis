@@ -144,8 +144,17 @@ export function speechQuiet() {
   return quiet;
 }
 
+/** Signing out (and until the next sign-in): nothing of that login is said any more, whoever asks (15 Dec 2026: JARVIS
+ *  kept talking while he signed out of Himanshu's login). */
+let signedOut = false;
+
+export function setSpeechSignedOut(on: boolean) {
+  signedOut = on;
+  if (on) stopSpeaking();
+}
+
 export function say(text: string, opts: { interrupt?: boolean; onDone?: () => void; lang?: SpeakLang; fallback?: string } = {}) {
-  if (!text?.trim() || quiet) {
+  if (!text?.trim() || quiet || signedOut) {
     opts.onDone?.();
     return;
   }

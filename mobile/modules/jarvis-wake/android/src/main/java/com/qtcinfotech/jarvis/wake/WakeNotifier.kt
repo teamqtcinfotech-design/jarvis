@@ -77,6 +77,16 @@ class WakeNotifier(private val context: Context) {
                     lockscreenVisibility = Notification.VISIBILITY_PRIVATE
                 }
             )
+            // JARVIS on silent (his ask, 15 Dec 2026: "notification band karo", the floating button's bell): a quiet line
+            // in the tray, no sound, no vibration, no pop-up; told when he asks for updates.
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_HUSHED, "While JARVIS is silent", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "Reminders and messages that come while you have made JARVIS silent: kept quietly here."
+                    setSound(null, null)
+                    enableVibration(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+                }
+            )
             manager.createNotificationChannel(
                 NotificationChannel(CHANNEL_RING_ITEM, "Work and messages (each item)", NotificationManager.IMPORTANCE_HIGH).apply {
                     description = "Each item waiting for your Seen. The sound comes from the ring itself, not from these."
@@ -142,9 +152,10 @@ class WakeNotifier(private val context: Context) {
             .build()
     }
 
-    /** A reminder or message pop-up. silent = the person chose no sound for closed-app reminders (vibration only). */
-    fun show(key: String, title: String, text: String, urgent: Boolean, silent: Boolean = false) {
-        val channel = if (silent) CHANNEL_REMINDERS_SILENT else CHANNEL_REMINDERS
+    /** A reminder or message pop-up. silent = the person chose no sound for closed-app reminders (vibration only);
+     *  hushed = JARVIS is on silent: a quiet line in the tray only. */
+    fun show(key: String, title: String, text: String, urgent: Boolean, silent: Boolean = false, hushed: Boolean = false) {
+        val channel = if (hushed) CHANNEL_HUSHED else if (silent) CHANNEL_REMINDERS_SILENT else CHANNEL_REMINDERS
         val n = builder(channel)
             .setSmallIcon(icon())
             .setContentTitle(title)
@@ -154,7 +165,8 @@ class WakeNotifier(private val context: Context) {
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .apply {
-                if (silent) setDefaults(Notification.DEFAULT_VIBRATE)
+                if (hushed) setDefaults(0)  // no sound, no vibration (its low channel already keeps it out of sight)
+                else if (silent) setDefaults(Notification.DEFAULT_VIBRATE)
                 else if (urgent) setDefaults(Notification.DEFAULT_ALL)
                 else setDefaults(Notification.DEFAULT_VIBRATE)
             }
@@ -164,7 +176,8 @@ class WakeNotifier(private val context: Context) {
 
     // ---------------------------------------------------------------- ring until seen
     /** One item waiting for Seen: its own (silent) notification, under the ring group. Posting it again changes nothing audible. */
-    fun showRingItem(alertId: String, title: String, text: String, priority: String, seenLabel: String) {
+    fun showRingItem(alertId: String, title: String, text: String, priority: String, seenLabel: String, hushed: Boolean = false) {
+        val channel = if (hushed) CHANNEL_HUSHED else CHANNEL_RING_ITEM
         val seen = PendingIntent.getBroadcast(
             context, ("seen:$alertId").hashCode(),
             Intent(context, RingReceiver::class.java).setAction(RingReceiver.ACTION_SEEN).putExtra(RingReceiver.EXTRA_ALERT, alertId),
@@ -173,13 +186,13 @@ class WakeNotifier(private val context: Context) {
         val label = seenLabel.ifBlank { "Seen" }
         fun action() = Notification.Action.Builder(Icon.createWithResource(context, icon()), label, seen).build()
         // On a locked phone: who it is from and the Seen button, never the words themselves.
-        val locked = builder(CHANNEL_RING_ITEM)
+        val locked = builder(channel)
             .setSmallIcon(icon())
             .setContentTitle(title)
             .setContentText(if (label == "Seen") "Tap Seen, or unlock to read it." else "“$label” दबाइए, या पढ़ने के लिए अनलॉक कीजिए।")
             .addAction(action())
             .build()
-        val n = builder(CHANNEL_RING_ITEM)
+        val n = builder(channel)
             .setSmallIcon(icon())
             .setContentTitle(title)
             .setContentText(text)
@@ -372,6 +385,7 @@ class WakeNotifier(private val context: Context) {
         const val CHANNEL_RING = "jarvis-ring"
         const val CHANNEL_RING_QUIET = "jarvis-ring-quiet"
         const val CHANNEL_RING_ITEM = "jarvis-ring-item"
+        const val CHANNEL_HUSHED = "jarvis-hushed"
         const val RING_GROUP = "jarvis-ring"
         const val SERVICE_ID = 7001
         private const val SWITCH_ON_ID = 7002

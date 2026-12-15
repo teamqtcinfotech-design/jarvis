@@ -85,7 +85,14 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         val reminders = fetched ?: cachedReminders() ?: return true
         val alerts = if (fetched != null) Api.get(context, "/alerts/") else null
         // A meeting, quiet hours (the server knows his diary and his settings): shown, never spoken (his rule, 26 Nov 2026).
-        val silentNow = reminders.optJSONObject("silence")?.optBoolean("silent") == true
+        val silence = reminders.optJSONObject("silence")
+        // JARVIS on silent (15 Dec 2026): the server's switch, copied for the floating button's bell (from a fresh list
+        // only, and not right after a tap on the button, whose own change may still be on its way to the server).
+        if (fetched != null && System.currentTimeMillis() - WakeBus.silentSetAt > 30_000L) {
+            WakeBus.setSilent(context, "", if (silence?.optString("why") == "muted") silence.optString("until") else "")
+        }
+        val hush = silence?.optString("why") == "muted" || WakeBus.silentNow(context)
+        val silentNow = silence?.optBoolean("silent") == true || hush
         val nowSec = System.currentTimeMillis() / 1000
         val spoken = prefs.getStringSet(WakeBus.KEY_SPOKEN, emptySet())?.toMutableSet() ?: mutableSetOf()
         val due = ArrayList<Item>()
@@ -131,8 +138,8 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
                     // Ring until seen, without live push: ring again once per ring number the server has counted.
                     if (ringing && RingReceiver.firstRing(context, id, ringNo)) {
                         notifier.showRingItem(id, a.optString("title"), a.optString("spoken_text").ifBlank { a.optString("body") },
-                            a.optString("priority"), a.optString("seen_label", "Seen"))
-                        rungAgain++
+                            a.optString("priority"), a.optString("seen_label", "Seen"), hush)
+                        if (!hush) rungAgain++  // on silent: a quiet line, no ring
                     }
                     continue
                 }
@@ -159,14 +166,16 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
             for (id in notifier.active()) if (id !in stillRinging) notifier.cancelRing(id)
         }
         // Held (he is not with the phone, or the room is busy): shown, not told, counted when he is back.
-        val held = if (due.isNotEmpty()) announce(due, silentNow) else emptyList()
+        // Pushes are waiting to be said right now: these join them, one count for all (see BATCH_MS).
+        val joined = due.isNotEmpty() && addToBatch(due, silentNow, startIfIdle = false, hush = hush)
+        val held = if (due.isNotEmpty() && !joined) announce(due, silentNow, hush = hush) else emptyList()
         for (item in missed) {
             notifier.show(item.key, if (item.isPrivate) "JARVIS" else "JARVIS · Missed reminder",
-                if (item.isPrivate) "You have a private reminder. Open JARVIS to see it." else item.title, item.urgent, silentSound())
+                if (item.isPrivate) "You have a private reminder. Open JARVIS to see it." else item.title, item.urgent, silentSound(), hush)
             spoken.add(item.key)
         }
         for (item in due + quiet) spoken.add(item.key)
-        val told = due.filter { d -> held.none { it.key == d.key } } + quiet
+        val told = (if (joined) emptyList() else due.filter { d -> held.none { it.key == d.key } }) + quiet  // joined: the batch tells
         if (told.isNotEmpty()) tell(told)
         if (spoken.isNotEmpty()) {
             val trimmed = if (spoken.size > 300) spoken.toList().takeLast(300).toSet() else spoken
@@ -182,18 +191,26 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
     fun deliverPush(key: String, title: String, spoken: String, urgent: Boolean, priority: String = "NORMAL",
                     question: JSONObject? = null, reminderKey: String? = null, isPrivate: Boolean = false,
                     ring: Boolean = false, quiet: Boolean = false, seenLabel: String = "Seen", silent: Boolean = false,
-                    kind: String = "reminder") {
+                    kind: String = "reminder", hush: Boolean = false) {
+        // JARVIS on silent: the server said so with the push, or the floating button was just tapped.
+        val hushNow = hush || WakeBus.silentNow(context)
         val spokenKeys = prefs.getStringSet(WakeBus.KEY_SPOKEN, emptySet())?.toMutableSet() ?: mutableSetOf()
         if (key in spokenKeys) return
         val alertId = if (reminderKey == null) key.removePrefix("alert:").substringBefore(":s") else null
         val item = Item(key, reminderKey, alertId, title, spoken, isPrivate, urgent, question, ring, quiet, seenLabel, priority, kind)
         if (ring && alertId != null && WakeBus.inConversation) {
-            notifier.showRing(alertId, title, spoken, priority, quiet, seenLabel) // mid-conversation: rung and shown, not spoken
+            // mid-conversation: rung and shown, not spoken (on silent: only a quiet line in the tray)
+            if (hushNow) notifier.showRingItem(alertId, title, spoken, priority, seenLabel, hushed = true)
+            else notifier.showRing(alertId, title, spoken, priority, quiet, seenLabel)
         }
-        val held = if (!WakeBus.inConversation && (priority != "LOW" || ring)) announce(listOf(item), silent) else emptyList()
-        spokenKeys.add(key)
+        spokenKeys.add(key)  // remembered at once, so the half-minute check never says it a second time
         prefs.edit().putStringSet(WakeBus.KEY_SPOKEN, spokenKeys).apply()
-        if (held.isEmpty()) tell(listOf(item))
+        if (WakeBus.inConversation || (priority == "LOW" && !ring)) {
+            tell(listOf(item))
+            return
+        }
+        // Shown now; said a few seconds later together with whatever else comes meanwhile (see BATCH_MS).
+        addToBatch(listOf(item), silent || hushNow, startIfIdle = true, hush = hushNow)
     }
 
     // ------------------------------------------------------------------ held while he was away
@@ -223,7 +240,7 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
      * opened JARVIS first) is dropped; a meeting or quiet hours keeps it held.
      */
     fun onBack() {
-        if (WakeBus.appInForeground || WakeBus.inConversation) return
+        if (WakeBus.appInForeground || WakeBus.inConversation || WakeBus.silentNow(context)) return  // on silent: kept
         val held = loadHeld()
         if (held.isEmpty()) return
         val reminders = Api.get(context, "/reminders/?hours=1")
@@ -310,23 +327,15 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
      * Without a conversation possible on this phone, everything is said as one sentence, the old way.
      * The lines come from the server already in the reader's language (Hindi or English); the wrapper follows them.
      */
-    private fun announce(items: List<Item>, silent: Boolean, back: Boolean = false, shown: Boolean = false): List<Item> {
+    private fun announce(items: List<Item>, silent: Boolean, back: Boolean = false, shown: Boolean = false,
+                         hush: Boolean = false): List<Item> {
         val address = prefs.getString(WakeBus.KEY_ADDRESS, "Sir") ?: "Sir"
         val addressHi = prefs.getString(WakeBus.KEY_ADDRESS_HI, address) ?: address
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val unlocked = pm.isInteractive && !km.isKeyguardLocked
         val speakLocked = prefs.getBoolean(WakeBus.KEY_SPEAK_LOCKED, false)
-        if (!shown) {  // (held items were shown when they were held: not posted a second time on his return)
-            for (item in items) {
-                if (item.ring && item.alertId != null) {
-                    notifier.showRing(item.alertId, item.title, item.spoken, if (item.urgent) "URGENT" else "NORMAL", item.quiet, item.seenLabel)
-                } else {
-                    notifier.show(item.key, if (item.isPrivate) "JARVIS" else "JARVIS · Reminder",
-                        if (item.isPrivate) "You have a private reminder. Open JARVIS to see it." else item.title, item.urgent, silentSound())
-                }
-            }
-        }
+        if (!shown) showAll(items, hush)  // (held items were shown when they were held: not posted a second time on his return)
         if (silent) {
             android.util.Log.i("JarvisWake", "announce: a meeting or quiet hours: ${items.size} shown, nothing said")
             return emptyList()
@@ -383,6 +392,65 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         return emptyList()
     }
 
+    /** Each as a notification (with the Seen button when it rings until seen); on silent ([hush]) a quiet tray line. */
+    private fun showAll(items: List<Item>, hush: Boolean = false) {
+        for (item in items) {
+            if (hush) {
+                if (item.ring && item.alertId != null) {
+                    notifier.showRingItem(item.alertId, item.title, item.spoken, if (item.urgent) "URGENT" else "NORMAL", item.seenLabel, hushed = true)
+                } else {
+                    notifier.show(item.key, if (item.isPrivate) "JARVIS" else "JARVIS · Reminder",
+                        if (item.isPrivate) "You have a private reminder. Open JARVIS to see it." else item.title, false, true, hushed = true)
+                }
+            } else if (item.ring && item.alertId != null) {
+                notifier.showRing(item.alertId, item.title, item.spoken, if (item.urgent) "URGENT" else "NORMAL", item.quiet, item.seenLabel)
+            } else {
+                notifier.show(item.key, if (item.isPrivate) "JARVIS" else "JARVIS · Reminder",
+                    if (item.isPrivate) "You have a private reminder. Open JARVIS to see it." else item.title, item.urgent, silentSound())
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ several at about the same moment
+    /** Joins the pushes waiting to be said (shown at once, said together when the wait is over). Returns false when
+     *  nothing is waiting and [startIfIdle] is false (the half-minute check then announces its own list as usual). */
+    private fun addToBatch(items: List<Item>, silent: Boolean, startIfIdle: Boolean, hush: Boolean = false): Boolean {
+        synchronized(batch) {
+            if (batch.isEmpty() && !startIfIdle) return false
+            showAll(items, hush)
+            for (item in items) if (batch.none { it.first.key == item.key }) batch.add(item to silent)
+            batchWatcher = this
+            if (!batchArmed) {
+                batchArmed = true
+                batchHandler.postDelayed({ flushBatch() }, BATCH_MS)
+            }
+        }
+        return true
+    }
+
+    /** The wait is over: everything that came during it is said as one count ("Sir, 3 रिमाइंडर हैं। क्या मैं बताऊँ?"). */
+    private fun announceBatch(taken: List<Pair<Item, Boolean>>) {
+        if (!signedIn()) return  // signed out during the wait: nothing of that login is said
+        val items = taken.map { it.first }
+        if (WakeBus.appInForeground) {
+            // He opened JARVIS meanwhile: not told, so the app's own alert engine brings them up on its screen.
+            android.util.Log.i("JarvisWake", "batch: the app is open: ${items.size} left to the app")
+            WakeBus.onPush()
+            return
+        }
+        if (WakeBus.inConversation || WakeBus.silentNow(context)) {  // a conversation started meanwhile, or silent: shown, not spoken
+            tell(items)
+            return
+        }
+        android.util.Log.i("JarvisWake", "batch: ${items.size} at about the same moment, said together")
+        val held = ArrayList<Item>()
+        val (quietOnes, sayOnes) = taken.partition { it.second }
+        if (quietOnes.isNotEmpty()) held.addAll(announce(quietOnes.map { it.first }, silent = true, shown = true))
+        if (sayOnes.isNotEmpty()) held.addAll(announce(sayOnes.map { it.first }, silent = false, shown = true))
+        val told = items.filter { i -> held.none { it.key == i.key } }
+        if (told.isNotEmpty()) tell(told)
+    }
+
     /** The screen has been on for longer than its own timeout (plus a little): it would have gone dark by itself
      *  unless he were using the phone, so he is here. */
     private fun screenInUse(pm: PowerManager): Boolean {
@@ -436,15 +504,18 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
         return JSONObject().put("kind", "offer").put("question", line).put("title", "").put("items", arr)
     }
 
+    /** Someone is signed in on this phone (signing out clears it at once: WakeBus.signOut). */
+    private fun signedIn(): Boolean = prefs.getBoolean(WakeBus.KEY_ENABLED, false)
+
     /** Speak, then run [onDone] once the voice has finished (or failed), so listening never starts over the voice. */
     private fun speakThen(text: String, onDone: () -> Unit) {
-        if (text.isBlank() || WakeBus.appInForeground) return
+        if (text.isBlank() || WakeBus.appInForeground || !signedIn()) return
         val lang = if (DEVANAGARI.containsMatchIn(text)) "hi-IN" else (prefs.getString(WakeBus.KEY_VOICE_ACCENT, "hi-IN") ?: "hi-IN")
         TtsEngine.speakThen(TtsEngine.Request("bg-" + System.nanoTime(), text, null, lang, 0.95f)) { onDone() }
     }
 
     private fun speak(text: String) {
-        if (text.isBlank() || WakeBus.appInForeground) return
+        if (text.isBlank() || WakeBus.appInForeground || !signedIn()) return
         // The Hindi voice for a Hindi line; the chosen accent (the app's "JARVIS voice" setting) for an English one.
         val lang = if (DEVANAGARI.containsMatchIn(text)) "hi-IN" else (prefs.getString(WakeBus.KEY_VOICE_ACCENT, "hi-IN") ?: "hi-IN")
         TtsEngine.speak(TtsEngine.Request("bg-" + System.nanoTime(), text, null, lang, 0.95f))
@@ -452,5 +523,42 @@ class ReminderWatcher(private val context: Context, private val notifier: WakeNo
 
     fun close() {
         // The shared voice stays alive for the app.
+    }
+
+    companion object {
+        /** Pushes that come within this long of the first are said together (three reminders set for 10:00 arrive
+         *  as three pushes a second or two apart; his report, 15 Dec 2026: "Sir ek reminder hai" again and again). */
+        private const val BATCH_MS = 6_000L
+        private val batch = ArrayList<Pair<Item, Boolean>>()  // the item, and whether it came "silent" (a meeting, quiet hours)
+        @Volatile private var batchWatcher: ReminderWatcher? = null
+        private var batchArmed = false
+        private val batchHandler: android.os.Handler by lazy {
+            android.os.Handler(android.os.HandlerThread("jarvis-push-batch").apply { start() }.looper)
+        }
+
+        /** Signed out: whatever was waiting to be said is dropped (it belonged to that login). */
+        fun dropBatch() {
+            synchronized(batch) {
+                batch.clear()
+                batchWatcher = null
+            }
+        }
+
+        private fun flushBatch() {
+            val (taken, watcher) = synchronized(batch) {
+                batchArmed = false
+                val all = batch.toList()
+                batch.clear()
+                val w = batchWatcher
+                batchWatcher = null
+                all to w
+            }
+            if (taken.isEmpty() || watcher == null) return
+            try {
+                watcher.announceBatch(taken)
+            } catch (e: Throwable) {
+                android.util.Log.w("JarvisWake", "batch: ${e.message}")
+            }
+        }
     }
 }

@@ -1,11 +1,34 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { AppState } from 'react-native';
 
+import { ExpoSpeechRecognitionModule } from 'expo-speech-recognition';
+
 import * as apiClient from './api';
 import { DEFAULT_SERVER } from './config';
 import { setReplyLang } from './lang';
+import { setSpeechSignedOut } from './speech';
 import type { SessionUser } from './types';
-import { pushForget, pushToken, wakeStop } from './wake';
+import { pushForget, pushToken, wakeBlockStart, wakeStop } from './wake';
+
+/** Signing out: silent at once. Nothing is said, nothing listens, and the background part stops and stays stopped,
+ *  before anything slower (the server, the push token) is done (15 Dec 2026: JARVIS talked through his sign-out and
+ *  said "Himanshu?" after it). */
+async function silenceForSignOut() {
+  setSpeechSignedOut(true);
+  wakeBlockStart(true);
+  try {
+    ExpoSpeechRecognitionModule.abort();
+  } catch {
+    // it was not listening
+  }
+  await wakeStop().catch(() => undefined);
+}
+
+/** A sign-in finished: this person's JARVIS may speak and start its background part again. */
+function unsilenceForSignIn() {
+  setSpeechSignedOut(false);
+  wakeBlockStart(false);
+}
 
 
 interface SessionValue {
@@ -46,7 +69,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       if (stored.user && apiClient.normalizeServer(stored.server) !== apiClient.normalizeServer(DEFAULT_SERVER)) {
         // A login made on another server (a test build was installed before this one, or the other way round):
         // this build talks only to its own server, so the old login is dropped and he signs in once more.
-        await wakeStop().catch(() => undefined);
+        await silenceForSignOut();
         await apiClient.logout();
         setServer(DEFAULT_SERVER);
         setUser(null);
@@ -61,7 +84,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
-    apiClient.onAuthLost(() => setUser(null));
+    // The login ended on the server (signed out from another phone, or it ran out): the same silence as signing out.
+    apiClient.onAuthLost(() => {
+      silenceForSignOut().finally(() => setUser(null));
+    });
     return () => apiClient.onAuthLost(null);
   }, []);
 
@@ -96,16 +122,20 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const signIn = useCallback(async (srv: string, username: string, password: string) => {
     const u = await apiClient.login(srv, username, password, await thisDevice());
     setServer(apiClient.currentServer());
+    unsilenceForSignIn();
     setUser(u);
   }, []);
 
   const signInWithPhone = useCallback(async (srv: string, idToken: string) => {
     const u = await apiClient.loginWithPhone(srv, idToken, await thisDevice());
     setServer(apiClient.currentServer());
+    unsilenceForSignIn();
     setUser(u);
   }, []);
 
   const signOut = useCallback(async () => {
+    // Silent first (the voice, the listening, the background part with this login), then the slower part.
+    await silenceForSignOut();
     // This phone must hear nothing for this login any more: forget its push token on the server and locally.
     try {
       const token = await pushToken();
@@ -114,7 +144,6 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       // best effort; the native side still drops the token below
     }
     await pushForget();
-    await wakeStop(); // the background watcher's login goes with the session
     await apiClient.logout();
     setUser(null);
   }, []);

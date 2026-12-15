@@ -695,8 +695,16 @@ class WakeService : Service() {
     }
 
     /** A reminder or alert with a question was just spoken: open the voice-only conversation to take the answer. */
-    private fun askAbout(about: JSONObject) {
-        if (WakeBus.appInForeground) return
+    private fun askAbout(about: JSONObject, waited: Long = 0L) {
+        if (WakeBus.appInForeground) {
+            // The JARVIS screen was in front as the line was said: it was just closing (or just opening). If it goes
+            // within a few seconds, the strip takes the answer; if it stays, the app's own conversation does. (15 Dec
+            // 2026 log: "जब आप दूर थे: 2 रिमाइंडर… क्या मैं बताऊँ?" said as he closed the app, and nobody listened.)
+            if (waited < ASK_WAIT_MS) Handler(Looper.getMainLooper()).postDelayed({ askAbout(about, waited + 500L) }, 500L)
+            else Log.i(TAG, "ask left to the app: its screen stayed in front")
+            return
+        }
+        if (waited > 0L) Log.i(TAG, "the app left the screen ${waited} ms after the ask: the strip takes the answer")
         if (startLiveLoop(about)) return
         if (!ConversationLoop.available(this)) return
         val l = loop ?: ConversationLoop(this, notifier).also { loop = it }
@@ -788,6 +796,8 @@ class WakeService : Service() {
         const val EXTRA_OPEN_KEY = "jarvis_open_key"
         // Barge-in: measure the phone's own voice for this long, then a sound this much louder, for this many
         // 80 ms slices in a row (and at least a speaking level), means he is talking over JARVIS.
+        /** An ask said while the JARVIS screen was still in front: how long to wait for it to go before leaving it. */
+        private const val ASK_WAIT_MS = 6_000L
         private const val BARGE_BASELINE_MS = 900L
         private const val BARGE_OVER_BASE = 2.5
         private const val BARGE_MIN_LEVEL = 700.0

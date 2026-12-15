@@ -6,6 +6,7 @@ import { api } from './api';
 import { setPinnedLang } from './lang';
 import { useSession } from './session';
 import { setVoiceAccent } from './speech';
+import { wakeSetSilent } from './wake';
 
 export interface Prefs {
   /** How the phone listens. 'auto' = Hindi and English together (switches by itself on Android 14+;
@@ -84,6 +85,10 @@ export interface Prefs {
   walkieEnabled: boolean;
   walkieQuietUntil: string;
   walkieAnyoneStarts: boolean;
+  /** JARVIS on silent (15 Dec 2026): set by voice ("notification band karo") or the floating button's bell. From = a
+   *  silence planned for later ('' = now); until = '' (not silent), 'always' (until turned back on) or an ISO time. */
+  alertsSilentFrom: string;
+  alertsSilentUntil: string;
 }
 
 export interface RoutineBlock {
@@ -137,6 +142,8 @@ const DEFAULTS: Prefs = {
   walkieEnabled: true,
   walkieQuietUntil: '',
   walkieAnyoneStarts: true,
+  alertsSilentFrom: '',
+  alertsSilentUntil: '',
 };
 
 const KEY = 'jarvis.prefs';
@@ -246,6 +253,11 @@ export function PrefsProvider({ children }: { children: React.ReactNode }) {
       sub.remove();
     };
   }, [user, applyServerPrefs]);
+
+  // JARVIS on silent: the background part and the floating button's bell follow the app's copy at once.
+  useEffect(() => {
+    wakeSetSilent(prefs.alertsSilentFrom, prefs.alertsSilentUntil);
+  }, [prefs.alertsSilentFrom, prefs.alertsSilentUntil]);
 
   return <PrefsContext.Provider value={{ prefs, update, applyServerPrefs }}>{children}</PrefsContext.Provider>;
 }

@@ -33,13 +33,20 @@ import kotlin.math.sin
  * Not a card: a strip of dark glass rises from the bottom edge and fades out upwards. In it, a small reactor
  * core with rings turning around it throws beams of light up across the screen, and glowing voice waves run
  * from edge to edge through it. The waves move with his voice while JARVIS listens, ripple fast while it
- * thinks, and roll while it speaks. The line being said sits underneath. A tap anywhere on it stops JARVIS;
- * its Pause button (11 Dec 2026, his ask) holds the conversation where it is, at no cost, until "Carry on".
+ * thinks, and roll while it speaks. The line being said sits underneath. Three buttons along the bottom (14 Dec
+ * 2026, his ask: a tap on the strip closed it, with only Pause on it): Pause / Carry on (holds the conversation where
+ * it is, at no cost), the Mic (listen now; stops JARVIS mid-sentence so he can speak) and Close. A tap anywhere else
+ * on the strip does nothing.
  *
  * Needs "Display over other apps". It cannot appear over the lock screen (Android forbids it); there the
  * voice alone carries on.
  */
-class OverlayOrb(private val context: Context, private val onPause: (() -> Unit)? = null, private val onStop: () -> Unit) {
+class OverlayOrb(
+    private val context: Context,
+    private val onPause: (() -> Unit)? = null,
+    private val onMic: (() -> Unit)? = null,
+    private val onStop: () -> Unit,
+) {
     private val main = Handler(Looper.getMainLooper())
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var root: FrameLayout? = null
@@ -177,41 +184,66 @@ class OverlayOrb(private val context: Context, private val onPause: (() -> Unit)
             rightMargin = dp(28f)
         })
 
-        val hint = TextView(context).apply {
-            text = "Tap here to stop"
-            setTextColor(Color.argb(150, 255, 255, 255))
-            textSize = 11f
-        }
-        frame.addView(hint, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            bottomMargin = dp(12f)
-        })
-
-        // Pause / Carry on, bottom left: its own tap (the rest of the strip still stops JARVIS).
+        // The buttons along the bottom: Pause / Carry on (left), the Mic (middle), Close (right). Only they act on a
+        // tap; the strip itself does nothing when touched (it used to close the conversation).
         val pauseView = onPause?.let { toggle ->
-            TextView(context).apply {
-                text = "❚❚  Pause"
-                setTextColor(Color.rgb(143, 233, 255))
-                textSize = 13f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
-                contentDescription = "Pause or carry on"
-                setOnClickListener { toggle() }
-            }.also {
+            button("❚❚  Pause", "Pause or carry on") { toggle() }.also {
                 frame.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
                     gravity = Gravity.BOTTOM or Gravity.START
-                    leftMargin = dp(10f)
-                    bottomMargin = dp(4f)
+                    leftMargin = dp(12f)
+                    bottomMargin = dp(10f)
                 })
             }
         }
+        onMic?.let { tap ->
+            val size = dp(52f)
+            val mic = TextView(context).apply {
+                text = "🎤"
+                textSize = 22f
+                gravity = Gravity.CENTER
+                contentDescription = "Speak now"
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.argb(70, 92, 225, 255))
+                    setStroke(dp(1.5f), Color.rgb(143, 233, 255))
+                }
+                setOnClickListener { tap() }
+            }
+            frame.addView(mic, FrameLayout.LayoutParams(size, size).apply {
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8f)
+            })
+        }
+        button("✕  Close", "Close JARVIS") { onStop() }.also {
+            frame.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                rightMargin = dp(12f)
+                bottomMargin = dp(10f)
+            })
+        }
 
-        frame.setOnClickListener { onStop() }  // "to stop, tap it"
+        frame.isClickable = true  // a tap on the strip stays on the strip (never reaches the app under it) and does nothing
         root = frame
         pauseButton = pauseView
         hud = view
         status = statusView
         line = lineView
+    }
+
+    /** A text button of the strip (Pause, Close): light on the dark glass, a thin outline, a comfortable tap area. */
+    private fun button(label: String, description: String, onTap: () -> Unit): TextView = TextView(context).apply {
+        text = label
+        setTextColor(Color.rgb(143, 233, 255))
+        textSize = 13f
+        typeface = Typeface.DEFAULT_BOLD
+        setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
+        contentDescription = description
+        background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(18f).toFloat()
+            setColor(Color.argb(40, 92, 225, 255))
+            setStroke(dp(1f), Color.argb(120, 143, 233, 255))
+        }
+        setOnClickListener { onTap() }
     }
 
     /**
@@ -423,7 +455,7 @@ class OverlayOrb(private val context: Context, private val onPause: (() -> Unit)
     }
 
     companion object {
-        private const val HEIGHT_DP = 316f   // the whole strip (room for three lines of reply above the hint)
+        private const val HEIGHT_DP = 344f   // the whole strip (room for three lines of reply above the buttons)
         private const val CORE_Y_DP = 104f   // where the core sits, from the top of the strip
         private const val BEAMS = 7
         private const val WAVE_POINTS = 56

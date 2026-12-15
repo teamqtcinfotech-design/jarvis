@@ -142,6 +142,11 @@ class JarvisWakeModule : Module() {
         Function("setVoiceName") { name: String ->
             if (name.isNotBlank()) WakeBus.prefs(context).edit().putString(WakeBus.KEY_VOICE_NAME, name).apply()
         }
+        // JARVIS on silent, as the app knows it (set by voice in the app, or pulled from the server): the background part
+        // and the floating button's bell follow. Not within a few seconds of a tap on the bell (the app's copy is older).
+        Function("setSilent") { from: String, until: String ->
+            if (System.currentTimeMillis() - WakeBus.silentSetAt > 10_000L) WakeBus.setSilent(context, from, until)
+        }
         OnActivityEntersForeground {
             WakeBus.appInForeground = true
             appContext.currentActivity?.intent?.let { takeExtras(it) }
@@ -150,6 +155,9 @@ class JarvisWakeModule : Module() {
         OnNewIntent { intent -> takeExtras(intent) }
         OnActivityEntersBackground {
             WakeBus.appInForeground = false
+            // He was just using JARVIS: he is with the phone. (15 Dec 2026 log: he closed the app at 10:14:28, his
+            // reminder came at 10:14:56 and was held as "not with the phone", so nothing was said and no strip came.)
+            WakeBus.notePresent(context)
             WakeBus.paused = false  // the app no longer needs the microphone: "Hey JARVIS" listens again at once
         }
 
@@ -176,6 +184,11 @@ class JarvisWakeModule : Module() {
         AsyncFunction("start") { config: Map<String, Any?> ->
             val micAllowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
             val wakeWord = (config["wakeWord"] as? Boolean ?: true) && micAllowed
+            // Someone else is signing in on this phone and the last login was never signed out here (it ended on the
+            // server, or the app was reinstalled): nothing of that person's may reach this one.
+            val newUser = (config["username"] as? String ?: "").trim()
+            val oldUser = WakeBus.prefs(context).getString(WakeBus.KEY_USER, "") ?: ""
+            if (newUser.isNotEmpty() && oldUser.isNotEmpty() && newUser != oldUser) WakeBus.signOut(context)
             WakeBus.prefs(context).edit()
                 .putBoolean(WakeBus.KEY_ENABLED, true)
                 .putBoolean(WakeBus.KEY_WAKE_WORD, wakeWord)
@@ -189,6 +202,7 @@ class JarvisWakeModule : Module() {
                 .putBoolean(WakeBus.KEY_SPEAK_LOCKED, config["speakWhenLocked"] as? Boolean ?: false)
                 .putBoolean(WakeBus.KEY_WALKIE_ENABLED, config["walkie"] as? Boolean ?: false)
                 .putString(WakeBus.KEY_WALKIE_URL, (config["walkieUrl"] as? String ?: "").trim())
+                .putString(WakeBus.KEY_USER, newUser.ifEmpty { oldUser })  // a start that does not say who keeps the last one
                 .apply()
             (config["paName"] as? String)?.takeIf { it.isNotBlank() }?.let {
                 WakeBus.prefs(context).edit().putString(WakeBus.KEY_PA_NAME, it).apply()
@@ -233,7 +247,7 @@ class JarvisWakeModule : Module() {
 
         // Signing out: the service stops for good (its login is gone).
         AsyncFunction("stop") {
-            WakeBus.prefs(context).edit().putBoolean(WakeBus.KEY_ENABLED, false).apply()
+            WakeBus.signOut(context)  // quiet at once; nothing of this login left for the next person
             WatchdogReceiver.cancel(context)
             WakeService.stop(context)
             WakeBus.running = false

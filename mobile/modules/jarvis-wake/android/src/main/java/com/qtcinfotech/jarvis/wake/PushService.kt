@@ -29,6 +29,14 @@ class PushService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val prefs = WakeBus.prefs(this)
         if (!prefs.getBoolean(WakeBus.KEY_ENABLED, false)) return // signed out: ignore anything still arriving
+        // Addressed to someone else (the last person signed in on this phone, whose token had not moved yet): never
+        // shown, never spoken here (15 Dec 2026: the MD's things must never reach the PA).
+        val to = message.data["to"].orEmpty()
+        val me = prefs.getString(WakeBus.KEY_USER, "").orEmpty()
+        if (to.isNotEmpty() && me.isNotEmpty() && to != me) {
+            Log.w(TAG, "push: for another account; dropped")
+            return
+        }
         if (!WakeBus.running) {
             // The phone had killed the background service (Xiaomi does, when the app is swiped away): a push is
             // allowed to start it again, so the reminders, the ringing and "Hey JARVIS" are back from this moment.
@@ -59,6 +67,7 @@ class PushService : FirebaseMessagingService() {
             Log.i(TAG, "push: ring ${data["count"]} waiting, ${data["priority"]}")
             val notifier = WakeNotifier(this)
             val items = try { JSONArray(data["items"] ?: "[]") } catch (_: Throwable) { JSONArray() }
+            val hushed = WakeBus.silentNow(this)  // JARVIS on silent: quiet lines in the tray, no ring
             var fresh = 0
             for (i in 0 until items.length()) {
                 val it = items.optJSONObject(i) ?: continue
@@ -66,10 +75,10 @@ class PushService : FirebaseMessagingService() {
                 if (id.isEmpty() || RingReceiver.seenHere(this, id)) continue
                 if (!RingReceiver.firstRing(this, id, it.optString("ring_no"))) continue
                 notifier.showRingItem(id, it.optString("title").ifBlank { "JARVIS" }, it.optString("body"), it.optString("priority"),
-                    data["seen_label"] ?: "Seen")
+                    data["seen_label"] ?: "Seen", hushed)
                 fresh++
             }
-            if (fresh > 0) notifier.showRingSummary(data["title"] ?: "JARVIS", data["body"] ?: "", data["quiet"] == "1", alert = true)
+            if (fresh > 0 && !hushed) notifier.showRingSummary(data["title"] ?: "JARVIS", data["body"] ?: "", data["quiet"] == "1", alert = true)
             if (WakeBus.appInForeground) WakeBus.onPush()
             return
         }
@@ -81,8 +90,13 @@ class PushService : FirebaseMessagingService() {
             // that ring until seen still ring, with the Seen button, like every later ring.
             val id = data["id"]
             if (ring && id != null && RingReceiver.firstRing(this, id, data["ring_no"] ?: "1")) {
-                WakeNotifier(this).showRing(id, data["title"] ?: "JARVIS", data["body"] ?: "", data["priority"] ?: "NORMAL",
-                    data["quiet"] == "1", data["seen_label"] ?: "Seen")
+                if (data["hush"] == "1" || WakeBus.silentNow(this)) {  // JARVIS on silent: a quiet line, no ring
+                    WakeNotifier(this).showRingItem(id, data["title"] ?: "JARVIS", data["body"] ?: "", data["priority"] ?: "NORMAL",
+                        data["seen_label"] ?: "Seen", hushed = true)
+                } else {
+                    WakeNotifier(this).showRing(id, data["title"] ?: "JARVIS", data["body"] ?: "", data["priority"] ?: "NORMAL",
+                        data["quiet"] == "1", data["seen_label"] ?: "Seen")
+                }
             }
             WakeBus.onPush()
             return
@@ -105,6 +119,7 @@ class PushService : FirebaseMessagingService() {
                 reminderKey = key,
                 isPrivate = data["is_private"] == "1",
                 silent = data["silent"] == "1",
+                hush = data["hush"] == "1",
             )
             return
         }
@@ -121,6 +136,7 @@ class PushService : FirebaseMessagingService() {
             quiet = data["quiet"] == "1",
             seenLabel = data["seen_label"] ?: "Seen",
             silent = data["silent"] == "1",
+            hush = data["hush"] == "1",
             kind = when {
                 data["ref_type"] == "message" -> "message"
                 data["kind"] == "NEW_REQUEST" -> "request"

@@ -26,7 +26,24 @@ class LiveLoop(private val context: Context, private val notifier: WakeNotifier)
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newSingleThreadExecutor()
     private val prefs = WakeBus.prefs(context)
-    private val overlay = OverlayOrb(context, onPause = { main.post { if (paused) resume() else pause() } }) { end() }
+    private val overlay = OverlayOrb(context, onPause = { main.post { if (paused) resume() else pause() } }, onMic = { main.post { micTap() } }) { end() }
+
+    /** The Mic on the strip (14 Dec 2026): after a pause it carries on; while JARVIS speaks it stops him so he can talk.
+     *  The line itself is always listening. */
+    private fun micTap() {
+        if (!active) return
+        if (paused) {
+            resume()
+            return
+        }
+        if (speakingNow) {
+            try {
+                LiveVoice.interrupt()
+            } catch (_: Throwable) {
+            }
+        }
+        overlay.update(null, "listening")
+    }
     @Volatile var active = false
         private set
     // Pause (his ask, 11 Dec 2026): the line is closed (no cost) and nothing is heard or said until "Carry on".

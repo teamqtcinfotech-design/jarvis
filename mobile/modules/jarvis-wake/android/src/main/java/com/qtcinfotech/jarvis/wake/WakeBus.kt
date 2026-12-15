@@ -73,6 +73,77 @@ object WakeBus {
 
     fun presentNow(): Boolean = System.currentTimeMillis() - lastPresentAt < HERE_MS
 
+    // ---------------------------------------------------------------- JARVIS on silent
+    // His ask, 15 Dec 2026 ("notification band karo", the floating button's bell): nothing spoken, no sound, no strip,
+    // urgent too; a quiet line in the tray. The server keeps the switch (alertsSilentFrom / alertsSilentUntil) and says
+    // it with every push and every reminder check; this copy makes the button's tap take effect at once.
+    const val KEY_SILENT_FROM = "alerts_silent_from"
+    const val KEY_SILENT_UNTIL = "alerts_silent_until"  // "" = not silent, "always" = until turned back on, or a time
+    /** Told when silent is switched on or off (the floating button redraws its bell). */
+    @Volatile var silentListener: (() -> Unit)? = null
+    /** When the floating button last switched it (the server's copy may lag a few seconds behind that tap). */
+    @Volatile var silentSetAt = 0L
+
+    fun setSilent(context: Context, from: String, until: String) {
+        val p = prefs(context)
+        if (p.getString(KEY_SILENT_FROM, "") == from && p.getString(KEY_SILENT_UNTIL, "") == until) return
+        p.edit().putString(KEY_SILENT_FROM, from).putString(KEY_SILENT_UNTIL, until).apply()
+        silentListener?.invoke()
+    }
+
+    fun silentNow(context: Context): Boolean {
+        val p = prefs(context)
+        val until = p.getString(KEY_SILENT_UNTIL, "") ?: ""
+        if (until.isEmpty()) return false
+        val now = System.currentTimeMillis()
+        isoMillis(p.getString(KEY_SILENT_FROM, "") ?: "")?.let { if (now < it) return false }
+        if (until == "always") return true
+        val end = isoMillis(until) ?: return false
+        return now < end
+    }
+
+    // ---------------------------------------------------------------- signed out
+    /** Who is signed in on this phone (their username): a push addressed to anyone else is dropped. */
+    const val KEY_USER = "signed_in_user"
+
+    /**
+     * Signed out (his report, 15 Dec 2026: JARVIS spoke while he signed out, said "Himanshu?" after it, and the next
+     * person got notifications before they had finished signing in). Quiet at once, and nothing of this login stays on
+     * the phone for the next person: the tokens, the held and cached reminders, what was said, its notifications.
+     */
+    fun signOut(context: Context) {
+        prefs(context).edit()
+            .putBoolean(KEY_ENABLED, false)
+            .remove(KEY_ACCESS).remove(KEY_REFRESH).remove(KEY_USER)
+            .remove(KEY_HELD_ITEMS).remove(KEY_REMINDERS_CACHE).remove(KEY_REMINDERS_CACHED_AT).remove(KEY_SPOKEN)
+            .remove(KEY_SILENT_FROM).remove(KEY_SILENT_UNTIL).remove(KEY_HINTS).remove(KEY_PA_NAME).remove(KEY_PRESENT_AT)
+            .apply()
+        lastPresentAt = 0L
+        pendingWake = false
+        silentSetAt = 0L
+        inConversation = false
+        try {
+            TtsEngine.stop()
+        } catch (_: Throwable) {
+        }
+        ReminderWatcher.dropBatch()
+        try {
+            (context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager).cancelAll()
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** "2026-12-15T17:00:00+05:30" (with or without fractional seconds, or a trailing Z) -> epoch millis. */
+    fun isoMillis(iso: String): Long? {
+        if (iso.isBlank()) return null
+        val cleaned = iso.replace(Regex("\\.\\d+"), "").replace("Z", "+00:00")
+        return try {
+            java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).parse(cleaned)?.time
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** The app's code is loaded (open, or behind another app): it runs the conversation on the live line, whether or
      *  not its screen is showing. Otherwise the app is told when it next comes up. */
     fun onWake() {

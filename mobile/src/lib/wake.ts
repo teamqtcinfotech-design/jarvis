@@ -18,6 +18,9 @@ export interface WakeConfig {
   paName?: string;
   /** Names the closed-app recogniser should expect (staff, contacts, the two of them), so they are not misheard. */
   hints?: string[];
+  /** Who is signed in: a push meant for anyone else is dropped unseen, and a different person's sign-in wipes what the
+   *  phone held for the last one. */
+  username?: string;
   /** The phone voice for English lines ('hi-IN' Hindi accent, 'en-IN' Indian English); Hindi lines always use hi-IN. */
   voiceAccent?: string;
   /** The language the closed-app recogniser starts in ('en-IN' understands Hinglish too; 'hi-IN' for pure Hindi). */
@@ -109,7 +112,9 @@ type Native = {
   speak: (id: string, text: string, lang: string, fallback: string | null, rate: number) => void;
   stopSpeaking: () => void;
   setVoiceName?: (name: string) => void;
-  walkieStart?: (url: string, enabled: boolean) => Promise<boolean>;
+  /** JARVIS on silent (15 Dec 2026): from / until ('' = not silent, 'always', or an ISO time). */
+  setSilent?: (from: string, until: string) => void;
+  walkieStart?:(url: string, enabled: boolean) => Promise<boolean>;
   walkieTalk?: (to: number[], talk: string | null) => void;
   walkieEnd?: () => void;
   walkieQuiet?: (minutes: number) => void;
@@ -214,8 +219,16 @@ export async function wakeRoomCheck(ms = 1500): Promise<RoomCheck | null> {
 }
 
 /** Start or re-apply the background service. Resolves to whether it now listens for "Hey JARVIS". */
+/** Set while signing out and until the next sign-in: nothing may switch the background part back on with the old login
+ *  (15 Dec 2026: a start already on its way during sign-out brought it back, and it said "Himanshu?" after). */
+let startBlocked = false;
+
+export function wakeBlockStart(on: boolean) {
+  startBlocked = on;
+}
+
 export async function wakeStart(config: WakeConfig): Promise<boolean> {
-  if (!native) return false;
+  if (!native || startBlocked) return false;
   try {
     return await native.start(config);
   } catch {
@@ -414,6 +427,27 @@ export function wakeSetVoice(name: string) {
   } catch {
     // an older native part: the voice follows at the next start
   }
+}
+
+/** JARVIS on silent changed (by voice in the app, or Settings): the background part and the floating button's bell
+ *  follow at once. */
+export function wakeSetSilent(from: string, until: string) {
+  try {
+    native?.setSilent?.(from, until);
+  } catch {
+    // an older native part: it follows from the server's next reminder check
+  }
+}
+
+/** JARVIS on silent covers this moment (his ask, 15 Dec 2026: "notification band karo", the floating button's bell). */
+export function silentNow(from: string | undefined, until: string | undefined, now = Date.now()): boolean {
+  if (!until) return false;
+  const parse = (iso: string) => Date.parse(iso.replace(/\.\d+/, ''));
+  const start = from ? parse(from) : NaN;
+  if (!Number.isNaN(start) && now < start) return false;
+  if (until === 'always') return true;
+  const end = parse(until);
+  return !Number.isNaN(end) && now < end;
 }
 
 export function ttsStop() {
